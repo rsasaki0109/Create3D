@@ -159,6 +159,22 @@ pub fn definitions() -> Value {
             &["project", "name", "duration", "tracks"]
         ),
         tool(
+            "check_motion",
+            "Find parts that run into each other when joints move, with depth, place, time, and \
+             joint values, plus a close-up of the worst case. With `animation`, checks all of it; \
+             without, moves each joint alone and returns how far it can go. Overlap present \
+             with every joint at 0 counts as intended.",
+            true,
+            json!({
+                "project": project,
+                "animation": { "type": "string" },
+                "tolerance": { "type": "number", "exclusiveMinimum": 0,
+                    "description": "Ignore contacts up to this many meters deep. Default: 0.5% of the scene's diagonal" },
+                "size": size
+            }),
+            &["project"]
+        ),
+        tool(
             "mesh_import",
             "Make an existing mesh usable in recipes as {\"op\": \"mesh\", \"name\": ...}, so it can \
              be cut, joined, and hollowed. Give either `path` (.glb, .gltf, .stl, .dae) or \
@@ -228,6 +244,7 @@ pub fn call(name: &str, arguments: Value) -> Option<ToolResult> {
         "render" => parse(arguments).and_then(render),
         "mesh_import" => parse(arguments).and_then(mesh_import),
         "image_import" => parse(arguments).and_then(image_import),
+        "check_motion" => parse(arguments).and_then(check_motion),
         "animation_set" => parse(arguments).and_then(animation_set),
         "import_urdf" => parse(arguments).and_then(import_urdf),
         "import_gltf" => parse(arguments).and_then(import_gltf),
@@ -371,7 +388,8 @@ fn build(project: &mut Project, recipe: &Recipe, camera: &Camera) -> ToolResult 
     // The build is saved at this point, so a bad camera must not read as a failed build.
     if let Some(name) = report.animations.first() {
         content.push(text(format!(
-            "The image shows the rest pose. Check the motion with render and animation `{name}`."
+            "The image shows the rest pose. Look at the motion with render and animation `{name}`, \
+             and find collisions with check_motion."
         )));
     }
     match camera.shoot(project) {
@@ -617,6 +635,64 @@ fn render(args: RenderArgs) -> ToolResult {
         Some(name) => camera.film(&project, &name, args.times),
         None => camera.shoot(&project),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckArgs {
+    project: PathBuf,
+    animation: Option<String>,
+    tolerance: Option<f64>,
+    size: Option<u32>,
+}
+
+/// Collisions listed in full; the rest are only counted.
+const LISTED: usize = 20;
+
+fn check_motion(args: CheckArgs) -> ToolResult {
+    let project = open(&args.project)?;
+    let clip = args
+        .animation
+        .map(|name| project.animation(&name))
+        .transpose()
+        .map_err(|err| err.to_string())?;
+    let mut report = project
+        .check_interference(clip.as_ref(), args.tolerance)
+        .map_err(|err| err.to_string())?;
+    let total = report.collisions.len();
+    report.collisions.truncate(LISTED);
+    let mut value = serde_json::to_value(&report).map_err(|err| err.to_string())?;
+    round(&mut value);
+    let mut content = vec![text(match total {
+        0 => "No collisions.".to_string(),
+        _ if total > LISTED => format!("{total} colliding pairs; the {LISTED} deepest are listed."),
+        _ => format!("{total} colliding pairs, deepest first."),
+    })];
+    content.push(text(value.to_string()));
+    if let (Some((clip, time)), Some(worst)) = (&report.worst, report.collisions.first()) {
+        let views = ["iso", "iso_back", "front", "right"];
+        let parsed: Vec<_> = views.iter().filter_map(|name| View::parse(name)).collect();
+        // Close enough to see the spot, wide enough to recognize the parts.
+        let radius = (report.diagonal * 0.2).max(worst.depth * 4.0) as f32;
+        let focus = Focus {
+            center: Vec3::from(worst.at.map(|v| v as f32)),
+            radius,
+        };
+        let size = args.size.unwrap_or(384);
+        match project.render_animation(clip, &[*time], &parsed, size, Some(focus)) {
+            Ok(png) => {
+                content.push(text(format!(
+                    "Close-up of `{}` and `{}` at the deepest moment, centered on the spot. Views: {}",
+                    worst.parts[0],
+                    worst.parts[1],
+                    views.join(", ")
+                )));
+                content.push(image(&png));
+            }
+            Err(err) => content.push(text(format!("Not rendered: {err}"))),
+        }
+    }
+    Ok(content)
 }
 
 #[derive(Deserialize)]

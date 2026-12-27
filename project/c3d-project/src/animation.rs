@@ -201,14 +201,7 @@ impl Project {
                     clip.name, clip.duration
                 )));
             }
-            let mut scene = self.scene().clone();
-            for track in &clip.tracks {
-                if let Some(joint) = moving_joint(self.scene(), track.target) {
-                    let mut joint = joint.clone();
-                    joint.position = track.sample(*time, clip.duration);
-                    scene.set_transform(track.target, joint.motion_transform())?;
-                }
-            }
+            let scene = self.posed_scene(clip, *time)?;
             let frame = base
                 .iter()
                 .map(|(entity, instance)| c3d_render_cpu::Instance {
@@ -219,6 +212,19 @@ impl Project {
             frames.push(frame.collect());
         }
         Ok(frames)
+    }
+
+    /// Copy of the scene as it stands at a time of a clip.
+    pub(crate) fn posed_scene(&self, clip: &Clip, time: f64) -> ProjectResult<SceneDoc> {
+        let mut scene = self.scene().clone();
+        for track in &clip.tracks {
+            if let Some(joint) = moving_joint(self.scene(), track.target) {
+                let mut joint = joint.clone();
+                joint.position = track.sample(time, clip.duration);
+                scene.set_transform(track.target, joint.motion_transform())?;
+            }
+        }
+        Ok(scene)
     }
 
     fn clip_documents(&self) -> ProjectResult<Vec<ClipDocument>> {
@@ -274,7 +280,7 @@ impl Project {
     }
 }
 
-fn moving_joint(scene: &SceneDoc, entity: c3d_core::EntityId) -> Option<&RobotJoint> {
+pub(crate) fn moving_joint(scene: &SceneDoc, entity: c3d_core::EntityId) -> Option<&RobotJoint> {
     scene
         .get(entity)?
         .robot_joint

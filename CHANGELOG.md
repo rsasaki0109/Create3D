@@ -7,6 +7,7 @@ AI agents can model without Blender.
 - **Imported meshes in booleans** — GLB, STL, Collada, or scene entities become recipe shapes; leaky, inverted, and overlapping meshes are handled
 - **Surfaces** — recipe parts take metallic, roughness, emissive, and textures: nine seamless patterns with real-world tile sizes, or imported images
 - **Joints and animation** — recipe parts take a `parent` and a `joint`, `repeat` builds copies that move on their own, and `animations` move them by keyframes or waves. GLB and USD exports play; URDF robots can be animated too
+- **Interference check** — `check_motion` and `create3d-cli check-motion` find parts that joints push into each other, with depth, place, time, and joint values, and measure the free range of each joint
 - **`c3d-render-cpu`** — multi-view PNG previews without a GPU
 - **CLI** — `build` and `render` commands; `render` takes `orbit:<azimuth>:<elevation>` views and a `--focus` to zoom, and shows animations as contact sheets or GIFs
 - **Fix** — USD exports could not be opened by USD tools; they now pass the official validators, with working textures and smooth surfaces

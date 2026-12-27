@@ -356,6 +356,40 @@ fn recipe_and_urdf_animations_render_and_export() {
 }
 
 #[test]
+fn collisions_are_found_and_fixed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("demo.c3d");
+    let mut client = Client::start();
+    let gate = |wall: f64| {
+        json!({ "project": project, "size": 64, "recipe": { "name": "gate", "resolution": 32,
+            "parts": [
+                { "name": "wall", "shape": { "op": "box", "size": [0.2, 1, 1], "at": [0, wall, 0] } },
+                { "name": "bar", "joint": { "type": "revolute", "axis": "z", "at": [-1, 0, 0], "limits": [0, 90] },
+                  "shape": { "op": "box", "size": [2, 0.1, 0.1] } }],
+            "animations": [{ "name": "open", "duration": 1, "tracks": [
+                { "part": "bar", "keys": [[0, 0], [1, 90]] }] }] } })
+    };
+    let check = json!({ "project": project, "animation": "open", "size": 64 });
+    client.call("model_build", gate(1.2)).expect("build");
+    let hit = client.call("check_motion", check.clone()).expect("check");
+    image(&hit);
+    let report: Value = serde_json::from_str(hit[1]["text"].as_str().expect("text")).expect("json");
+    assert_eq!(report["collisions"][0]["parts"], json!(["wall", "bar"]));
+    let message = client
+        .call(
+            "check_motion",
+            json!({ "project": project, "tolerance": -1 }),
+        )
+        .expect_err("tolerance");
+    assert!(message.contains("tolerance"), "{message}");
+
+    client.call("model_build", gate(3.0)).expect("build");
+    let clear = client.call("check_motion", check).expect("check");
+    assert_eq!(clear[0]["text"], "No collisions.");
+    assert_eq!(clear.as_array().expect("content").len(), 2);
+}
+
+#[test]
 fn refuses_to_take_over_a_foreign_directory() {
     let temp = tempfile::tempdir().expect("tempdir");
     std::fs::write(temp.path().join("notes.txt"), "mine").expect("write");

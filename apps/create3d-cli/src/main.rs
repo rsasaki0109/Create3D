@@ -99,6 +99,18 @@ enum Command {
         #[arg(long, default_value_t = 20.0)]
         fps: f64,
     },
+    /// Find parts that run into each other when joints move; fails if there are any.
+    CheckMotion {
+        /// Existing project directory.
+        #[arg(long)]
+        project: PathBuf,
+        /// Animation to check. Default: move each joint alone through its range.
+        #[arg(long)]
+        animation: Option<String>,
+        /// Ignore contacts up to this many meters deep. Default: 0.5% of the scene's diagonal.
+        #[arg(long)]
+        tolerance: Option<f64>,
+    },
     /// Export mesh entities from a project to a GLB snapshot.
     ExportGltf {
         /// Existing project directory.
@@ -240,6 +252,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             times,
             fps,
         ),
+        Command::CheckMotion {
+            project,
+            animation,
+            tolerance,
+        } => {
+            let project = Project::open(&project)?;
+            let clip = animation.map(|name| project.animation(&name)).transpose()?;
+            let report = project.check_interference(clip.as_ref(), tolerance)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            match report.collisions.len() {
+                0 => Ok(()),
+                count => Err(format!("{count} colliding pairs").into()),
+            }
+        }
         Command::ExportGltf { project, output } => export_gltf(project, output),
         Command::ExportUsd { project, output } => export_usd(project, output),
         Command::ExportPly {

@@ -83,7 +83,8 @@ impl MeshField {
         &self.report
     }
 
-    pub(crate) fn bounds(&self) -> (Vec3, Vec3) {
+    /// Smallest box around the mesh.
+    pub fn bounds(&self) -> (Vec3, Vec3) {
         self.bounds
     }
 
@@ -117,8 +118,65 @@ impl MeshField {
         }
     }
 
+    /// Distance to the surface for points inside the mesh, 0 for points outside.
+    pub fn depth(&self, p: Vec3) -> f64 {
+        if p.cmplt(self.bounds.0).any() || p.cmpgt(self.bounds.1).any() || !self.contains(p) {
+            return 0.0;
+        }
+        self.unsigned(p)
+    }
+
+    /// Whether a point lies inside the mesh.
+    pub fn contains(&self, p: Vec3) -> bool {
+        let p = self.turn * p;
+        if self.report.watertight {
+            self.crossings(0, p) != 0
+        } else {
+            self.winding(0, p).abs() > 0.5
+        }
+    }
+
+    /// Points covering the surface, corners and edges included, about `count` or
+    /// as many as the mesh has corners.
+    pub fn surface_points(&self, count: usize) -> Vec<Vec3> {
+        let spacing = (self.report.area / count.max(1) as f64).sqrt();
+        let mut points: Vec<Vec3> = Vec::new();
+        for [a, b, c] in &self.triangles {
+            let longest = (*b - *a)
+                .length()
+                .max((*c - *b).length())
+                .max((*a - *c).length());
+            // Long slivers would ask for far more points than their area deserves.
+            let height = (*b - *a).cross(*c - *a).length() / longest;
+            let steps = (longest / spacing).ceil().clamp(1.0, 256.0) as usize;
+            if height < spacing * 0.5 {
+                let (from, to) = [(*a, *b), (*b, *c), (*c, *a)]
+                    .into_iter()
+                    .max_by(|x, y| x.0.distance(x.1).total_cmp(&y.0.distance(y.1)))
+                    .expect("three edges");
+                points.extend((0..=steps).map(|i| from.lerp(to, i as f64 / steps as f64)));
+                points.extend([*a, *b, *c]);
+                continue;
+            }
+            for i in 0..=steps {
+                for j in 0..=steps - i {
+                    let (u, v) = (i as f64 / steps as f64, j as f64 / steps as f64);
+                    points.push(*a + (*b - *a) * u + (*c - *a) * v);
+                }
+            }
+        }
+        // Neighboring triangles share corners and edges.
+        let cell = spacing * 0.5;
+        let mut seen = std::collections::HashSet::new();
+        points.retain(|p| seen.insert((*p / cell).round().as_i64vec3().to_array()));
+        for p in &mut points {
+            *p = self.turn.conjugate() * *p;
+        }
+        points
+    }
+
     /// Distance to the closest triangle.
-    pub(crate) fn unsigned(&self, p: Vec3) -> f64 {
+    pub fn unsigned(&self, p: Vec3) -> f64 {
         self.closest_distance(self.turn * p)
     }
 

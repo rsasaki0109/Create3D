@@ -95,8 +95,11 @@ also repeated goes with the copy of the same number.
 - `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
   as `center + swing * sin(...)`, with whole `cycles` per clip. It always loops cleanly.
 - To loop with `keys`, end in the pose you start in, or on whole turns.
-- Check motion with `render` and `animation`; the image after a build shows the rest pose. Look
-  for parts running into each other: nothing checks that for you.
+- Check motion with `render` and `animation`; the image after a build shows the rest pose.
+- Then call `check_motion`, with the animation and without. It lists parts that motion pushes
+  into each other, and how far each joint can go; set `limits` to that.
+- Parts may overlap where they turn on each other if one of them is round about the axis there,
+  like a pin in a hole. A square peg turning in a block is a collision.
 
 ## Imported meshes
 

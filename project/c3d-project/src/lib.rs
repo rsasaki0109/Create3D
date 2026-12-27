@@ -8,6 +8,7 @@ mod error;
 mod export;
 mod gsplat;
 mod import;
+mod interference;
 mod manifest;
 mod model;
 mod pointcloud;
@@ -28,6 +29,7 @@ pub use c3d_solid::{MeshReport, Recipe, DEFAULT_RESOLUTION, MAX_RESOLUTION, MIN_
 pub use error::{ProjectError, ProjectResult};
 pub use gsplat::GaussianSplatImportReport;
 pub use import::ImportReport;
+pub use interference::{Collision, InterferenceReport, JointValue, Overlap, RangeReport};
 pub use manifest::ProjectManifest;
 pub use model::{ModelBuildReport, ModelPartReport};
 pub use pointcloud::PointCloudImportReport;

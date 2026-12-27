@@ -245,7 +245,7 @@ fn append_node(
     }
 }
 
-fn append(out: &mut MeshAssetData, mesh: &MeshAssetData, transform: Mat4) {
+pub(crate) fn append(out: &mut MeshAssetData, mesh: &MeshAssetData, transform: Mat4) {
     let offset = out.positions.len() as u32;
     out.positions.extend(
         mesh.positions

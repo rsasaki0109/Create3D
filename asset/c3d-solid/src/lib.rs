@@ -24,6 +24,7 @@ use thiserror::Error;
 
 pub use analyze::{analyze_mesh, MeshReport};
 pub use field::MeshField;
+pub use mesher::parallel_map;
 pub use recipe::{
     Joint, JointKind, Part, Recipe, Surface, Texture, TextureSource, DEFAULT_RESOLUTION,
     MAX_RESOLUTION, MIN_RESOLUTION,

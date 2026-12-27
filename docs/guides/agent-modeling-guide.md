@@ -29,6 +29,7 @@ paths the agent passes, with your user's permissions, and makes no network conne
 | `model_get` | Read a model's recipe back |
 | `scene_list`, `entity_transform`, `entity_delete` | Arrange the scene |
 | `render` | Look from any angle, zoom in with `focus`, or see an animation at several times |
+| `check_motion` | Find parts that collide when joints move, and how far each joint can go |
 | `animation_set` | Animate joints that did not come from a recipe, such as a URDF robot's |
 | `mesh_import` | Bring in GLB/glTF, STL, or Collada (or a scene entity) to cut, join, or hollow in recipes |
 | `image_import` | Make a PNG or JPEG usable as a part's texture |
@@ -53,7 +54,10 @@ Animations render to a contact sheet or a GIF:
 ```bash
 cargo run --release -p create3d-cli -- build --recipe samples/recipes/walker.json --output /tmp/walker.c3d
 cargo run --release -p create3d-cli -- render --project /tmp/walker.c3d --views iso --output /tmp/walker.gif
+cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --animation trot
 ```
+
+`check-motion` fails when parts collide, so it can guard a model in CI.
 
 ## How it works
 
@@ -67,6 +71,11 @@ cargo run --release -p create3d-cli -- render --project /tmp/walker.c3d --views 
   desktop editor, and live joint states apply to them too. `c3d-animation` stores a clip as joint
   values over time in `animations/<name>.c3danim.json` and bakes it to transforms on export.
 
+- `check_motion` moves up to a few thousand surface points of each part through every other part.
+  What counts is depth in places the parts did not occupy with all joints at 0, so pins may turn in
+  their holes. Contacts shallower than 0.5% of the scene's diagonal are ignored by default,
+  because round parts are polygons.
+
 ## Limits
 
 - Curves are approximated on a grid; check `max_deviation`. Millimeter detail on a large part
@@ -74,7 +83,10 @@ cargo run --release -p create3d-cli -- render --project /tmp/walker.c3d --views 
 - One surface look per part: color, metallic, roughness, emissive, and one base color texture.
   Textures are projected from six sides; there is no hand-made UV layout and there are no normal maps.
 - No bevel-by-edge or sculpting.
-- Animation moves rigid parts by joints. No skinning, inverse kinematics, physics, or collision checks.
+- Animation moves rigid parts by joints. No skinning, inverse kinematics, or physics.
+- `check_motion` measures overlap, not clearance. It can miss thin parts passing through each other,
+  because their depth stays under the tolerance (pass a smaller one), and it does not try joints in
+  combination unless an animation does.
 - USD files hold one animation, GLB files all. glTF import drops animations. The desktop editor
   does not play them.
 - Meshes used in recipes are resampled on the grid and lose materials and UVs; check
