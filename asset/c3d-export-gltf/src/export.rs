@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use c3d_animation::{NodeAnimation, Values};
 use c3d_asset_material::MaterialAssetData;
 use c3d_asset_mesh::MeshAssetData;
 use c3d_asset_pointcloud::{PointCloudAssetData, PointCloudChunkPayload};
@@ -50,13 +51,17 @@ pub struct GltfExportReport {
     pub point_count: u64,
     /// Number of embedded texture images written.
     pub texture_count: usize,
+    /// Number of animations written.
+    pub animation_count: usize,
     /// Output file size in bytes.
     pub byte_length: u64,
 }
 
 /// Export a SceneDB document with mesh and point cloud assets to a binary GLB file.
+#[allow(clippy::too_many_arguments)]
 pub fn export_scene_glb(
     scene: &SceneDoc,
+    animations: &[NodeAnimation],
     mesh_loader: impl Fn(AssetId) -> Result<MeshAssetData, ExportError>,
     material_loader: impl Fn(AssetId) -> Result<MaterialAssetData, ExportError>,
     texture_loader: impl Fn(AssetId) -> Result<TextureExportData, ExportError>,
@@ -86,6 +91,11 @@ pub fn export_scene_glb(
         return Err(ExportError::EmptyScene);
     }
 
+    for animation in animations {
+        builder.add_animation(animation);
+    }
+
+    let animation_count = builder.animations.len();
     let mesh_count = builder.mesh_count;
     let point_cloud_count = builder.point_cloud_count;
     let point_count = builder.point_count;
@@ -104,6 +114,7 @@ pub fn export_scene_glb(
         point_cloud_count,
         point_count,
         texture_count,
+        animation_count,
         byte_length,
     })
 }
@@ -162,12 +173,14 @@ fn export_entity_tree(
         return Ok(None);
     }
 
-    Ok(Some(builder.add_node(
+    let node = builder.add_node(
         entity_label(entity),
         entity.transform,
         mesh_index,
         child_indices,
-    )))
+    );
+    builder.entity_nodes.insert(entity_id, node);
+    Ok(Some(node))
 }
 
 fn entity_label(entity: &Entity) -> String {
@@ -248,6 +261,8 @@ struct GlbBuilder {
     textures: Vec<Value>,
     texture_indices: HashMap<AssetId, usize>,
     nodes: Vec<Value>,
+    entity_nodes: HashMap<EntityId, usize>,
+    animations: Vec<Value>,
     mesh_count: usize,
     point_cloud_count: usize,
     point_count: u64,
@@ -268,6 +283,8 @@ impl GlbBuilder {
             textures: Vec::new(),
             texture_indices: HashMap::new(),
             nodes: Vec::new(),
+            entity_nodes: HashMap::new(),
+            animations: Vec::new(),
             mesh_count: 0,
             point_cloud_count: 0,
             point_count: 0,
@@ -422,8 +439,8 @@ impl GlbBuilder {
         let color = resolved.base_color;
         let mut pbr = json!({
             "baseColorFactor": [color[0], color[1], color[2], color[3]],
-            "metallicFactor": 0.0,
-            "roughnessFactor": 0.9
+            "metallicFactor": resolved.metallic,
+            "roughnessFactor": resolved.roughness
         });
         if let Some(texture_id) = material.base_color_texture {
             let texture_index = self.texture_index(texture_id, texture_loader)?;
@@ -432,7 +449,8 @@ impl GlbBuilder {
         let material_index = self.materials.len();
         self.materials.push(json!({
             "name": format!("material-{material_index}"),
-            "pbrMetallicRoughness": pbr
+            "pbrMetallicRoughness": pbr,
+            "emissiveFactor": resolved.emissive.map(|v| v.clamp(0.0, 1.0))
         }));
         Ok(material_index)
     }
@@ -449,7 +467,7 @@ impl GlbBuilder {
         if self.samplers.is_empty() {
             self.samplers.push(json!({
                 "magFilter": 9729,
-                "minFilter": 9729,
+                "minFilter": 9987,
                 "wrapS": 10497,
                 "wrapT": 10497
             }));
@@ -498,6 +516,59 @@ impl GlbBuilder {
         self.nodes.push(node);
         self.node_count += 1;
         index
+    }
+
+    /// Channels of entities that were not exported are dropped.
+    fn add_animation(&mut self, animation: &NodeAnimation) {
+        let (mut samplers, mut channels) = (Vec::new(), Vec::new());
+        for channel in &animation.channels {
+            let Some(node) = self.entity_nodes.get(&channel.entity).copied() else {
+                continue;
+            };
+            let (path, kind, values): (_, _, Vec<f32>) = match &channel.values {
+                Values::Translation(values) => (
+                    "translation",
+                    "VEC3",
+                    values.iter().flat_map(|v| v.to_array()).collect(),
+                ),
+                Values::Rotation(values) => (
+                    "rotation",
+                    "VEC4",
+                    values.iter().flat_map(|v| v.to_array()).collect(),
+                ),
+            };
+            let count = channel.times.len();
+            let input = self.float_accessor(&channel.times, "SCALAR", count);
+            // Players need the time range up front.
+            self.accessors[input]["min"] = json!([channel.times[0]]);
+            self.accessors[input]["max"] = json!([channel.times[count - 1]]);
+            let output = self.float_accessor(&values, kind, count);
+            let interpolation = if channel.step { "STEP" } else { "LINEAR" };
+            channels.push(json!({
+                "sampler": samplers.len(),
+                "target": { "node": node, "path": path }
+            }));
+            samplers.push(json!({
+                "input": input, "output": output, "interpolation": interpolation
+            }));
+        }
+        if !channels.is_empty() {
+            self.animations.push(json!({
+                "name": animation.name, "samplers": samplers, "channels": channels
+            }));
+        }
+    }
+
+    fn float_accessor(&mut self, values: &[f32], kind: &str, count: usize) -> usize {
+        let offset = align_offset(&mut self.bin);
+        for value in values {
+            self.bin.extend_from_slice(&value.to_le_bytes());
+        }
+        let view = self.buffer_view(offset, values.len() * 4);
+        self.accessors.push(json!({
+            "bufferView": view, "componentType": 5126, "count": count, "type": kind
+        }));
+        self.accessors.len() - 1
     }
 
     fn buffer_view(&mut self, offset: usize, length: usize) -> usize {
@@ -588,6 +659,9 @@ impl GlbBuilder {
             json["samplers"] = json!(self.samplers);
             json["textures"] = json!(self.textures);
         }
+        if !self.animations.is_empty() {
+            json["animations"] = json!(self.animations);
+        }
         GlbDocument {
             json,
             bin: self.bin,
@@ -665,6 +739,7 @@ mod tests {
 
         let report = export_scene_glb(
             project.scene(),
+            &[],
             |asset_id| {
                 project
                     .mesh_asset(asset_id)
@@ -740,6 +815,9 @@ mod tests {
             version: 1,
             base_color: [0.2, 0.4, 0.8, 1.0],
             base_color_texture: Some(texture_id),
+            metallic: 0.25,
+            roughness: 0.5,
+            emissive: [0.0, 1.0, 0.0],
             graph: None,
         };
         let texture = TextureExportData {
@@ -757,6 +835,7 @@ mod tests {
         let output = temp.path().join("textured.glb");
         let report = export_scene_glb(
             &scene,
+            &[],
             |asset| {
                 if asset == mesh_id {
                     Ok(mesh.clone())
@@ -789,6 +868,15 @@ mod tests {
         let gltf = read_glb_json(&output).expect("read glb json");
         assert_eq!(gltf["textures"].as_array().map(Vec::len), Some(1));
         assert!(gltf["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"].is_object());
+        assert_eq!(
+            gltf["materials"][0]["pbrMetallicRoughness"]["metallicFactor"],
+            0.25
+        );
+        assert_eq!(
+            gltf["materials"][0]["pbrMetallicRoughness"]["roughnessFactor"],
+            0.5
+        );
+        assert_eq!(gltf["materials"][0]["emissiveFactor"][1], 1.0);
     }
 
     #[test]
@@ -804,6 +892,7 @@ mod tests {
 
         let report = export_scene_glb(
             project.scene(),
+            &[],
             |asset_id| {
                 project
                     .mesh_asset(asset_id)

@@ -248,14 +248,14 @@ impl Project {
         let material = MaterialAssetData {
             version: 1,
             base_color: color,
-            base_color_texture: None,
             graph: Some(MaterialGraphData::from_base_color(color)),
+            ..MaterialAssetData::default()
         };
         self.store_material(ids, format!("{name}-material"), material)
     }
 }
 
-fn load_urdf_mesh_file(path: &Path) -> ProjectResult<MeshAssetData> {
+pub(crate) fn load_urdf_mesh_file(path: &Path) -> ProjectResult<MeshAssetData> {
     let extension = path
         .extension()
         .and_then(|value| value.to_str())

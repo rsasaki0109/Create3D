@@ -1,0 +1,686 @@
+use serde_json::{json, Value};
+
+use super::*;
+
+fn no_meshes(name: &str) -> Result<std::sync::Arc<MeshField>, String> {
+    Err(format!("no mesh `{name}`"))
+}
+
+fn build(shape: Value) -> BuiltPart {
+    build_at(shape, 48)
+}
+
+fn build_at(shape: Value, resolution: u32) -> BuiltPart {
+    let recipe = Recipe::from_value(json!({
+        "name": "test", "resolution": resolution,
+        "parts": [{ "name": "part", "shape": shape }]
+    }))
+    .expect("recipe");
+    let part = build_recipe(&recipe, &no_meshes)
+        .expect("build")
+        .parts
+        .remove(0);
+    assert!(part.report.mesh.watertight, "{:?}", part.report);
+    part.mesh.validate().expect("valid asset");
+    // The stored f32 render mesh must stay closed too, unless flagged.
+    assert_eq!(
+        analyze_mesh(&part.mesh).watertight,
+        !part
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("touches itself")),
+    );
+    part
+}
+
+fn error(recipe: Value) -> String {
+    Recipe::from_value(recipe)
+        .and_then(|r| build_recipe(&r, &no_meshes))
+        .expect_err("must fail")
+        .to_string()
+}
+
+fn close(actual: f64, expected: f64, relative: f64) {
+    assert!(
+        (actual - expected).abs() <= expected.abs() * relative,
+        "{actual} is not within {relative} of {expected}"
+    );
+}
+
+#[test]
+fn box_is_exact_and_minimal() {
+    let part = build(json!({ "op": "box", "size": [2, 1, 0.5] }));
+    close(part.report.mesh.volume, 1.0, 1e-6);
+    close(part.report.mesh.area, 7.0, 1e-6);
+    assert_eq!(part.report.mesh.triangles, 12);
+    // Creases split each corner three ways.
+    assert_eq!(part.mesh.positions.len(), 24);
+}
+
+#[test]
+fn rotated_box_keeps_sharp_corners() {
+    let part = build(json!({ "op": "box", "size": [1, 1, 1], "rotate": [20, 35, 10] }));
+    close(part.report.mesh.volume, 1.0, 2e-3);
+}
+
+#[test]
+fn curved_primitives_match_closed_forms() {
+    use std::f64::consts::PI;
+    let volume = |shape| build_at(shape, 96).report.mesh.volume;
+    close(volume(json!({"op":"sphere","radius":0.5})), PI / 6.0, 5e-3);
+    close(
+        volume(json!({"op":"cylinder","radius":0.5,"height":1})),
+        PI / 4.0,
+        5e-3,
+    );
+    close(
+        volume(json!({"op":"cone","radius_bottom":0.5,"height":1})),
+        PI / 12.0,
+        5e-3,
+    );
+    close(
+        volume(json!({"op":"torus","radius":1,"tube":0.25})),
+        2.0 * PI * PI * 0.0625,
+        5e-3,
+    );
+    close(
+        volume(json!({"op":"capsule","from":[0,0,0],"to":[1,1,0],"radius":0.2})),
+        PI * 0.04 * 2f64.sqrt() + PI * 0.032 / 3.0,
+        1e-2,
+    );
+}
+
+#[test]
+fn coplanar_booleans_are_clean() {
+    // Shared faces and flush cutters are the classic mesh-boolean failure.
+    let joined = build(json!({ "op": "union", "children": [
+        { "op": "box", "size": [1, 1, 1] },
+        { "op": "box", "size": [1, 1, 1], "at": [1, 0, 0] }
+    ]}));
+    close(joined.report.mesh.volume, 2.0, 1e-6);
+    assert_eq!(joined.report.mesh.shells, 1);
+    let cut = build(json!({ "op": "difference", "children": [
+        { "op": "box", "size": [1, 1, 1] },
+        { "op": "box", "size": [0.5, 1, 1], "at": [0.25, 0, 0] }
+    ]}));
+    close(cut.report.mesh.volume, 0.5, 1e-6);
+}
+
+#[test]
+fn pieces_touching_along_an_edge_stay_manifold() {
+    // Forces ambiguous cells, where plain dual contouring makes 4-face edges.
+    // Whether the contact is flagged depends on rounding at each resolution.
+    let mut flagged = false;
+    for angle in [0, 7, 45] {
+        for resolution in [16, 23, 48] {
+            let part = build_at(
+                json!({ "op": "union", "rotate": [angle, 0, angle], "children": [
+                    { "op": "box", "size": [1, 1, 1] },
+                    { "op": "box", "size": [1, 1, 1], "at": [1, 1, 0] },
+                    { "op": "box", "size": [1, 1, 1], "at": [0, 1, 1] }
+                ]}),
+                resolution,
+            );
+            flagged |= !part.report.warnings.is_empty();
+        }
+    }
+    assert!(flagged);
+}
+
+#[test]
+fn every_cell_configuration_yields_a_closed_mesh() {
+    // A lattice of blobs near the grid scale produces every corner pattern.
+    let gyroid_like: Vec<Value> = (0..60)
+        .map(|i| {
+            let f = |k: i32| f64::from((i * k) % 17) / 4.0;
+            json!({ "op": "sphere", "radius": 0.35, "at": [f(3), f(7), f(11)] })
+        })
+        .collect();
+    for resolution in [8, 11, 14, 17, 20] {
+        build_at(
+            json!({ "op": "union", "children": gyroid_like }),
+            resolution,
+        );
+    }
+}
+
+#[test]
+fn drilled_plate_has_expected_volume() {
+    let part = build_at(
+        json!({ "op": "difference", "children": [
+            { "op": "box", "size": [0.1, 0.01, 0.06] },
+            { "op": "polar_array", "count": 4, "child":
+                { "op": "cylinder", "radius": 0.005, "height": 0.02, "at": [0.02, 0, 0] } }
+        ]}),
+        128,
+    );
+    let hole = std::f64::consts::PI * 0.005f64.powi(2) * 0.01;
+    close(part.report.mesh.volume, 6e-5 - 4.0 * hole, 2e-3);
+    assert!(part.report.max_deviation < part.report.cell_size * 0.5);
+}
+
+#[test]
+fn mirror_reflects_rotated_children() {
+    let arm =
+        json!({ "op": "box", "size": [1, 0.2, 0.3], "at": [1, 0.4, 0], "rotate": [10, 20, 30] });
+    let shape = Shape::parse(
+        json!({ "op": "mirror", "axis": "x", "child": arm }),
+        "s",
+        &no_meshes,
+    )
+    .expect("ok");
+    for p in [[0.9, 0.5, 0.1], [1.4, 0.7, -0.2], [0.3, 0.1, 0.2]] {
+        let p = Vec3::from(p);
+        let q = Vec3::new(-p.x, p.y, p.z);
+        assert!((shape.distance(p) - shape.distance(q)).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn shell_leaves_a_reported_cavity() {
+    let part = build(json!({ "op": "shell", "thickness": 0.1, "child":
+        { "op": "box", "size": [1, 1, 1] } }));
+    close(part.report.mesh.volume, 1.0 - 0.512, 1e-6);
+    assert_eq!(part.report.mesh.shells, 2);
+    assert!(part.report.warnings[0].contains("cavities"));
+}
+
+#[test]
+fn profiles_revolve_and_extrude() {
+    let l = json!([[0, 0], [2, 0], [2, 1], [1, 1], [1, 2], [0, 2]]);
+    let extruded = build(json!({ "op": "extrude", "points": l, "height": 0.5 }));
+    close(extruded.report.mesh.volume, 1.5, 1e-6);
+    let tube = build_at(
+        json!({ "op": "revolve", "points": [[0.5, 0], [1, 0], [1, 1], [0.5, 1]] }),
+        96,
+    );
+    close(tube.report.mesh.volume, std::f64::consts::PI * 0.75, 5e-3);
+}
+
+#[test]
+fn parameters_drive_geometry() {
+    let recipe = Recipe::from_value(json!({
+        "name": "p",
+        "parameters": { "half": "=width / 2", "width": 0.4, "n": 3 },
+        "parts": [{ "name": "a", "resolution": 32, "shape":
+            { "op": "linear_array", "count": "=n", "step": ["=width * 2", 0, 0],
+              "child": { "op": "box", "size": ["=width", "=half", "=max(half, 0.1) + 2 * 0.1"] } } }]
+    }))
+    .expect("recipe");
+    let report = &build_recipe(&recipe, &no_meshes).expect("build").parts[0].report;
+    assert_eq!(report.mesh.shells, 3);
+    close(report.mesh.volume, 3.0 * 0.4 * 0.2 * 0.4, 1e-5);
+}
+
+#[test]
+fn builds_are_deterministic() {
+    let shape = json!({ "op": "union", "smooth": 0.1, "children": [
+        { "op": "sphere", "radius": 0.5 },
+        { "op": "box", "size": [1, 0.2, 0.4], "at": [0.4, 0, 0] }
+    ]});
+    assert_eq!(build(shape.clone()), build(shape));
+}
+
+#[test]
+fn undersampled_details_are_reported() {
+    let recipe = Recipe::from_value(json!({ "name": "t", "resolution": 32, "parts": [
+        { "name": "a", "shape": { "op": "union", "children": [
+            { "op": "box", "size": [1, 1, 1] },
+            { "op": "cylinder", "radius": 0.005, "height": 2 }
+        ]}}
+    ]}))
+    .expect("recipe");
+    let part = build_recipe(&recipe, &no_meshes)
+        .expect("build")
+        .parts
+        .remove(0);
+    assert!(part.report.warnings[0].contains("smallest feature"));
+}
+
+#[test]
+fn errors_point_at_the_fault() {
+    let part = |shape: Value| json!({ "name": "t", "parts": [{ "name": "a", "shape": shape }] });
+    let message = error(part(json!({ "op": "union", "children": [
+        { "op": "sphere", "radius": 1 }, { "op": "sphere", "raduis": 1 }
+    ]})));
+    assert!(
+        message.starts_with("parts[0].shape.children[1]"),
+        "{message}"
+    );
+    assert!(message.contains("raduis"), "{message}");
+
+    let message = error(part(json!({ "op": "sphere", "radius": "=r * 2" })));
+    assert!(message.contains("unknown parameter `r`"), "{message}");
+
+    let message = error(part(json!({ "op": "intersect", "children": [
+        { "op": "sphere", "radius": 1 }, { "op": "sphere", "radius": 1, "at": [5, 0, 0] }
+    ]})));
+    assert!(message.contains("empty"), "{message}");
+
+    let message = error(json!({ "name": "t", "parameters": { "a": "=b", "b": "=a" },
+        "parts": [{ "name": "a", "shape": { "op": "sphere", "radius": 1 } }] }));
+    assert!(message.contains("circular"), "{message}");
+
+    let message = error(part(
+        json!({ "op": "linear_array", "count": 1000, "step": [1, 0, 0],
+        "child": { "op": "linear_array", "count": 1000, "step": [0, 1, 0],
+            "child": { "op": "sphere", "radius": 0.1 } } }),
+    ));
+    assert!(message.contains("split it"), "{message}");
+}
+
+#[test]
+fn normals_follow_the_exact_surface() {
+    // Sloped so that neither the side nor the caps align with the grid.
+    let part = build(json!({ "op": "cylinder", "radius": 0.5, "height": 1, "rotate": [0, 0, 30] }));
+    let axis = Vec3::new(-0.5, 0.75f64.sqrt(), 0.0);
+    let mut off = 0;
+    for (p, n) in part.mesh.positions.iter().zip(&part.mesh.normals) {
+        let p = Vec3::new(p[0].into(), p[1].into(), p[2].into());
+        let n = Vec3::new(n[0].into(), n[1].into(), n[2].into());
+        let radial = (p - axis * p.dot(axis)).normalize_or_zero();
+        let best = n.dot(axis).abs().max(n.dot(radial));
+        off += usize::from(best < 0.995);
+    }
+    // A few slivers on the rim are tolerated.
+    let count = part.mesh.positions.len();
+    assert!(off * 50 <= count, "{off} of {count} normals are off");
+}
+
+#[test]
+fn sample_recipe_builds() {
+    let text = include_str!("../../../samples/recipes/quadcopter.json");
+    let recipe = Recipe::from_value(serde_json::from_str(text).expect("json")).expect("recipe");
+    for part in build_recipe(&recipe, &no_meshes).expect("build").parts {
+        assert!(part.report.mesh.watertight, "{}", part.name);
+        assert!(part.report.mesh.triangles < 15_000, "{}", part.name);
+        assert!(part.report.max_deviation < part.report.cell_size * 0.5);
+    }
+}
+
+/// Build a shape that refers to `source` as the mesh "src".
+fn build_with(source: &MeshAssetData, shape: Value, resolution: u32) -> BuiltPart {
+    let field = std::sync::Arc::new(MeshField::new(source).expect("field"));
+    let recipe = Recipe::from_value(json!({ "name": "t", "resolution": resolution,
+        "parts": [{ "name": "a", "shape": shape }] }))
+    .expect("recipe");
+    let part = build_recipe(&recipe, &|_| Ok(field.clone()))
+        .expect("build")
+        .parts
+        .remove(0);
+    assert!(part.report.mesh.watertight, "{:?}", part.report);
+    part
+}
+
+fn l_block() -> MeshAssetData {
+    let l = json!([[0, 0], [2, 0], [2, 1], [1, 1], [1, 2], [0, 2]]);
+    build(json!({ "op": "extrude", "points": l, "height": 1 })).mesh
+}
+
+#[test]
+fn imported_meshes_take_part_in_booleans() {
+    let source = l_block();
+    let same = build_with(&source, json!({ "op": "mesh", "name": "src" }), 64);
+    close(same.report.mesh.volume, 3.0, 1e-5);
+    assert!(same.report.max_detail_loss.expect("measured") < 1e-5);
+    // Remove the short leg with a flush cutter, leaving a plain box.
+    let cut = build_with(
+        &source,
+        json!({ "op": "difference", "children": [
+            { "op": "mesh", "name": "src", "rotate": [0, 90, 0], "scale": 0.5 },
+            { "op": "box", "size": [1, 1, 1], "at": [0, 1, 0] }
+        ]}),
+        64,
+    );
+    close(cut.report.mesh.volume, 0.25, 1e-5);
+}
+
+#[test]
+fn mirrored_meshes_reflect() {
+    let field = std::sync::Arc::new(MeshField::new(&l_block()).expect("field"));
+    let raw = json!({ "op": "mirror", "axis": "x", "child":
+        { "op": "mesh", "name": "s", "at": [3, 0, 0], "rotate": [0, 40, 15] } });
+    let shape = Shape::parse(raw, "s", &|_| Ok(field.clone())).expect("ok");
+    for p in [[3.5, 0.6, 0.1], [4.4, 1.0, -0.8], [2.5, 0.1, 0.2]] {
+        let p = Vec3::from(p);
+        let q = Vec3::new(-p.x, p.y, p.z);
+        assert!((shape.distance(p) - shape.distance(q)).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn messy_meshes_still_have_an_inside() {
+    let cube = build(json!({ "op": "box", "size": [1, 1, 1] })).mesh;
+    let mut inverted = cube.clone();
+    inverted
+        .indices
+        .chunks_exact_mut(3)
+        .for_each(|t| t.swap(0, 1));
+    let solid = json!({ "op": "mesh", "name": "src" });
+    close(
+        build_with(&inverted, solid.clone(), 32).report.mesh.volume,
+        1.0,
+        1e-5,
+    );
+
+    // Two overlapping cubes in one mesh become a single solid.
+    let mut doubled = cube.clone();
+    let offset = cube.positions.len() as u32;
+    doubled
+        .positions
+        .extend(cube.positions.iter().map(|p| [p[0] + 0.5, p[1], p[2]]));
+    doubled
+        .indices
+        .extend(cube.indices.iter().map(|i| i + offset));
+    doubled.normals.clear();
+    let merged = build_with(&doubled, solid.clone(), 48);
+    close(merged.report.mesh.volume, 1.5, 1e-5);
+    assert_eq!(merged.report.mesh.shells, 1);
+
+    // A missing side is capped with a bulge or dent instead of failing.
+    let mut open = cube;
+    let drop = |t: &[u32]| t.iter().all(|i| open.positions[*i as usize][1] > 0.49);
+    open.indices = open
+        .indices
+        .chunks_exact(3)
+        .filter(|t| !drop(t))
+        .flatten()
+        .copied()
+        .collect();
+    assert!(!analyze_mesh(&open).watertight);
+    let capped = build_with(&open, solid, 48).report.mesh;
+    assert!((0.6..1.3).contains(&capped.volume), "{capped:?}");
+    assert_eq!(capped.shells, 1);
+}
+
+#[test]
+fn winding_and_distance_match_brute_force() {
+    let shape = json!({ "op": "union", "children": [
+        { "op": "torus", "radius": 1, "tube": 0.3 }, { "op": "box", "size": [0.5, 2, 0.5] } ]});
+    let part = build(shape.clone());
+    let field = MeshField::new(&part.mesh).expect("field");
+    let exact = Shape::parse(shape, "s", &no_meshes).expect("shape");
+    let mut leaky = part.mesh.clone();
+    leaky.indices.truncate(leaky.indices.len() - 3);
+    let leaky = MeshField::new(&leaky).expect("field");
+    assert!(field.report().watertight && !leaky.report().watertight);
+    for i in 0..4000 {
+        let f = |k: f64| (f64::from(i) * k).fract() * 3.0 - 1.5;
+        let p = Vec3::new(f(0.618), f(0.414), f(0.732));
+        let (a, b) = (field.distance(p), exact.distance(p));
+        // Ray crossings and solid angles must agree away from the missing triangle.
+        if b.abs() > 0.05 {
+            assert_eq!(a < 0.0, leaky.distance(p) < 0.0, "{p}");
+        }
+        // Outside, both are true distances; inside, the union only gives a bound.
+        if b > 0.02 {
+            assert!((a - b).abs() < 0.02, "{p}: {a} {b}");
+        } else if b < -0.02 {
+            assert!(a < b + 0.02, "{p}: {a} {b}");
+        }
+    }
+}
+
+#[test]
+fn lost_import_detail_is_reported() {
+    let source = build_at(
+        json!({ "op": "union", "children": [
+            { "op": "box", "size": [1, 1, 1] },
+            { "op": "box", "size": [0.02, 0.4, 0.02], "at": [0, 0.6, 0] }
+        ]}),
+        200,
+    );
+    let coarse = build_with(&source.mesh, json!({ "op": "mesh", "name": "src" }), 12);
+    assert!(
+        coarse.report.warnings.iter().any(|w| w.contains("detail")),
+        "{:?}",
+        coarse.report
+    );
+}
+
+fn textured(texture: Value) -> BuiltPart {
+    let recipe = Recipe::from_value(json!({ "name": "t", "parts": [{ "name": "a",
+        "resolution": 24, "texture": texture, "shape": { "op": "box", "size": [2, 1, 1] } }] }))
+    .expect("recipe");
+    build_recipe(&recipe, &no_meshes)
+        .expect("build")
+        .parts
+        .remove(0)
+}
+
+/// UV of the corner of a side, found by its position and normal.
+fn uv_at(part: &BuiltPart, position: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+    let near = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+    let mesh = &part.mesh;
+    let index = (0..mesh.positions.len())
+        .find(|i| near(&mesh.positions[*i], &position) && near(&mesh.normals[*i], &normal))
+        .expect("corner");
+    mesh.uvs[index].map(|v| (v * 1000.0).round() / 1000.0)
+}
+
+#[test]
+fn textures_read_upright_on_every_side() {
+    let part = textured(json!({ "image": "label" }));
+    part.mesh.validate().expect("valid");
+    // Top left of the image, as seen when facing each side.
+    assert_eq!(uv_at(&part, [-1.0, 0.5, 0.5], [0.0, 0.0, 1.0]), [0.0, 0.0]);
+    assert_eq!(uv_at(&part, [1.0, 0.5, -0.5], [0.0, 0.0, -1.0]), [0.0, 0.0]);
+    assert_eq!(uv_at(&part, [1.0, 0.5, 0.5], [1.0, 0.0, 0.0]), [0.0, 0.0]);
+    assert_eq!(
+        uv_at(&part, [-1.0, 0.5, -0.5], [-1.0, 0.0, 0.0]),
+        [0.0, 0.0]
+    );
+    assert_eq!(uv_at(&part, [-1.0, 0.5, -0.5], [0.0, 1.0, 0.0]), [0.0, 0.0]);
+    assert_eq!(
+        uv_at(&part, [-1.0, -0.5, 0.5], [0.0, -1.0, 0.0]),
+        [0.0, 0.0]
+    );
+    assert_eq!(uv_at(&part, [1.0, -0.5, 0.5], [0.0, 0.0, 1.0]), [1.0, 1.0]);
+}
+
+#[test]
+fn tiles_have_real_world_size() {
+    let part = textured(json!({ "pattern": "checker", "size": 0.5 }));
+    assert_eq!(uv_at(&part, [1.0, -0.5, 0.5], [0.0, 0.0, 1.0]), [4.0, 2.0]);
+    assert!(build(json!({ "op": "sphere", "radius": 1 }))
+        .mesh
+        .uvs
+        .is_empty());
+}
+
+#[test]
+fn bad_surfaces_are_explained() {
+    let with = |key: &str, value: Value| {
+        let mut part = json!({ "name": "a", "shape": { "op": "sphere", "radius": 1 } });
+        part[key] = value;
+        error(json!({ "name": "t", "parts": [part] }))
+    };
+    assert!(with("roughness", json!(2)).contains("parts[0].roughness"));
+    assert!(with("texture", json!({ "pattern": "plaid" })).contains("checker"));
+    assert!(with("texture", json!({})).contains("either"));
+    assert!(with("texture", json!({ "pattern": "wood", "size": 0 })).contains("size"));
+}
+
+fn jointed(parts: Value, animations: Value) -> Result<BuiltModel, SolidError> {
+    let recipe = Recipe::from_value(json!({ "name": "t", "resolution": 8,
+        "parameters": { "speed": 90 }, "parts": parts, "animations": animations }))?;
+    build_recipe(&recipe, &no_meshes)
+}
+
+fn ball(name: &str, extra: Value) -> Value {
+    let mut part = json!({ "name": name, "shape": { "op": "sphere", "radius": 0.1 } });
+    let extra = extra.as_object().expect("object").clone();
+    part.as_object_mut().expect("object").extend(extra);
+    part
+}
+
+#[test]
+fn repeated_parts_pair_up_and_move_apart() {
+    let hinge = json!({ "type": "revolute", "axis": "x", "at": ["=i", 0, 0], "limits": [-90, 90] });
+    let model = jointed(
+        json!([
+            ball("body", json!({})),
+            ball(
+                "hip",
+                json!({ "repeat": 3, "parent": "body", "joint": hinge })
+            ),
+            ball(
+                "knee",
+                json!({ "repeat": 3, "parent": "hip", "joint": hinge })
+            ),
+        ]),
+        json!([{ "name": "walk", "duration": 1, "tracks": [
+            { "part": "hip", "keys": [[0, 0], [1, "=speed * i / 2"]], "ease": "linear" },
+            { "part": "knee_1", "wave": { "swing": 10 } }
+        ] }]),
+    )
+    .expect("model");
+    let names: Vec<_> = model.parts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["body", "hip_0", "hip_1", "hip_2", "knee_0", "knee_1", "knee_2"]
+    );
+    assert_eq!(model.parts[2].parent.as_deref(), Some("body"));
+    assert_eq!(model.parts[5].parent.as_deref(), Some("hip_1"));
+    assert_eq!(model.parts[5].joint.as_ref().expect("joint").at, Vec3::X);
+    let tracks = &model.animations[0].tracks;
+    assert_eq!(tracks.len(), 4);
+    close(tracks[2].keys[1][1], std::f64::consts::FRAC_PI_2, 1e-9);
+}
+
+#[test]
+fn copies_reach_their_own_targets() {
+    // Two sliders per leg make a machine whose answer is plain to see.
+    let slider = |name: &str, axis: &str, parent: Option<&str>| {
+        let mut part = json!({ "joint": { "type": "prismatic", "axis": axis, "limits": [-1, 1] }, "repeat": 2 });
+        if let Some(parent) = parent {
+            part["parent"] = json!(parent);
+        }
+        ball(name, part)
+    };
+    let parts = json!([
+        slider("side", "x", None),
+        slider("up", "y", Some("side")),
+        ball("foot", json!({ "parent": "up", "repeat": 2 }))
+    ]);
+    let reach = |reach: Value| json!([{ "name": "go", "duration": 1, "tracks": [{ "part": "foot", "reach": reach }] }]);
+    let go = json!({ "point": [0, 0, 0], "keys": [[0, ["=0.5 * i", 0.25, 0]]] });
+    let model = jointed(parts.clone(), reach(go)).expect("build");
+    let value = |name: &str| {
+        let tracks = &model.animations[0].tracks;
+        tracks
+            .iter()
+            .find(|t| t.target == name)
+            .expect("track")
+            .keys[0][1]
+    };
+    for (name, expected) in [
+        ("side_0", 0.0),
+        ("side_1", 0.5),
+        ("up_0", 0.25),
+        ("up_1", 0.25),
+    ] {
+        assert!(
+            (value(name) - expected).abs() < 1e-3,
+            "{name}: {}",
+            value(name)
+        );
+    }
+
+    let error = |value: Value| {
+        jointed(parts.clone(), reach(value))
+            .expect_err("fail")
+            .to_string()
+    };
+    let message = error(json!({ "point": [0, 0, 0], "keys": [[0, [3, 0, 0]]] }));
+    assert!(
+        message.contains("`foot_0` cannot reach") && message.contains("`side_0` (1.0"),
+        "{message}"
+    );
+    assert!(error(json!({ "keys": [[0, [0, 0, 0]]] })).contains("`point`"));
+    let message = error(json!({ "point": [0, 0, 0], "from": "sid", "keys": [[0, [0, 0, 0]]] }));
+    assert!(message.contains("no part `sid`"), "{message}");
+}
+
+#[test]
+fn copies_are_held_one_after_another() {
+    let parts = json!([
+        ball(
+            "hand",
+            json!({ "joint": { "type": "prismatic", "axis": "x" } })
+        ),
+        ball("cup", json!({ "repeat": 2 })),
+        ball("tip", json!({ "parent": "hand" }))
+    ]);
+    let clip = |tracks: Value| json!([{ "name": "c", "duration": 4, "tracks": tracks }]);
+    let held =
+        json!([{ "part": "cup", "held": [{ "by": "tip", "from": "=2 * i", "to": "=2 * i + 1" }] }]);
+    let model = jointed(parts.clone(), clip(held)).expect("build");
+    let holds: Vec<_> = model.animations[0]
+        .holds
+        .iter()
+        .map(|h| (h.target.as_str(), h.by.as_str(), h.from, h.to))
+        .collect();
+    assert_eq!(
+        holds,
+        [("cup_0", "tip", 0.0, 1.0), ("cup_1", "tip", 2.0, 3.0)]
+    );
+
+    let error = |tracks: Value| {
+        jointed(parts.clone(), clip(tracks))
+            .expect_err("must fail")
+            .to_string()
+    };
+    let hold = |part: &str, by: &str| json!({ "part": part, "held": [{ "by": by, "from": 0 }] });
+    assert!(error(json!([hold("hand", "cup_0")])).contains("without a `joint`"));
+    assert!(error(json!([hold("cup_0", "hnd")])).contains("no part `hnd`"));
+    let message = error(json!([
+        hold("cup_0", "hand"),
+        { "part": "cup_0", "reach": { "point": [0, 0, 0], "keys": [[0, [0, 0, 0]]] } }
+    ]));
+    assert!(
+        message.contains("use `reach` on what holds it"),
+        "{message}"
+    );
+}
+
+#[test]
+fn broken_mechanisms_are_explained() {
+    let error = |parts: Value, animations: Value| {
+        jointed(parts, animations)
+            .expect_err("must fail")
+            .to_string()
+    };
+    let hinge = |extra: Value| {
+        let mut joint = json!({ "type": "revolute", "axis": "y" });
+        let extra = extra.as_object().expect("object").clone();
+        joint.as_object_mut().expect("object").extend(extra);
+        ball("a", json!({ "joint": joint }))
+    };
+    let clip = |track: Value| json!([{ "name": "c", "duration": 1, "tracks": [track] }]);
+    let none = json!([]);
+    let message = error(json!([ball("a", json!({ "parent": "b" }))]), none.clone());
+    assert!(message.contains("parts[0].parent") && message.contains("no part `b`"));
+    let ring = json!([
+        ball("a", json!({ "parent": "b" })),
+        ball("b", json!({ "parent": "a" }))
+    ]);
+    assert!(error(ring, none.clone()).contains("itself"));
+    let message = error(json!([hinge(json!({ "axis": [0, 0, 0] }))]), none.clone());
+    assert!(message.contains("axis"));
+    let message = error(json!([hinge(json!({ "limits": [10, 20] }))]), none.clone());
+    assert!(message.contains("around 0"));
+    assert!(error(json!([ball("a", json!({ "repeat": 0 }))]), none).contains("repeat"));
+
+    let still = json!([ball("a", json!({}))]);
+    let track = json!({ "part": "a", "keys": [[0, 0]] });
+    assert!(error(still, clip(track)).contains("no `joint`"));
+    let limited = json!([hinge(json!({ "limits": [-45, 45] }))]);
+    let track = json!({ "part": "a", "keys": [[0, 0], [1, 60]] });
+    let message = error(limited, clip(track));
+    assert!(
+        message.contains("animations[0].tracks[0]") && message.contains("-45.0000 to 45.0000"),
+        "{message}"
+    );
+}

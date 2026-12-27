@@ -1,0 +1,20 @@
+[package]
+name = "c3d-solid"
+description = "Parametric solid modeling from JSON recipes: SDF booleans, sharp-feature meshing, mesh analysis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+c3d-animation.workspace = true
+c3d-asset-mesh.workspace = true
+c3d-core.workspace = true
+c3d-texture.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

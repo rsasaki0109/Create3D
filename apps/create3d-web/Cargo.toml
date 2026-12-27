@@ -1,0 +1,23 @@
+[package]
+name = "create3d-web"
+description = "Create3D in a web page: modeling and rendering compiled to WebAssembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+c3d-core.workspace = true
+c3d-project.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

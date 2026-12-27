@@ -1,0 +1,443 @@
+//! Drives the real binary the way an MCP client does.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use base64::Engine;
+use serde_json::{json, Value};
+
+struct Client {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Client {
+    fn start() -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_create3d-mcp"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start server");
+        Self {
+            input: child.stdin.take().expect("stdin"),
+            output: BufReader::new(child.stdout.take().expect("stdout")),
+            child,
+            next_id: 0,
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        writeln!(self.input, "{line}").expect("write");
+    }
+
+    fn receive(&mut self) -> Value {
+        let mut line = String::new();
+        self.output.read_line(&mut line).expect("read");
+        serde_json::from_str(&line).expect("one JSON message per line")
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string(),
+        );
+        let reply = self.receive();
+        assert_eq!(reply["id"], id);
+        reply
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value) -> Result<Value, String> {
+        let reply = self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        );
+        let result = &reply["result"];
+        if result["isError"] == true {
+            Err(result["content"][0]["text"].as_str().expect("text").into())
+        } else {
+            Ok(result["content"].clone())
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn body(content: &Value) -> Value {
+    serde_json::from_str(content[0]["text"].as_str().expect("text")).expect("json body")
+}
+
+/// Base64 data of the only image in a result.
+fn image(content: &Value) -> &str {
+    let mut images = content.as_array().expect("content").iter();
+    images.find_map(|c| c["data"].as_str()).expect("image")
+}
+
+#[test]
+fn protocol_basics() {
+    let mut client = Client::start();
+    let reply = client.request("initialize", json!({ "protocolVersion": "2025-03-26" }));
+    assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
+    // Notifications are silent, so the next line answers the ping.
+    client.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    assert_eq!(client.request("ping", json!({}))["result"], json!({}));
+
+    client.send("not json");
+    assert_eq!(client.receive()["error"]["code"], -32700);
+    assert_eq!(client.request("nope", json!({}))["error"]["code"], -32601);
+    let unknown = client.request("tools/call", json!({ "name": "nope" }));
+    assert_eq!(unknown["error"]["code"], -32602);
+
+    // Every advertised tool must exist and survive empty arguments.
+    let tools = client.request("tools/list", json!({}));
+    for tool in tools["result"]["tools"].as_array().expect("tools") {
+        let reply = client.request("tools/call", json!({ "name": tool["name"] }));
+        assert!(reply["result"]["content"][0]["text"].is_string(), "{reply}");
+    }
+}
+
+#[test]
+fn model_measure_adjust_export() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("demo.c3d");
+    let mut client = Client::start();
+    let recipe = json!({
+        "name": "plate",
+        "parameters": { "width": 0.1 },
+        "resolution": 48,
+        "parts": [{ "name": "body", "shape": { "op": "difference", "children": [
+            { "op": "box", "size": ["=width", 0.02, 0.05] },
+            { "op": "cylinder", "radius": 0.01, "height": 0.04 }
+        ]}}]
+    });
+
+    let mut broken = recipe.clone();
+    broken["parts"][0]["shape"]["children"][1]["radius"] = json!("=widht / 10");
+    let message = client
+        .call(
+            "model_build",
+            json!({ "project": project, "recipe": broken }),
+        )
+        .expect_err("typo");
+    assert!(
+        message.contains("children[1].radius") && message.contains("widht"),
+        "{message}"
+    );
+    assert!(
+        !project.exists(),
+        "a rejected recipe must not leave a project behind"
+    );
+
+    let built = client
+        .call(
+            "model_build",
+            json!({ "project": project, "recipe": recipe, "size": 64 }),
+        )
+        .expect("build");
+    let part = &body(&built)["parts"][0];
+    assert_eq!(part["watertight"], true);
+    assert_eq!(part["size"], json!([0.1, 0.02, 0.05]));
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(built[2]["data"].as_str().expect("image"))
+        .expect("base64");
+    assert!(png.starts_with(b"\x89PNG"));
+
+    let changed = client
+        .call(
+            "model_set_parameters",
+            json!({
+                "project": project, "model": "plate", "parameters": { "width": 0.2 }, "size": 64
+            }),
+        )
+        .expect("set");
+    assert_eq!(body(&changed)["parts"][0]["size"][0], 0.2);
+    assert_eq!(body(&changed)["root"], body(&built)["root"]);
+    let saved = client
+        .call("model_get", json!({ "project": project, "model": "plate" }))
+        .expect("get");
+    assert_eq!(body(&saved)["parameters"]["width"], 0.2);
+
+    let root = body(&built)["root"].clone();
+    client
+        .call("entity_transform", json!({
+            "project": project, "entity": root, "translation": [0, 1, 0], "rotation": [10, 20, 30]
+        }))
+        .expect("transform");
+    let scene = body(
+        &client
+            .call("scene_list", json!({ "project": project }))
+            .expect("list"),
+    );
+    let entity = scene["entities"]
+        .as_array()
+        .expect("entities")
+        .iter()
+        .find(|e| e["id"] == root)
+        .expect("root");
+    assert_eq!(entity["translation"], json!([0.0, 1.0, 0.0]));
+    for (axis, expected) in [10.0, 20.0, 30.0].into_iter().enumerate() {
+        let angle = entity["rotation"][axis].as_f64().expect("angle");
+        assert!((angle - expected).abs() < 1e-3);
+    }
+
+    // An entity can be turned into a solid and cut in another recipe.
+    client
+        .call(
+            "mesh_import",
+            json!({ "project": project, "name": "placed", "entity": root }),
+        )
+        .expect("mesh import");
+    let cut = client
+        .call(
+            "model_build",
+            json!({ "project": project, "size": 64, "recipe": {
+                "name": "cut", "resolution": 48, "parts": [{ "name": "a", "shape":
+                    { "op": "difference", "children": [
+                        { "op": "mesh", "name": "placed" },
+                        { "op": "box", "size": [1, 1, 1], "at": [0.5, 1, 0] }
+                    ]} }]
+            }}),
+        )
+        .expect("cut");
+    assert_eq!(body(&cut)["parts"][0]["watertight"], true);
+    assert!(body(&cut)["parts"][0]["max"][0].as_f64().expect("x").abs() < 1e-4);
+
+    // The exported file must survive a round trip through the importer.
+    let glb = temp.path().join("plate.glb");
+    client
+        .call("export", json!({ "project": project, "path": glb }))
+        .expect("export");
+    let copy = temp.path().join("copy.c3d");
+    client
+        .call("import_gltf", json!({ "project": copy, "path": glb }))
+        .expect("import");
+    client
+        .call(
+            "render",
+            json!({ "project": copy, "views": ["iso"], "size": 64 }),
+        )
+        .expect("render");
+    let studio = |samples: u32| json!({ "project": copy, "views": ["iso"], "size": 32, "look": "studio", "samples": samples });
+    client.call("render", studio(2)).expect("studio");
+    let message = client.call("render", studio(0)).expect_err("no light");
+    assert!(message.contains("samples"), "{message}");
+    client
+        .call("render", json!({ "project": copy, "floor": true }))
+        .expect_err("floor needs the studio");
+}
+
+#[test]
+fn images_texture_parts_and_renders_zoom() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("demo.c3d");
+    let mut client = Client::start();
+    let recipe = json!({ "name": "sign", "resolution": 16, "parts": [{
+        "name": "board", "texture": { "image": "label" },
+        "shape": { "op": "box", "size": [1, 1, 0.1] }
+    }]});
+    let build = json!({ "project": project, "recipe": recipe, "size": 64 });
+    let message = client
+        .call("model_build", build.clone())
+        .expect_err("image is missing");
+    assert!(message.contains("label"), "{message}");
+    assert!(!project.exists());
+
+    // Any rendered PNG serves as an image file.
+    let plain = json!({ "name": "p", "parts": [
+        { "name": "a", "shape": { "op": "sphere", "radius": 1 } }] });
+    let other = temp.path().join("other.c3d");
+    let built = client
+        .call(
+            "model_build",
+            json!({ "project": other, "recipe": plain, "size": 32, "views": ["front"] }),
+        )
+        .expect("build");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(image(&built))
+        .expect("base64");
+    let label = temp.path().join("label.png");
+    std::fs::write(&label, png).expect("write");
+
+    client
+        .call(
+            "image_import",
+            json!({ "project": project, "name": "label", "path": label }),
+        )
+        .expect("image import");
+    client.call("model_build", build).expect("build");
+    let mut shoot = |focus: Value| {
+        client.call(
+            "render",
+            json!({ "project": project, "views": ["orbit:20:10"], "size": 64, "focus": focus }),
+        )
+    };
+    let near = shoot(json!([0, 0, 0, 0.2])).expect("near");
+    let far = shoot(json!([0, 0, 0, 2])).expect("far");
+    assert_ne!(image(&near), image(&far));
+    assert!(shoot(json!([0, 0, 0, -1])).is_err());
+}
+
+#[test]
+fn recipe_and_urdf_animations_render_and_export() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("demo.c3d");
+    let mut client = Client::start();
+    let mut recipe = json!({ "name": "fan", "resolution": 16,
+        "parts": [{ "name": "blade", "joint": { "type": "revolute", "axis": "z" },
+            "shape": { "op": "box", "size": [1, 0.2, 0.1] } }],
+        "animations": [{ "name": "spin", "duration": 1, "tracks": [
+            { "part": "blde", "keys": [[0, 0], [1, 360]], "ease": "linear" }] }] });
+    let build = |recipe: &Value| json!({ "project": project, "recipe": recipe, "size": 64 });
+    let message = client
+        .call("model_build", build(&recipe))
+        .expect_err("typo");
+    assert!(message.contains("animations[0].tracks[0]") && message.contains("blde"));
+    assert!(!project.exists());
+    recipe["animations"][0]["tracks"][0]["part"] = json!("blade");
+    let built = client.call("model_build", build(&recipe)).expect("build");
+    assert_eq!(body(&built)["animations"], json!(["fan.spin"]));
+
+    let shoot = |times: Value| json!({ "project": project, "animation": "spin", "times": times, "size": 64, "views": ["front"] });
+    let rest = client.call("render", shoot(json!([0]))).expect("render");
+    let turned = client.call("render", shoot(json!([0.25]))).expect("render");
+    assert_ne!(image(&rest), image(&turned));
+    let message = client.call("render", shoot(json!([2]))).expect_err("late");
+    assert!(message.contains("lasts 1 s"), "{message}");
+    let blade = body(&built)["parts"][0]["entity_id"].clone();
+    let message = client
+        .call(
+            "entity_transform",
+            json!({ "project": project, "entity": blade, "translation": [0, 1, 0] }),
+        )
+        .expect_err("jointed");
+    assert!(message.contains("fan/blade"), "{message}");
+
+    for (file, content) in [
+        ("a.glb", "glTF"),
+        ("a.usda", "timeSamples"),
+        ("a.gif", "GIF89a"),
+    ] {
+        let path = temp.path().join(file);
+        client
+            .call("export", json!({ "project": project, "path": path }))
+            .expect("export");
+        let bytes = std::fs::read(&path).expect("read");
+        assert!(String::from_utf8_lossy(&bytes).contains(content), "{file}");
+    }
+
+    let urdf = temp.path().join("robot.urdf");
+    std::fs::write(
+        &urdf,
+        r#"<robot name="r"><link name="base"/><link name="arm"><visual><geometry>
+        <box size="1 0.1 0.1"/></geometry></visual></link><joint name="shoulder" type="revolute">
+        <parent link="base"/><child link="arm"/><axis xyz="0 0 1"/>
+        <limit lower="-1" upper="1" effort="1" velocity="1"/></joint></robot>"#,
+    )
+    .expect("write");
+    let robot = temp.path().join("robot.c3d");
+    client
+        .call("import_urdf", json!({ "project": robot, "path": urdf }))
+        .expect("urdf");
+    let mut animate = |degrees: f64| {
+        client.call(
+            "animation_set",
+            json!({ "project": robot, "name": "wave", "duration": 1,
+                "tracks": [{ "joint": "shoulder", "wave": { "swing": degrees } }] }),
+        )
+    };
+    assert!(animate(90.0).expect_err("limits").contains("57.2958"));
+    animate(45.0).expect("animate");
+    // The box is centered on the link, so its end is 0.5 m out.
+    let mut reach = |to: [f64; 3]| {
+        client.call(
+            "animation_set",
+            json!({ "project": robot, "name": "touch", "duration": 1, "tracks": [
+                { "link": "arm", "reach": { "point": [0.5, 0, 0], "keys": [[0, to]] } }] }),
+        )
+    };
+    let message = reach([0.0, 0.0, 9.0]).expect_err("too far");
+    assert!(message.contains("`arm` cannot reach"), "{message}");
+    let cargo = json!({ "project": robot, "size": 64, "recipe": { "name": "cargo", "resolution": 16,
+        "parts": [{ "name": "far", "shape": { "op": "sphere", "radius": 0.1, "at": [5, 0, 0] } },
+            { "name": "crate", "shape": { "op": "box", "size": [0.2, 0.2, 0.2], "at": [0, 3, 0] } }] } });
+    client.call("model_build", cargo).expect("cargo");
+    let mut carry = |by: &str| {
+        client.call(
+            "animation_set",
+            json!({ "project": robot, "name": "carry", "duration": 1, "tracks": [
+                { "joint": "shoulder", "keys": [[0, 0], [1, 45]] },
+                { "link": "crate", "held": [{ "by": by, "from": 0.2, "to": 0.8 }] }] }),
+        )
+    };
+    assert!(carry("crate").expect_err("itself").contains("cannot hold"));
+    carry("arm").expect("carry");
+    let check = json!({ "project": robot, "animation": "carry", "size": 64 });
+    let checked = client.call("check_motion", check).expect("check");
+    let texts = checked.to_string();
+    assert!(
+        texts.contains("bring the holder closer") && texts.contains("will float"),
+        "{texts}"
+    );
+    client
+        .call(
+            "render",
+            json!({ "project": robot, "animation": "wave", "size": 64 }),
+        )
+        .expect("render");
+}
+
+#[test]
+fn collisions_are_found_and_fixed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("demo.c3d");
+    let mut client = Client::start();
+    let gate = |wall: f64| {
+        json!({ "project": project, "size": 64, "recipe": { "name": "gate", "resolution": 32,
+            "parts": [
+                { "name": "wall", "shape": { "op": "box", "size": [0.2, 1, 1], "at": [0, wall, 0] } },
+                { "name": "bar", "joint": { "type": "revolute", "axis": "z", "at": [-1, 0, 0], "limits": [0, 90] },
+                  "shape": { "op": "box", "size": [2, 0.1, 0.1] } }],
+            "animations": [{ "name": "open", "duration": 1, "tracks": [
+                { "part": "bar", "keys": [[0, 0], [1, 90]] }] }] } })
+    };
+    let check = json!({ "project": project, "animation": "open", "size": 64 });
+    client.call("model_build", gate(1.2)).expect("build");
+    let hit = client.call("check_motion", check.clone()).expect("check");
+    image(&hit);
+    let report: Value = serde_json::from_str(hit[1]["text"].as_str().expect("text")).expect("json");
+    assert_eq!(report["collisions"][0]["parts"], json!(["wall", "bar"]));
+    let message = client
+        .call(
+            "check_motion",
+            json!({ "project": project, "tolerance": -1 }),
+        )
+        .expect_err("tolerance");
+    assert!(message.contains("tolerance"), "{message}");
+
+    client.call("model_build", gate(3.0)).expect("build");
+    let clear = client.call("check_motion", check).expect("check");
+    assert_eq!(clear[0]["text"], "No collisions.");
+    assert_eq!(clear.as_array().expect("content").len(), 2);
+}
+
+#[test]
+fn refuses_to_take_over_a_foreign_directory() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(temp.path().join("notes.txt"), "mine").expect("write");
+    let message = Client::start()
+        .call(
+            "model_build",
+            json!({ "project": temp.path(), "recipe": {
+                "name": "a", "parts": [{ "name": "a", "shape": { "op": "sphere", "radius": 1 } }]
+            }}),
+        )
+        .expect_err("occupied");
+    assert!(message.contains("not a Create3D project"), "{message}");
+}

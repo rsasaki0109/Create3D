@@ -1,0 +1,18 @@
+[package]
+name = "c3d-render-cpu"
+description = "GPU-free preview renderer for headless agents, CI, and thumbnails"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+c3d-asset-mesh.workspace = true
+c3d-core.workspace = true
+c3d-texture.workspace = true
+image.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

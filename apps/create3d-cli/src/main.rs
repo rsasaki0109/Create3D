@@ -3,8 +3,11 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use c3d_core::math::Vec3;
 use c3d_core::{init_logging, LoggingConfig, UlidGenerator};
-use c3d_project::{PlyExportFormat, PlyExportOptions, Project, ProjectTemplate};
+use c3d_project::{
+    Focus, Look, PlyExportFormat, PlyExportOptions, Project, ProjectTemplate, Recipe, View,
+};
 use c3d_scene_ops::{SceneOperation, Transaction, TransactionManager};
 use c3d_scene_schema::TransformOp;
 use clap::{Parser, Subcommand};
@@ -40,6 +43,82 @@ enum Command {
         /// Number of translate replay iterations.
         #[arg(long, default_value_t = 256)]
         iterations: usize,
+    },
+    /// Build a parametric model recipe into a new or existing project.
+    Build {
+        /// Recipe JSON file.
+        #[arg(long)]
+        recipe: PathBuf,
+        /// Project output directory.
+        #[arg(long)]
+        output: PathBuf,
+        /// Project name when creating a new project.
+        #[arg(long, default_value = "create3d-project")]
+        name: String,
+    },
+    /// Import a mesh file for use in recipes as `{ "op": "mesh", "name": ... }`.
+    ImportMesh {
+        /// glTF/GLB, STL or Collada source file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Project output directory.
+        #[arg(long)]
+        output: PathBuf,
+        /// Mesh name used in recipes.
+        #[arg(long)]
+        mesh: String,
+        /// Project name when creating a new project.
+        #[arg(long, default_value = "create3d-project")]
+        name: String,
+    },
+    /// Render a project's meshes to a PNG, or an animation to a PNG or GIF, on the CPU.
+    Render {
+        /// Existing project directory.
+        #[arg(long)]
+        project: PathBuf,
+        /// Output .png file path, or .gif for one loop of an animation.
+        #[arg(long)]
+        output: PathBuf,
+        /// Comma-separated views: iso, iso_back, front, back, right, left, top, bottom,
+        /// or orbit:<azimuth>:<elevation> in degrees.
+        #[arg(long, value_delimiter = ',', default_value = "iso,front,right,top")]
+        views: Vec<String>,
+        /// Pixels per view.
+        #[arg(long, default_value_t = 512)]
+        size: u32,
+        /// Zoom in on a sphere, `x,y,z,radius` in meters. Default: the whole scene.
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        focus: Option<Vec<f32>>,
+        /// Animation to show; needed for .gif unless there is only one.
+        #[arg(long)]
+        animation: Option<String>,
+        /// Comma-separated times in seconds for a .png of an animation. Default: 8 even steps.
+        #[arg(long, value_delimiter = ',')]
+        times: Option<Vec<f64>>,
+        /// Frames per second of a .gif.
+        #[arg(long, default_value_t = 20.0)]
+        fps: f64,
+        /// draft (instant, outlined) or studio (soft shadows, reflections, bounced light).
+        #[arg(long, default_value = "draft")]
+        look: String,
+        /// Light paths per pixel of the studio look.
+        #[arg(long, default_value_t = 64)]
+        samples: u32,
+        /// Leave out the floor of the studio look.
+        #[arg(long)]
+        no_floor: bool,
+    },
+    /// Find parts that run into each other when joints move; fails if there are any.
+    CheckMotion {
+        /// Existing project directory.
+        #[arg(long)]
+        project: PathBuf,
+        /// Animation to check. Default: move each joint alone through its range.
+        #[arg(long)]
+        animation: Option<String>,
+        /// Ignore contacts up to this many meters deep. Default: 0.5% of the scene's diagonal.
+        #[arg(long)]
+        tolerance: Option<f64>,
     },
     /// Export mesh entities from a project to a GLB snapshot.
     ExportGltf {
@@ -152,6 +231,61 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             entities,
             iterations,
         } => bench_scene_replay(entities, iterations),
+        Command::Build {
+            recipe,
+            output,
+            name,
+        } => build_model(recipe, output, name),
+        Command::ImportMesh {
+            input,
+            output,
+            mesh,
+            name,
+        } => import_mesh(input, output, mesh, name),
+        Command::Render {
+            project,
+            output,
+            views,
+            size,
+            focus,
+            animation,
+            times,
+            fps,
+            look,
+            samples,
+            no_floor,
+        } => render(
+            &Project::open(&project)?,
+            output,
+            views,
+            size,
+            focus,
+            animation,
+            times,
+            fps,
+            match look.as_str() {
+                "draft" => Look::Draft,
+                "studio" => Look::Studio {
+                    samples,
+                    floor: !no_floor,
+                },
+                _ => return Err(format!("unknown look `{look}`; use draft or studio").into()),
+            },
+        ),
+        Command::CheckMotion {
+            project,
+            animation,
+            tolerance,
+        } => {
+            let project = Project::open(&project)?;
+            let clip = animation.map(|name| project.animation(&name)).transpose()?;
+            let report = project.check_interference(clip.as_ref(), tolerance)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            match report.collisions.len() {
+                0 => Ok(()),
+                count => Err(format!("{count} colliding pairs").into()),
+            }
+        }
         Command::ExportGltf { project, output } => export_gltf(project, output),
         Command::ExportUsd { project, output } => export_usd(project, output),
         Command::ExportPly {
@@ -212,6 +346,104 @@ fn create_project(
         output.display(),
         project.scene().entity_count()
     );
+    Ok(())
+}
+
+fn build_model(
+    recipe: PathBuf,
+    output: PathBuf,
+    name: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let recipe = Recipe::from_value(serde_json::from_str(&std::fs::read_to_string(recipe)?)?)?;
+    let mut project = if output.join("manifest.c3d.toml").is_file() {
+        Project::open(&output)?
+    } else {
+        Project::check_first_recipe(&recipe)?;
+        Project::create(&output, name)?
+    };
+    let report = project.build_model(&mut UlidGenerator::new(), &recipe)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn import_mesh(
+    input: PathBuf,
+    output: PathBuf,
+    mesh: String,
+    name: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut project = if output.join("manifest.c3d.toml").is_file() {
+        Project::open(&output)?
+    } else {
+        Project::create(&output, name)?
+    };
+    let report = project.import_solid(&mut UlidGenerator::new(), &mesh, &input)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render(
+    project: &Project,
+    output: PathBuf,
+    views: Vec<String>,
+    size: u32,
+    focus: Option<Vec<f32>>,
+    animation: Option<String>,
+    times: Option<Vec<f64>>,
+    fps: f64,
+    look: Look,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let views = views
+        .iter()
+        .map(|name| {
+            View::parse(name).ok_or_else(|| {
+                format!(
+                    "unknown view `{name}`; use {}, or orbit:<azimuth>:<elevation>",
+                    View::NAMES.join(", ")
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let focus = match focus.as_deref() {
+        None => None,
+        Some(&[x, y, z, radius]) => Some(Focus {
+            center: Vec3::new(x, y, z),
+            radius,
+        }),
+        Some(_) => return Err("--focus takes x,y,z,radius".into()),
+    };
+    let gif = output.extension().is_some_and(|e| e == "gif");
+    let clip = match animation {
+        Some(name) => Some(project.animation(&name)?),
+        None if gif || times.is_some() => match project.animations()?.as_slice() {
+            [clip] => Some(clip.clone()),
+            clips => {
+                let names: Vec<_> = clips.iter().map(|clip| clip.name.as_str()).collect();
+                return Err(format!("choose one --animation of: [{}]", names.join(", ")).into());
+            }
+        },
+        None => None,
+    };
+    let bytes = match (clip, gif) {
+        (None, _) => project.render_preview(&views, size, focus, look)?,
+        (Some(clip), true) => {
+            project.render_animation_gif(&clip, views[0], size, fps, focus, look)?
+        }
+        (Some(clip), false) => {
+            let times = times
+                .unwrap_or_else(|| (0..8).map(|i| clip.duration * f64::from(i) / 8.0).collect());
+            // The default of four views would leave no room for time.
+            let views = if views.len() * times.len() > 16 {
+                &views[..1]
+            } else {
+                &views[..]
+            };
+            project.render_animation(&clip, &times, views, size, focus, look)?
+        }
+    };
+    std::fs::write(&output, bytes)?;
+    println!("Rendered {}", output.display());
     Ok(())
 }
 

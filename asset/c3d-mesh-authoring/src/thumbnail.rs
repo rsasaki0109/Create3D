@@ -153,8 +153,8 @@ mod tests {
         let material = MaterialAssetData {
             version: 1,
             base_color: [0.8, 0.2, 0.2, 1.0],
-            base_color_texture: None,
             graph: Some(MaterialGraphData::from_base_color([0.8, 0.2, 0.2, 1.0])),
+            ..MaterialAssetData::default()
         };
         let png = render_mesh_thumbnail_png(&mesh, &material, 64).expect("thumbnail png");
         assert!(png.starts_with(b"\x89PNG"));

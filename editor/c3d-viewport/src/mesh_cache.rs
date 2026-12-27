@@ -262,8 +262,9 @@ fn sample_texture(texture: &DecodedTexture, uv: [f32; 2]) -> [f32; 4] {
         return [1.0, 1.0, 1.0, 1.0];
     }
 
-    let u = uv[0].clamp(0.0, 1.0);
-    let v = 1.0 - uv[1].clamp(0.0, 1.0);
+    // glTF convention: textures repeat and v = 0 is the top row.
+    let u = uv[0].rem_euclid(1.0);
+    let v = uv[1].rem_euclid(1.0);
     let x = ((u * texture.width as f32) as u32).min(texture.width - 1);
     let y = ((v * texture.height as f32) as u32).min(texture.height - 1);
     let index = ((y * texture.width + x) * 4) as usize;

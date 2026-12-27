@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use c3d_animation::{Channel, NodeAnimation, Values};
 use c3d_asset_material::MaterialAssetData;
 use c3d_asset_mesh::MeshAssetData;
 use c3d_core::math::{Quat, Vec3};
@@ -45,9 +46,15 @@ pub struct UsdExportReport {
     pub byte_length: u64,
 }
 
+/// Time codes per second in animated files.
+const TIME_CODES: f32 = 30.0;
+
 /// Export a SceneDB document and mesh/material assets to an ASCII USD file.
+///
+/// USD has a single timeline, hence at most one animation.
 pub fn export_scene_usda(
     scene: &SceneDoc,
+    animation: Option<&NodeAnimation>,
     mesh_loader: impl Fn(AssetId) -> Result<MeshAssetData, ExportError>,
     material_loader: impl Fn(AssetId) -> Result<MaterialAssetData, ExportError>,
     texture_loader: impl Fn(AssetId) -> Result<TextureExportData, ExportError>,
@@ -67,6 +74,11 @@ pub fn export_scene_usda(
         material_loader: &material_loader,
         texture_loader: &texture_loader,
         output,
+        channels: animation
+            .iter()
+            .flat_map(|animation| &animation.channels)
+            .map(|channel| ((channel.entity, turns(channel)), channel))
+            .collect(),
         texture_paths: &mut texture_paths,
         names: &mut names,
         stats: &mut stats,
@@ -88,6 +100,12 @@ pub fn export_scene_usda(
     document.push_str("(\n");
     document.push_str("    defaultPrim = \"Scene\"\n");
     document.push_str("    doc = \"Create3D mesh snapshot export\"\n");
+    if let Some(animation) = animation {
+        document.push_str(&format!(
+            "    startTimeCode = 0\n    endTimeCode = {}\n    timeCodesPerSecond = {TIME_CODES}\n",
+            fmt_f64(animation.duration * f64::from(TIME_CODES))
+        ));
+    }
     document.push_str("    metersPerUnit = 1\n");
     document.push_str("    upAxis = \"Y\"\n");
     document.push_str(")\n\n");
@@ -138,11 +156,11 @@ fn export_entity_tree(
             .transpose()?
             .unwrap_or_default();
         ctx.stats.mesh_count += 1;
-        let mesh_path = format!("{prim_path}/Geometry");
-        let mesh_block = format_mesh_block(&mesh, &material, &mesh_path, indent + 1)?;
+        let material_path = format!("{prim_path}/SurfaceMaterial");
+        let mesh_block = format_mesh_block(&mesh, &material, &material_path, indent + 1)?;
         let material_block = format_material_block(
             &material,
-            &mesh_path,
+            &material_path,
             ctx.texture_loader,
             ctx.output,
             ctx.texture_paths,
@@ -162,19 +180,43 @@ fn export_entity_tree(
     let (translation, rotation, scale) = transform_to_trs(entity.transform);
 
     let mut block = format!("{pad}def Xform \"{prim_name}\"\n{pad}{{\n");
-    block.push_str(&format!(
-        "{inner}double3 xformOp:translate = ({}, {}, {})\n",
-        fmt_f64(translation.x as f64),
-        fmt_f64(translation.y as f64),
-        fmt_f64(translation.z as f64)
-    ));
-    block.push_str(&format!(
-        "{inner}quatf xformOp:orient = ({}, {}, {}, {})\n",
-        fmt_f32(rotation.w),
-        fmt_f32(rotation.x),
-        fmt_f32(rotation.y),
-        fmt_f32(rotation.z)
-    ));
+    let channel = |turns: bool| ctx.channels.get(&(entity_id, turns)).copied();
+    let samples = |values: Vec<String>, channel: &Channel| time_samples(channel, values, &inner);
+    let translate = |v: Vec3| {
+        let [x, y, z] = v.to_array().map(|v| fmt_f64(f64::from(v)));
+        format!("({x}, {y}, {z})")
+    };
+    let orient = |q: Quat| {
+        let [w, x, y, z] = [q.w, q.x, q.y, q.z].map(fmt_f32);
+        format!("({w}, {x}, {y}, {z})")
+    };
+    block.push_str(&match channel(false) {
+        Some(
+            c @ Channel {
+                values: Values::Translation(values),
+                ..
+            },
+        ) => format!(
+            "{inner}double3 xformOp:translate.timeSamples = {}\n",
+            samples(values.iter().map(|v| translate(*v)).collect(), c)
+        ),
+        _ => format!(
+            "{inner}double3 xformOp:translate = {}\n",
+            translate(translation)
+        ),
+    });
+    block.push_str(&match channel(true) {
+        Some(
+            c @ Channel {
+                values: Values::Rotation(values),
+                ..
+            },
+        ) => format!(
+            "{inner}quatf xformOp:orient.timeSamples = {}\n",
+            samples(values.iter().map(|q| orient(*q)).collect(), c)
+        ),
+        _ => format!("{inner}quatf xformOp:orient = {}\n", orient(rotation)),
+    });
     block.push_str(&format!(
         "{inner}double3 xformOp:scale = ({}, {}, {})\n",
         fmt_f64(scale.x as f64),
@@ -198,11 +240,34 @@ fn export_entity_tree(
     Ok(Some(block))
 }
 
+fn turns(channel: &Channel) -> bool {
+    matches!(channel.values, Values::Rotation(_))
+}
+
+/// USD samples of a channel; steps get an extra sample right before each jump.
+fn time_samples(channel: &Channel, values: Vec<String>, pad: &str) -> String {
+    let mut text = String::from("{\n");
+    let mut line = |time: f32, value: &str| {
+        text.push_str(&format!("{pad}    {}: {value},\n", fmt_f32(time)));
+    };
+    for (i, (time, value)) in channel.times.iter().zip(&values).enumerate() {
+        let code = time * TIME_CODES;
+        if channel.step && i > 0 {
+            line(code - 0.01, &values[i - 1]);
+        }
+        line(code, value);
+    }
+    text.push_str(&format!("{pad}}}"));
+    text
+}
+
 struct ExportContext<'a> {
     mesh_loader: &'a dyn Fn(AssetId) -> Result<MeshAssetData, ExportError>,
     material_loader: &'a dyn Fn(AssetId) -> Result<MaterialAssetData, ExportError>,
     texture_loader: &'a dyn Fn(AssetId) -> Result<TextureExportData, ExportError>,
     output: &'a Path,
+    /// By entity, and whether they turn or move it.
+    channels: HashMap<(EntityId, bool), &'a Channel>,
     texture_paths: &'a mut HashMap<AssetId, String>,
     names: &'a mut NameRegistry,
     stats: &'a mut ExportStats,
@@ -211,7 +276,7 @@ struct ExportContext<'a> {
 fn format_mesh_block(
     mesh: &MeshAssetData,
     material: &MaterialAssetData,
-    mesh_prim_path: &str,
+    material_path: &str,
     indent: usize,
 ) -> Result<String, ExportError> {
     mesh.validate()
@@ -231,9 +296,11 @@ fn format_mesh_block(
 
     let mut block = format!(
         "{pad}def Mesh \"Geometry\" (
-{inner}    rel material:binding = <SurfaceMaterial>
+{inner}prepend apiSchemas = [\"MaterialBindingAPI\"]
 {pad})
 {pad}{{
+{inner}rel material:binding = <{material_path}>
+{inner}uniform token subdivisionScheme = \"none\"
 "
     );
     block.push_str(&format!("{inner}point3f[] points = {points}\n"));
@@ -243,15 +310,13 @@ fn format_mesh_block(
     block.push_str(&format!("{inner}int[] faceVertexIndices = {indices}\n"));
     if mesh.normals.len() == mesh.positions.len() {
         let normals = format_vec3_array(&mesh.normals);
-        block.push_str(&format!("{inner}normal3f[] normals = {normals}\n"));
+        block.push_str(&format!("{inner}normal3f[] normals = {normals} (\n{inner}    interpolation = \"vertex\"\n{inner})\n"));
     }
     if mesh.uvs.len() == mesh.positions.len() {
-        let uvs = format_vec2_array(&mesh.uvs);
-        block.push_str(&format!("{inner}texCoord2f[] primvars:st = {uvs}\n"));
-        block.push_str(&format!(
-            "{inner}uniform token primvars:st:interpolation = \"vertex\"\n"
-        ));
-        let _ = mesh_prim_path;
+        // USD puts v = 0 at the bottom of the image, glTF at the top.
+        let flipped: Vec<_> = mesh.uvs.iter().map(|[u, v]| [*u, 1.0 - v]).collect();
+        let uvs = format_vec2_array(&flipped);
+        block.push_str(&format!("{inner}texCoord2f[] primvars:st = {uvs} (\n{inner}    interpolation = \"vertex\"\n{inner})\n"));
     }
     block.push_str(&format!(
         "{inner}color3f[] displayColor = [({}, {}, {})]\n",
@@ -265,7 +330,7 @@ fn format_mesh_block(
 
 fn format_material_block(
     material: &MaterialAssetData,
-    mesh_prim_path: &str,
+    material_path: &str,
     texture_loader: &dyn Fn(AssetId) -> Result<TextureExportData, ExportError>,
     output: &Path,
     texture_paths: &mut HashMap<AssetId, String>,
@@ -281,7 +346,7 @@ fn format_material_block(
 
     let mut block = format!("{pad}def Material \"SurfaceMaterial\"\n{pad}{{\n");
     block.push_str(&format!(
-        "{inner}token outputs:surface.connect = <PreviewSurface.outputs:surface>\n\n"
+        "{inner}token outputs:surface.connect = <{material_path}/PreviewSurface.outputs:surface>\n\n"
     ));
     block.push_str(&format!(
         "{inner}def Shader \"PreviewSurface\"\n{inner}{{\n"
@@ -289,13 +354,24 @@ fn format_material_block(
     block.push_str(&format!(
         "{deeper}uniform token info:id = \"UsdPreviewSurface\"\n"
     ));
-    block.push_str(&format!("{deeper}float inputs:roughness = 0.9\n"));
-    block.push_str(&format!("{deeper}float inputs:metallic = 0.0\n"));
+    block.push_str(&format!("{deeper}token outputs:surface\n"));
+    block.push_str(&format!(
+        "{deeper}float inputs:roughness = {}\n",
+        fmt_f32(resolved.roughness)
+    ));
+    block.push_str(&format!(
+        "{deeper}float inputs:metallic = {}\n",
+        fmt_f32(resolved.metallic)
+    ));
+    let [r, g, b] = resolved.emissive.map(fmt_f32);
+    block.push_str(&format!(
+        "{deeper}color3f inputs:emissiveColor = ({r}, {g}, {b})\n"
+    ));
 
     if let Some(texture_id) = material.base_color_texture {
         let asset_ref = ensure_texture_file(texture_id, texture_loader, output, texture_paths)?;
         block.push_str(&format!(
-            "{deeper}color3f inputs:diffuseColor.connect = <DiffuseMap.outputs:rgb>\n"
+            "{deeper}color3f inputs:diffuseColor.connect = <{material_path}/DiffuseMap.outputs:rgb>\n"
         ));
         block.push_str(&format!("{inner}}}\n\n"));
         block.push_str(&format!("{inner}def Shader \"DiffuseMap\"\n{inner}{{\n"));
@@ -304,10 +380,26 @@ fn format_material_block(
         ));
         block.push_str(&format!("{deeper}asset inputs:file = @{asset_ref}@\n"));
         block.push_str(&format!(
-            "{deeper}float2[] inputs:st.connect = <{mesh_prim_path}.primvars:st>\n"
+            "{deeper}float2 inputs:st.connect = <{material_path}/UvReader.outputs:result>\n"
         ));
-        block.push_str(&format!("{deeper}token outputs:rgb\n"));
-        block.push_str(&format!("{inner}}}\n"));
+        block.push_str(&format!(
+            "{deeper}token inputs:sourceColorSpace = \"sRGB\"\n"
+        ));
+        for axis in ["wrapS", "wrapT"] {
+            block.push_str(&format!("{deeper}token inputs:{axis} = \"repeat\"\n"));
+        }
+        let [r, g, b, a] = color.map(fmt_f32);
+        block.push_str(&format!(
+            "{deeper}float4 inputs:scale = ({r}, {g}, {b}, {a})\n"
+        ));
+        block.push_str(&format!("{deeper}float3 outputs:rgb\n"));
+        block.push_str(&format!("{inner}}}\n\n"));
+        block.push_str(&format!(
+            "{inner}def Shader \"UvReader\"\n{inner}{{\n{deeper}uniform token info:id = \"UsdPrimvarReader_float2\"\n"
+        ));
+        block.push_str(&format!(
+            "{deeper}string inputs:varname = \"st\"\n{deeper}float2 outputs:result\n{inner}}}\n"
+        ));
     } else {
         block.push_str(&format!(
             "{deeper}color3f inputs:diffuseColor = ({}, {}, {})\n",
@@ -459,25 +551,35 @@ fn format_usda_int_array(values: &[u32]) -> String {
     format!("[{}]", entries.join(", "))
 }
 
+/// Shortest text that reads back as the same number. Rounding would show: rotations
+/// between close animation samples depend on the last digits.
 fn fmt_f32(value: f32) -> String {
-    if value.fract() == 0.0 && value.abs() < 1_000_000.0 {
-        format!("{value:.1}")
+    let text = value.to_string();
+    if text.contains('.') {
+        text
     } else {
-        format!("{value:.6}")
+        text + ".0"
     }
 }
 
+/// Like [`fmt_f32`]; scene values are single precision to begin with.
 fn fmt_f64(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1_000_000.0 {
-        format!("{value:.1}")
-    } else {
-        format!("{value:.6}")
-    }
+    fmt_f32(value as f32)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_read_back_exactly() {
+        for value in [0.0, -1.0, 0.999_997_2, 1.0e-7, 0.1, 123_456.79, 2.0e9] {
+            let text = fmt_f32(value);
+            assert_eq!(text.parse::<f32>().expect("number"), value);
+            assert!(text.contains('.') && !text.contains('e'), "{text}");
+        }
+        assert_eq!(fmt_f64(f64::from(0.1f32)), "0.1");
+    }
     use c3d_project::Project;
     use c3d_scene_doc::Entity;
     use c3d_scene_schema::{MaterialBinding, MeshRef};
@@ -495,6 +597,7 @@ mod tests {
 
         let report = export_scene_usda(
             project.scene(),
+            None,
             |asset_id| {
                 project
                     .mesh_asset(asset_id)
@@ -550,6 +653,9 @@ mod tests {
             version: 1,
             base_color: [1.0, 1.0, 1.0, 1.0],
             base_color_texture: Some(texture_id),
+            metallic: 0.25,
+            roughness: 0.5,
+            emissive: [0.0, 1.0, 0.0],
             graph: None,
         };
         let texture = TextureExportData {
@@ -567,6 +673,7 @@ mod tests {
         let output = temp.path().join("textured.usda");
         let report = export_scene_usda(
             &scene,
+            None,
             |asset| {
                 if asset == mesh_id {
                     Ok(mesh.clone())

@@ -1,0 +1,186 @@
+# Create3D recipe reference
+
+Units are meters. +Y is up, +Z faces the viewer in the `front` view. Angles are degrees.
+
+```json
+{
+  "name": "bracket",
+  "parameters": { "width": 0.08, "hole": "=width / 16" },
+  "resolution": 96,
+  "parts": [
+    { "name": "body", "color": [0.8, 0.3, 0.1], "resolution": 160,
+      "shape": { "op": "difference", "children": [
+        { "op": "box", "size": ["=width", 0.01, 0.04], "round": 0.002 },
+        { "op": "cylinder", "radius": "=hole", "height": 0.02, "at": ["=width / 4", 0, 0] }
+      ] } }
+  ]
+}
+```
+
+- `name`: letters, digits, `-`, `_`. Building the same name again updates that model.
+- `parts`: each part is one mesh with one surface look, see Surfaces.
+- `resolution`: grid cells along the part's longest side, 8..320, default 96. Flat faces and
+  sharp edges are reproduced at any resolution; raise it for small holes, thin walls and fine
+  curves. A feature needs at least 2 cells.
+- Any number may be an expression string starting with `=`: parameters, `+ - * / ( )`, `pi`,
+  `sin cos tan` (degrees), `sqrt abs floor ceil round min max`.
+
+Every shape also accepts `at: [x,y,z]`, `rotate: [x,y,z]` (about X, then Y, then Z, around the
+shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
+
+## Primitives (centered on the origin)
+
+| op | fields |
+|---|---|
+| `box` | `size: [x,y,z]`, `round` |
+| `sphere` | `radius` |
+| `cylinder` | `radius`, `height` (along Y), `round` |
+| `cone` | `radius_bottom`, `radius_top` (default 0), `height` (along Y) |
+| `torus` | `radius` (ring), `tube` (thickness radius); lies flat, axis Y |
+| `capsule` | `from: [x,y,z]`, `to: [x,y,z]`, `radius` |
+| `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
+| `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
+
+## Surfaces
+
+Fields of a part, next to `shape`. All colors are linear RGB in 0..1.
+
+| field | meaning |
+|---|---|
+| `color` | base color, `[r,g,b]`; multiplies the texture |
+| `metallic` | 0 plastic, wood, paint (default); 1 bare metal |
+| `roughness` | 0 mirror to 1 matte, default 0.6 |
+| `emissive` | light given off, for lamps and screens |
+| `texture` | `{ "pattern": "wood", "size": 0.3, "colors": [[r,g,b],[r,g,b]] }` or `{ "image": "label" }` |
+
+- `size` is the width of one square tile in meters. Without it one tile covers each side, which
+  suits labels and screens. `turned: true` rotates the texture by 90 degrees.
+- One tile holds: `checker` 2x2 squares, `stripes` one band of each color, `dots` one dot, `grid`
+  one bordered square, `bricks` 6 rows, `wood` 4 planks, `weave` 8x8 threads, and `noise` and
+  `brushed` irregular texture. `colors` is optional.
+- Textures are projected straight from the six sides in the part's own axes, so slanted faces
+  stretch slightly. Images come from `image_import`.
+
+## Joints and animation
+
+Model everything assembled; that pose is 0 for every joint. Two part fields build the mechanism:
+
+- `parent`: name of the part that carries this one. It follows whatever the parent does.
+- `joint`: `{ "type": "revolute", "axis": "x", "at": [x,y,z], "limits": [-90, 90] }`. `at` is a
+  point on the axis in model coordinates, `axis` is `"x"`, `"y"`, `"z"` or a vector. `revolute`
+  turns in degrees, counterclockwise when the axis points at you; `prismatic` slides in meters.
+  Without `limits` it moves freely. One part has one joint; chain parts for more.
+
+`"repeat": 4` builds a part four times, named `leg_0` to `leg_3`, with `i` = 0..3 in its
+expressions. Unlike `polar_array`, each copy moves on its own. A repeated part whose `parent` is
+also repeated goes with the copy of the same number.
+
+```json
+"parts": [
+  { "name": "body", "shape": { "op": "box", "size": [0.2, 0.05, 0.1] } },
+  { "name": "wheel", "repeat": 2, "parent": "body",
+    "joint": { "type": "revolute", "axis": "z", "at": ["=0.16 * i - 0.08", -0.03, 0.06] },
+    "shape": { "op": "cylinder", "radius": 0.03, "height": 0.01, "rotate": [90, 0, 0],
+               "at": ["=0.16 * i - 0.08", -0.03, 0.06] } }
+],
+"animations": [
+  { "name": "drive", "duration": 2, "tracks": [
+    { "part": "wheel", "keys": [[0, 0], [2, -720]], "ease": "linear" } ] }
+]
+```
+
+- A track names a jointed part, or a repeated part to move all copies; `i` works in its values.
+- `keys` are `[seconds, value]`, values as in `limits`. `ease`: `smooth` (default, never passes
+  beyond the keys), `linear` (constant speed, for spinning), `step` (jumps).
+- `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
+  as `center + swing * sin(...)`, with whole `cycles` per clip. It always loops cleanly.
+- `reach` moves a point and works out the joints itself, see below.
+- To loop with `keys`, end in the pose you start in, or on whole turns.
+- Check motion with `render` and `animation`; the image after a build shows the rest pose.
+- Then call `check_motion`, with the animation and without. It lists parts that motion pushes
+  into each other, and how far each joint can go; set `limits` to that.
+- Parts may overlap where they turn on each other if one of them is round about the axis there,
+  like a pin in a hole. A square peg turning in a block is a collision.
+
+### Reach: say where, not how far each joint turns
+
+```json
+{ "part": "hand", "reach": { "point": [0, 0.14, 0.18], "aim": { "axis": [0, -1, 0] },
+    "ease": "linear", "keys": [[0, [0, 0.05, 0.25]], [1, [0.05, 0.01, 0.2]]] } }
+{ "part": "foot", "reach": { "point": ["=x0", 0, "=z0"],
+    "stride": { "step": [0, 0, 0.09], "lift": [0, 0.03, 0], "phase": "=180 * i" } } }
+```
+
+- `part` needs no joint of its own. `point` is on that part, in model coordinates with all joints
+  at 0. `keys` are the positions it should have, also in model coordinates.
+- All joints from the part up through its parents are free to move, except those with their own
+  track in the same clip: give the body a `wave`, and the feet still stay where they should.
+  `"from": "shoulder"` leaves everything that carries `shoulder` alone.
+- `ease: "linear"` gives straight lines at constant speed. With `smooth`, x, y, and z ease
+  separately, so paths between more than two keys are curved.
+- To cross a wide angle around a turntable, add keys on the way. The straight path passes close to
+  its axis, where joints have to turn fast.
+- `aim` keeps a direction fixed to the part, `axis` with all joints at 0, pointing `toward`
+  (default: where it points then). Rotation about it stays free.
+- `stride` walks around `point`: the foot slides back by `step` at constant speed for the share
+  `ground` (default 0.5) of each cycle, then swings forward, `lift` high. The model walks in place,
+  at `step * cycles / (ground * duration)` m/s. Offset legs with `phase`. `cycles` as in `wave`.
+- Of all ways to reach the point, the one closest to the modeled pose is used. Model knees and
+  elbows slightly bent, and use `limits` to allow bending one way only.
+- A build fails if a point is out of reach, saying how close it gets and which joints are at their
+  limits, or if joints would have to jump, as when passing right over a turntable's axis.
+
+### Held: pick up, carry, put down
+
+```json
+{ "part": "cup", "held": [ { "by": "hand", "from": 0.7, "to": 2.1 } ] }
+```
+
+- From `from` to `to` (default: the clip's end) the part moves with `by` as if stuck to it, then
+  stays where it was left. List several to pick it up again or pass it on; they must not overlap.
+- The held part must not have a `joint`. Leave it without a `parent`
+  so that it stays put when let go. What is attached to it, or held by it, goes along.
+- The hand is not aimed for you: use `reach` to bring it there before `from`, stop while the
+  fingers close, and close them to the size of the part.
+- `check_motion` returns `grips`: `gap_when_taken` is the distance to the holder, `gap_when_left` to
+  the closest other part. Both should be about 0, or the part jumps along at a distance or floats.
+- When a clip loops, things snap back to where they started, unless you bring them back.
+- See `samples/recipes/stacker.json`.
+
+## Imported meshes
+
+`{ "op": "mesh", "name": "engine" }` uses a mesh brought in with `mesh_import`. It works
+anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `rotate`, `scale`.
+
+- STL files are often in millimeters with Z up: `"scale": 0.001, "rotate": [-90, 0, 0]`.
+- The mesh is resampled on the grid. `max_detail_loss` tells how far its original vertices are
+  from the result; start at `resolution` 160 or more for detailed meshes.
+- Materials, colors and UVs are not carried over. Leaky meshes work, but holes get capped.
+- To modify only one area, `intersect` and `difference` with boxes to split the mesh into parts.
+
+## Combining
+
+| op | fields |
+|---|---|
+| `union` | `children`, `smooth` |
+| `difference` | `children`: first minus all others, `smooth` |
+| `intersect` | `children`, `smooth` |
+| `shell` | `child`, `thickness`: hollow, walls grow inward. Subtract an opening to reach the inside |
+| `offset` | `child`, `distance`: grow (+) or shrink (-) |
+| `mirror` | `child`, `axis: "x"/"y"/"z"`: keeps the original and adds its reflection |
+| `linear_array` | `child`, `count`, `step: [x,y,z]` |
+| `polar_array` | `child`, `count`, `axis` (default `"y"`), `angle` (default 360) |
+
+`smooth` is a blend width in meters; 0 keeps hard edges. Flush and coplanar cutters are fine.
+`shell` walls can come out thicker than asked where booleans meet underneath.
+
+## Reading the result
+
+- `watertight`, `bad_edges`: closed manifold surface.
+- `shells`: connected surfaces. More than expected means floating pieces or sealed cavities.
+- Measurements are in model coordinates with every joint at 0.
+- `size`, `min`, `max`, `volume`, `area`: check them against what you intended.
+- `max_detail_loss`: only with imported meshes, see above.
+- `max_deviation`: sampled distance between mesh and exact shape.
+- `render` with `look: "studio"` shows materials with shadows and reflections; use drafts for checking shapes.
+- In drafts, magenta means you are looking at the inside of a surface.

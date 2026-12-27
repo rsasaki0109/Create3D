@@ -2,29 +2,44 @@
 
 #![warn(missing_docs)]
 
+mod animation;
 mod authoring;
+mod carry;
 mod error;
 mod export;
+mod gif;
 mod gsplat;
 mod import;
+mod interference;
 mod manifest;
+mod model;
 mod pointcloud;
 mod project;
 mod recovery;
 mod robot;
+mod solid_source;
 mod template;
+mod viewer;
 
 pub use authoring::PrimitiveCreateReport;
+pub use c3d_animation::{Clip, Held, Hold, Motion, Reach, Track};
 pub use c3d_export_gltf::GltfExportReport;
 pub use c3d_export_gsplat::GsplatExportReport;
 pub use c3d_export_ply::{PlyExportFormat, PlyExportOptions, PlyExportReport};
 pub use c3d_export_usd::UsdExportReport;
+pub use c3d_render_cpu::{Film, Focus, Look, Stage, View};
+pub use c3d_solid::{MeshReport, Recipe, DEFAULT_RESOLUTION, MAX_RESOLUTION, MIN_RESOLUTION};
 pub use error::{ProjectError, ProjectResult};
 pub use gsplat::GaussianSplatImportReport;
 pub use import::ImportReport;
+pub use interference::{
+    Collision, GripReport, InterferenceReport, JointValue, Overlap, RangeReport,
+};
 pub use manifest::ProjectManifest;
+pub use model::{ModelBuildReport, ModelPartReport};
 pub use pointcloud::PointCloudImportReport;
 pub use project::Project;
 pub use recovery::RecoverySnapshot;
 pub use robot::UrdfImportReport;
 pub use template::ProjectTemplate;
+pub use viewer::Viewer;

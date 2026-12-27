@@ -2,6 +2,8 @@
 
 Create3D Copilot and future agents mutate scenes only through typed tools with permission checks, preview, and approval.
 
+For external agents that model geometry over MCP, see the [agent modeling guide](agent-modeling-guide.md). This page covers the in-app Copilot.
+
 ## Architecture
 
 ```text

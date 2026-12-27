@@ -1,6 +1,6 @@
 # Create3D
 
-![Create3D editor preview — point cloud viewport orbit](docs/assets/editor-preview.gif)
+[![Models described in JSON, resized, cut, textured, and animated by create3d-cli](docs/assets/montage.gif)](docs/assets/montage.mp4)
 
 Create3D is an AI-native, GPU-native, cloud-native 3D creation platform built in Rust.
 
@@ -26,7 +26,35 @@ cargo run -p xtask -- samples   # regenerate sample projects
 cargo run -p xtask -- bench     # scene replay benchmark
 ```
 
+## Model with an AI agent
+
+`create3d-mcp` gives AI agents a full modeling loop with no Blender, GPU, or display: write a
+parametric recipe, get measurements and a rendered image back, adjust, animate, export GLB/USD.
+
+```bash
+cargo build --release -p create3d-mcp
+claude mcp add create3d -- "$PWD/target/release/create3d-mcp"
+```
+
+See the [agent modeling guide](docs/guides/agent-modeling-guide.md). Pictures can be drafts or
+[path traced](docs/render-comparison.md). The montage above is real output;
+`python3 tools/montage/montage.py` rebuilds it.
+
+## In the browser
+
+[rsasaki0109.github.io/Create3D](https://rsasaki0109.github.io/Create3D/) runs the modeler and renderer
+as WebAssembly: change a recipe, turn the model, play its animation, trace light, save GLB or USD.
+Nothing is uploaded. To build the page into `target/web`:
+
+```bash
+rustup target add wasm32-wasip1
+apps/create3d-web/build.sh
+python3 -m http.server -d target/web
+```
+
 ## Desktop editor
+
+![Create3D editor preview — point cloud viewport orbit](docs/assets/editor-preview.gif)
 
 ```bash
 cargo run -p create3d-desktop
@@ -148,6 +176,8 @@ project.c3d/
   assets/
     index.c3dassetdb
     blobs/<hash-prefix>/<content-hash>
+  models/
+    <name>.c3dmodel.json    # parametric recipe source
   thumbnails/
     <mesh-asset-id>.png
 ```
@@ -169,6 +199,7 @@ Create3D/
 ├── apps/
 │   ├── create3d-desktop/    # winit + egui editor shell
 │   ├── create3d-cli/        # import and project commands
+│   ├── create3d-mcp/        # MCP server for AI agents (stdio)
 │   ├── create3d-ros2-bridge/ # TCP JSONL sidecar for robotics IPC
 │   └── create3d-sync-server/ # TCP sync server prototype
 ├── asset/
@@ -181,6 +212,8 @@ Create3D/
 │   ├── c3d-asset-gsplat/   # Gaussian splat metadata + chunk payloads + residency
 │   ├── c3d-import-ply/     # ASCII + binary PLY import + spatial chunking
 │   ├── c3d-import-gsplat/  # ASCII 3DGS PLY import + spatial chunking
+│   ├── c3d-solid/          # parametric recipes, SDF booleans, manifold meshing
+│   ├── c3d-texture/        # seamless procedural patterns
 │   ├── c3d-mesh-authoring/ # primitives, topology validation, thumbnails
 │   ├── c3d-import-gltf/    # glTF/GLB importer
 │   ├── c3d-import-stl/     # STL mesh importer
@@ -190,12 +223,14 @@ Create3D/
 │   ├── c3d-core/            # IDs, errors, math, logging, versioning
 │   └── c3d-ecs/             # Bevy ECS runtime projection from SceneDB
 ├── renderer/
+│   ├── c3d-render-cpu/      # GPU-free PNG previews
 │   ├── c3d-rhi/             # backend-agnostic GPU traits
 │   └── c3d-rhi-wgpu/        # wgpu backend implementation
 ├── editor/
 │   ├── c3d-editor-core/     # selection state + command registry
 │   └── c3d-viewport/        # orbit camera, picking, gizmo, mesh + point rendering
 ├── scene/
+│   ├── c3d-animation/       # joint clips: keyframes, evaluation, baking
 │   ├── c3d-scene-schema/    # Transform, Name, MeshRef, MaterialBinding, PointCloudRef, GaussianSplatRef, RobotRoot/Link/Joint
 │   ├── c3d-scene-doc/       # SceneDB document + serialization
 │   └── c3d-scene-ops/       # operations, transactions, undo/redo

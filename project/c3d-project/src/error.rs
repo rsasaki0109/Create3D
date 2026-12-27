@@ -14,6 +14,9 @@ pub enum ProjectError {
     /// Manifest parse failure.
     #[error("manifest error: {0}")]
     Manifest(String),
+    /// Animation failure.
+    #[error("animation error: {0}")]
+    Animation(String),
     /// Asset database failure.
     #[error(transparent)]
     Asset(#[from] AssetError),
@@ -66,6 +69,12 @@ pub enum ProjectError {
     /// Export failure.
     #[error("export error: {0}")]
     Export(String),
+    /// Parametric model failure.
+    #[error("model error: {0}")]
+    Recipe(String),
+    /// Preview rendering failure.
+    #[error("render error: {0}")]
+    Render(String),
     /// Project was not found.
     #[error("project not found at {0}")]
     NotFound(String),

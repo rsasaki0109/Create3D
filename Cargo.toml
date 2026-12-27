@@ -11,6 +11,8 @@ members = [
     "asset/c3d-import-ply",
     "asset/c3d-import-gsplat",
     "asset/c3d-mesh-authoring",
+    "asset/c3d-solid",
+    "asset/c3d-texture",
     "asset/c3d-import-gltf",
     "asset/c3d-import-stl",
     "asset/c3d-import-collada",
@@ -19,15 +21,19 @@ members = [
     "asset/c3d-export-ply",
     "asset/c3d-export-gsplat",
     "project/c3d-project",
+    "scene/c3d-animation",
     "scene/c3d-scene-schema",
     "scene/c3d-scene-doc",
     "scene/c3d-scene-ops",
+    "renderer/c3d-render-cpu",
     "renderer/c3d-rhi",
     "renderer/c3d-rhi-wgpu",
     "editor/c3d-editor-core",
     "editor/c3d-viewport",
     "apps/create3d-desktop",
     "apps/create3d-cli",
+    "apps/create3d-mcp",
+    "apps/create3d-web",
     "apps/create3d-ros2-bridge",
     "tools/xtask",
     "tools/readme-preview",
@@ -62,6 +68,8 @@ c3d-asset-gsplat = { path = "asset/c3d-asset-gsplat" }
 c3d-import-ply = { path = "asset/c3d-import-ply" }
 c3d-import-gsplat = { path = "asset/c3d-import-gsplat" }
 c3d-mesh-authoring = { path = "asset/c3d-mesh-authoring" }
+c3d-texture = { path = "asset/c3d-texture" }
+c3d-solid = { path = "asset/c3d-solid" }
 c3d-import-gltf = { path = "asset/c3d-import-gltf" }
 c3d-import-stl = { path = "asset/c3d-import-stl" }
 c3d-import-collada = { path = "asset/c3d-import-collada" }
@@ -70,9 +78,11 @@ c3d-export-usd = { path = "asset/c3d-export-usd" }
 c3d-export-ply = { path = "asset/c3d-export-ply" }
 c3d-export-gsplat = { path = "asset/c3d-export-gsplat" }
 c3d-project = { path = "project/c3d-project" }
+c3d-animation = { path = "scene/c3d-animation" }
 c3d-scene-schema = { path = "scene/c3d-scene-schema" }
 c3d-scene-doc = { path = "scene/c3d-scene-doc" }
 c3d-scene-ops = { path = "scene/c3d-scene-ops" }
+c3d-render-cpu = { path = "renderer/c3d-render-cpu" }
 c3d-rhi = { path = "renderer/c3d-rhi" }
 c3d-rhi-wgpu = { path = "renderer/c3d-rhi-wgpu" }
 c3d-viewport = { path = "editor/c3d-viewport" }
@@ -103,7 +113,9 @@ bytemuck = { version = "1", features = ["derive"] }
 raw-window-handle = "0.6"
 blake3 = "1"
 gltf = { version = "1", features = ["import", "names"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+color_quant = "1.1"
+gif = "0.14"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 toml = "0.8"
 roxmltree = "0.20"
 rfd = "0.15"
@@ -115,3 +127,14 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Number crunching is unusably slow without optimization, even in tests.
+[profile.dev.package]
+c3d-solid.opt-level = 2
+c3d-texture.opt-level = 2
+png.opt-level = 2
+fdeflate.opt-level = 2
+miniz_oxide.opt-level = 2
+c3d-render-cpu.opt-level = 2
+glam.opt-level = 2
+libm.opt-level = 2

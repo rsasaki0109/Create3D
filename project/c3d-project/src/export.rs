@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use c3d_animation::Clip;
 use c3d_export_gltf::{export_scene_glb, GltfExportReport};
 use c3d_export_gsplat::{export_scene_gsplat_ply, GsplatExportReport};
 use c3d_export_ply::{export_scene_ply, PlyExportOptions, PlyExportReport};
@@ -9,12 +10,13 @@ use crate::error::{ProjectError, ProjectResult};
 use crate::Project;
 
 impl Project {
-    /// Export mesh and point cloud entities from the project scene to a binary GLB snapshot.
+    /// Export mesh and point cloud entities and all animations to a binary GLB file.
     pub fn export_gltf(&self, path: impl AsRef<Path>) -> ProjectResult<GltfExportReport> {
         use c3d_asset_pointcloud::PointCloudChunkPayload;
 
         export_scene_glb(
             self.scene(),
+            &self.baked_animations()?,
             |asset_id| {
                 self.mesh_asset(asset_id)
                     .map_err(|err| c3d_export_gltf::ExportError::Asset(err.to_string()))
@@ -49,10 +51,21 @@ impl Project {
         .map_err(|err| ProjectError::Export(err.to_string()))
     }
 
-    /// Export mesh entities from the project scene to an ASCII USD snapshot.
+    /// Export mesh entities from the project scene to an ASCII USD file, with the
+    /// first animation. USD has a single timeline.
     pub fn export_usd(&self, path: impl AsRef<Path>) -> ProjectResult<UsdExportReport> {
+        self.export_usd_with(path, self.animations()?.first())
+    }
+
+    /// Export mesh entities and a chosen animation to an ASCII USD file.
+    pub fn export_usd_with(
+        &self,
+        path: impl AsRef<Path>,
+        animation: Option<&Clip>,
+    ) -> ProjectResult<UsdExportReport> {
         export_scene_usda(
             self.scene(),
+            animation.map(|clip| self.bake_clip(clip)).as_ref(),
             |asset_id| {
                 self.mesh_asset(asset_id)
                     .map_err(|err| c3d_export_usd::ExportError::Asset(err.to_string()))

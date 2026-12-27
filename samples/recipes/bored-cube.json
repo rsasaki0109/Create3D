@@ -1,0 +1,19 @@
+{
+  "name": "bored_cube",
+  "parameters": { "bore": 0.26 },
+  "resolution": 96,
+  "parts": [
+    {
+      "name": "body", "color": [0.9, 0.16, 0.06], "roughness": 0.35,
+      "shape": { "op": "difference", "children": [
+        { "op": "intersect", "children": [
+          { "op": "box", "size": [1, 1, 1] },
+          { "op": "sphere", "radius": 0.68 }
+        ] },
+        { "op": "cylinder", "radius": "=bore", "height": 2 },
+        { "op": "cylinder", "radius": "=bore", "height": 2, "rotate": [90, 0, 0] },
+        { "op": "cylinder", "radius": "=bore", "height": 2, "rotate": [0, 0, 90] }
+      ] }
+    }
+  ]
+}

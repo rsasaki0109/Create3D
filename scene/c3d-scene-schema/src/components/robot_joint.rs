@@ -40,7 +40,7 @@ pub struct RobotJoint {
     pub parent_link: String,
     /// Child link name.
     pub child_link: String,
-    /// Joint axis in parent link frame.
+    /// Joint axis in the joint frame, that is, after the origin's rotation.
     pub axis: [f64; 3],
     /// Fixed transform from parent link to joint frame.
     pub origin: Transform,
@@ -140,7 +140,8 @@ pub fn joint_motion_transform(joint: &RobotJoint) -> Transform {
         RobotJointType::Prismatic => {
             let axis = normalized_axis(joint.axis);
             Transform {
-                translation: joint.origin.translation + axis * joint.position as f32,
+                translation: joint.origin.translation
+                    + joint.origin.rotation * (axis * joint.position as f32),
                 rotation: joint.origin.rotation,
                 scale: joint.origin.scale,
             }
@@ -184,6 +185,17 @@ mod tests {
         let motion = joint.motion_transform();
         let (_, angle) = motion.rotation.to_axis_angle();
         assert!((angle - std::f32::consts::FRAC_PI_2).abs() < 1e-3);
+    }
+
+    #[test]
+    fn prismatic_axis_follows_the_joint_frame() {
+        let mut joint = RobotJoint::fixed("j", "a", "b", Transform::IDENTITY);
+        joint.joint_type = RobotJointType::Prismatic;
+        joint.origin.rotation = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        joint.position = 2.0;
+        // The joint frame's Z axis points up.
+        let moved = joint.motion_transform().translation;
+        assert!((moved - Vec3::Y * 2.0).length() < 1e-6, "{moved}");
     }
 
     #[test]

@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+c3d-animation.workspace = true
 c3d-asset-db.workspace = true
 c3d-asset-material.workspace = true
 c3d-asset-mesh.workspace = true
@@ -25,6 +26,12 @@ c3d-import-ply.workspace = true
 c3d-import-gsplat.workspace = true
 c3d-urdf.workspace = true
 c3d-mesh-authoring.workspace = true
+c3d-render-cpu.workspace = true
+c3d-solid.workspace = true
+c3d-texture.workspace = true
+color_quant.workspace = true
+gif.workspace = true
+image.workspace = true
 c3d-scene-doc.workspace = true
 c3d-scene-ops.workspace = true
 c3d-scene-schema.workspace = true
