@@ -98,7 +98,7 @@
     {
       "name": "camera",
       "parent": "frame",
-      "joint": { "type": "revolute", "axis": "x", "at": [0, 0, "=body_w * 0.675"], "limits": [-30, 45] },
+      "joint": { "type": "revolute", "axis": "x", "at": [0, 0, "=body_w * 0.675"], "limits": [-30, 60] },
       "color": [0.02, 0.1, 0.35],
       "resolution": 96,
       "shape": {
