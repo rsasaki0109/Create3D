@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use c3d_core::math::{Quat, Vec3};
 use c3d_core::{EntityId, UlidGenerator};
-use c3d_project::{Focus, ModelBuildReport, Project, Recipe, View};
+use c3d_project::{Clip, Focus, ModelBuildReport, Motion, Project, Recipe, Track, View};
 use c3d_scene_ops::{apply_operations, SceneOperation};
-use c3d_scene_schema::Transform;
+use c3d_scene_schema::{RobotJoint, RobotJointType, Transform};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -16,7 +16,7 @@ pub const INSTRUCTIONS: &str = "\
 Create3D models 3D objects from JSON recipes. Work in a loop: call `recipe_reference` once, \
 `model_build` a recipe, look at the returned image and measurements, then correct it with \
 `model_set_parameters` or another `model_build` under the same name. `render` shows other \
-angles; `mesh_import` brings in existing meshes to modify; `export` writes GLB or USD. `project` is a directory path, created on first build.";
+angles, or an animation at several times; `mesh_import` brings in existing meshes to modify; `export` writes GLB, USD, or an animated GIF. `project` is a directory path, created on first build.";
 
 type Content = Vec<Value>;
 type ToolResult = Result<Content, String>;
@@ -127,13 +127,36 @@ pub fn definitions() -> Value {
         ),
         tool(
             "render",
-            "Render the scene's meshes from one or more angles.",
+            "Render the scene's meshes from one or more angles. With `animation`, shows it at \
+             several times so you can check the motion.",
             true,
             json!({ "project": project, "views": views, "size": size, "focus": {
                 "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4,
                 "description": "Zoom in on [x, y, z, radius] in meters. Default: the whole scene"
+            },
+            "animation": { "type": "string", "description": "Animation name; default view is then iso" },
+            "times": {
+                "type": "array", "items": { "type": "number" }, "minItems": 1, "maxItems": 16,
+                "description": "Seconds. Default: 8 even steps, or 4 with several views. At most 16 images in all"
             } }),
             &["project"]
+        ),
+        tool(
+            "animation_set",
+            "Animate joints that did not come from a recipe, such as those of a URDF robot; \
+             scene_list shows them. Replaces an animation of the same name; no tracks deletes it. \
+             Models built from recipes are animated in the recipe instead.",
+            false,
+            json!({
+                "project": project,
+                "name": { "type": "string" },
+                "duration": { "type": "number", "description": "Seconds" },
+                "tracks": { "type": "array", "items": { "type": "object" }, "description":
+                    "[{\"joint\": name or entity id, \"keys\": [[seconds, degrees or meters], ...], \
+                     \"ease\": \"smooth\"|\"linear\"|\"step\"}], or \"wave\" instead of \"keys\", see \
+                     recipe_reference" }
+            }),
+            &["project", "name", "duration", "tracks"]
         ),
         tool(
             "mesh_import",
@@ -171,10 +194,22 @@ pub fn definitions() -> Value {
             &["project", "path"]
         ),
         tool(
-            "export",
-            "Write the scene to a .glb or .usda file, replacing the file if it exists.",
+            "import_urdf",
+            "Place a URDF robot in the scene with its joints. Creates the project if missing.",
             false,
             json!({ "project": project, "path": { "type": "string" } }),
+            &["project", "path"]
+        ),
+        tool(
+            "export",
+            "Write the scene to a file by extension, replacing it if it exists: .glb with all \
+             animations, .usda with one, or .gif showing one loop of an animation.",
+            false,
+            json!({
+                "project": project, "path": { "type": "string" },
+                "animation": { "type": "string", "description": "For .usda and .gif; default: the first" },
+                "view": { "type": "string", "description": "For .gif: a view as in render, default iso" }
+            }),
             &["project", "path"]
         )
     ])
@@ -193,6 +228,8 @@ pub fn call(name: &str, arguments: Value) -> Option<ToolResult> {
         "render" => parse(arguments).and_then(render),
         "mesh_import" => parse(arguments).and_then(mesh_import),
         "image_import" => parse(arguments).and_then(image_import),
+        "animation_set" => parse(arguments).and_then(animation_set),
+        "import_urdf" => parse(arguments).and_then(import_urdf),
         "import_gltf" => parse(arguments).and_then(import_gltf),
         "export" => parse(arguments).and_then(export),
         _ => return None,
@@ -248,17 +285,7 @@ impl Camera {
     }
 
     fn views(&self) -> Result<Vec<View>, String> {
-        self.views
-            .iter()
-            .map(|name| {
-                View::parse(name).ok_or_else(|| {
-                    format!(
-                        "unknown view `{name}`; use {}, or orbit:<azimuth>:<elevation>",
-                        View::NAMES.join(", ")
-                    )
-                })
-            })
-            .collect()
+        self.views.iter().map(|name| parse_view(name)).collect()
     }
 
     fn shoot(&self, project: &Project) -> ToolResult {
@@ -267,13 +294,54 @@ impl Camera {
             .map_err(|err| err.to_string())?;
         Ok(vec![
             text(format!("Views: {}", self.views.join(", "))),
-            json!({
-                "type": "image",
-                "data": base64::engine::general_purpose::STANDARD.encode(png),
-                "mimeType": "image/png"
-            }),
+            image(&png),
         ])
     }
+
+    fn film(&self, project: &Project, name: &str, times: Option<Vec<f64>>) -> ToolResult {
+        let clip = project.animation(name).map_err(|err| err.to_string())?;
+        let count = if self.views.len() > 1 { 4 } else { 8 };
+        let times = times.unwrap_or_else(|| {
+            let step = |i| clip.duration * f64::from(i) / f64::from(count);
+            (0..count).map(step).collect()
+        });
+        let png = project
+            .render_animation(&clip, &times, &self.views()?, self.size, self.focus)
+            .map_err(|err| err.to_string())?;
+        let times: Vec<_> = times.iter().map(|t| format!("{t:.3}")).collect();
+        let layout = if self.views.len() > 1 {
+            "one row per view"
+        } else {
+            "left to right, top to bottom"
+        };
+        Ok(vec![
+            text(format!(
+                "`{}`, {} s long, at {} s; {layout}. Views: {}",
+                clip.name,
+                clip.duration,
+                times.join(", "),
+                self.views.join(", ")
+            )),
+            image(&png),
+        ])
+    }
+}
+
+fn image(png: &[u8]) -> Value {
+    json!({
+        "type": "image",
+        "data": base64::engine::general_purpose::STANDARD.encode(png),
+        "mimeType": "image/png"
+    })
+}
+
+fn parse_view(name: &str) -> Result<View, String> {
+    View::parse(name).ok_or_else(|| {
+        format!(
+            "unknown view `{name}`; use {}, or orbit:<azimuth>:<elevation>",
+            View::NAMES.join(", ")
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -301,6 +369,11 @@ fn build(project: &mut Project, recipe: &Recipe, camera: &Camera) -> ToolResult 
         .map_err(|err| err.to_string())?;
     let mut content = vec![text(summary(&report)?)];
     // The build is saved at this point, so a bad camera must not read as a failed build.
+    if let Some(name) = report.animations.first() {
+        content.push(text(format!(
+            "The image shows the rest pose. Check the motion with render and animation `{name}`."
+        )));
+    }
     match camera.shoot(project) {
         Ok(images) => content.extend(images),
         Err(message) => content.push(text(format!("Built, but not rendered: {message}"))),
@@ -395,6 +468,7 @@ fn scene_list(args: ProjectArgs) -> ToolResult {
                 "name": entity.name.as_ref().map(|n| n.value.clone()),
                 "parent": entity.parent.map(|id| id.to_string()),
                 "has_mesh": entity.mesh_ref.is_some(),
+                "joint": entity.robot_joint.as_ref().map(describe_joint),
                 "translation": t.translation.to_array(),
                 "rotation": degrees(t.rotation),
                 "scale": t.scale.to_array(),
@@ -402,9 +476,35 @@ fn scene_list(args: ProjectArgs) -> ToolResult {
         })
         .collect();
     let models = project.model_names().map_err(|err| err.to_string())?;
-    let mut value = json!({ "models": models, "meshes": project.solid_names(), "images": project.image_names(), "entities": entities });
+    let animations: Vec<_> = project
+        .animations()
+        .map_err(|err| err.to_string())?
+        .iter()
+        .map(|clip| json!({ "name": clip.name, "duration": clip.duration }))
+        .collect();
+    let mut value = json!({ "models": models, "animations": animations, "meshes": project.solid_names(), "images": project.image_names(), "entities": entities });
     round(&mut value);
     Ok(vec![text(value.to_string())])
+}
+
+/// Factor from the units agents use to radians or meters; `None` if fixed.
+fn joint_unit(joint: &RobotJoint) -> Option<f64> {
+    match joint.joint_type {
+        RobotJointType::Fixed => None,
+        RobotJointType::Revolute | RobotJointType::Continuous => Some(1f64.to_radians()),
+        RobotJointType::Prismatic => Some(1.0),
+    }
+}
+
+fn describe_joint(joint: &RobotJoint) -> Value {
+    let unit = joint_unit(joint);
+    json!({
+        "name": joint.joint_name,
+        "type": format!("{:?}", joint.joint_type).to_lowercase(),
+        "axis": joint.axis,
+        "position": unit.map(|unit| joint.position / unit),
+        "limits": unit.zip(joint.limits).map(|(unit, l)| [l.lower / unit, l.upper / unit]),
+    })
 }
 
 /// Fixed-axis X, Y, Z angles, the same convention `rotation` input uses.
@@ -435,6 +535,16 @@ struct TransformArgs {
 fn entity_transform(args: TransformArgs) -> ToolResult {
     let mut project = open(&args.project)?;
     let entity_id = entity(&project, &args.entity)?;
+    let joint = project
+        .scene()
+        .get(entity_id)
+        .and_then(|e| e.robot_joint.as_ref());
+    if let Some(joint) = joint.filter(|joint| joint_unit(joint).is_some()) {
+        return Err(format!(
+            "joint `{}` places this entity; move the root of the model or robot instead",
+            joint.joint_name
+        ));
+    }
     let current = project
         .scene()
         .get(entity_id)
@@ -487,15 +597,87 @@ struct RenderArgs {
     views: Option<Vec<String>>,
     size: Option<u32>,
     focus: Option<[f32; 4]>,
+    animation: Option<String>,
+    times: Option<Vec<f64>>,
 }
 
 fn render(args: RenderArgs) -> ToolResult {
-    let mut camera = Camera::new(args.views, args.size);
+    let views = match &args.animation {
+        Some(_) => args.views.or_else(|| Some(vec!["iso".into()])),
+        None if args.times.is_some() => return Err("`times` needs `animation`".into()),
+        None => args.views,
+    };
+    let mut camera = Camera::new(views, args.size);
     camera.focus = args.focus.map(|[x, y, z, radius]| Focus {
         center: Vec3::new(x, y, z),
         radius,
     });
-    camera.shoot(&open(&args.project)?)
+    let project = open(&args.project)?;
+    match args.animation {
+        Some(name) => camera.film(&project, &name, args.times),
+        None => camera.shoot(&project),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnimationArgs {
+    project: PathBuf,
+    name: String,
+    duration: f64,
+    tracks: Vec<Map<String, Value>>,
+}
+
+fn animation_set(args: AnimationArgs) -> ToolResult {
+    let project = open(&args.project)?;
+    if args.tracks.is_empty() {
+        project
+            .delete_animation(&args.name)
+            .map_err(|err| err.to_string())?;
+        return Ok(vec![text("deleted")]);
+    }
+    let mut tracks: Vec<Track> = Vec::new();
+    for (index, mut track) in args.tracks.into_iter().enumerate() {
+        let fail = |message: String| format!("tracks[{index}]: {message}");
+        let Some(Value::String(name)) = track.remove("joint") else {
+            return Err(fail("needs `joint`, a joint name or entity id".into()));
+        };
+        let found: Vec<_> = project
+            .scene()
+            .entities()
+            .filter_map(|entity| Some((entity.id, entity.robot_joint.as_ref()?)))
+            .filter(|(id, joint)| joint.joint_name == name || id.to_string() == name)
+            .collect();
+        let &[(target, joint)] = found.as_slice() else {
+            return Err(fail(if found.is_empty() {
+                format!("no joint `{name}`; scene_list shows them")
+            } else {
+                format!("several joints are named `{name}`; use the entity id")
+            }));
+        };
+        let unit = joint_unit(joint).ok_or_else(|| fail(format!("joint `{name}` is fixed")))?;
+        if tracks.iter().any(|t| t.target == target) {
+            return Err(fail(format!("joint `{name}` already has a track")));
+        }
+        let motion: Motion =
+            serde_json::from_value(Value::Object(track)).map_err(|err| fail(err.to_string()))?;
+        let limits = joint.limits.map(|l| [l.lower, l.upper]);
+        let (interpolation, keys) = motion.keys(args.duration, unit, limits).map_err(fail)?;
+        tracks.push(Track {
+            target,
+            interpolation,
+            keys,
+        });
+    }
+    let clip = Clip {
+        name: args.name,
+        duration: args.duration,
+        tracks,
+    };
+    project
+        .save_animation(clip)
+        .map_err(|err| err.to_string())?;
+    Ok(vec![text("saved; check it with render")])
 }
 
 #[derive(Deserialize)]
@@ -583,14 +765,62 @@ fn import_gltf(args: FileArgs) -> ToolResult {
     ))])
 }
 
-fn export(args: FileArgs) -> ToolResult {
+fn import_urdf(args: FileArgs) -> ToolResult {
+    if !args.path.is_file() {
+        return Err(format!("no file at `{}`", args.path.display()));
+    }
+    let mut project = open_or_create(&args.project)?;
+    let report = project
+        .import_urdf(&args.path, &mut UlidGenerator::new())
+        .map_err(|err| err.to_string())?;
+    project.save().map_err(|err| err.to_string())?;
+    Ok(vec![text(
+        json!({
+            "robot": report.robot_name, "root": report.root_entity_id.to_string(),
+            "joints": report.joint_names
+        })
+        .to_string(),
+    )])
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportArgs {
+    project: PathBuf,
+    path: PathBuf,
+    animation: Option<String>,
+    view: Option<String>,
+}
+
+fn export(args: ExportArgs) -> ToolResult {
     let project = open(&args.project)?;
+    let clips = project.animations().map_err(|err| err.to_string())?;
+    let clip = match &args.animation {
+        Some(name) => Some(project.animation(name).map_err(|err| err.to_string())?),
+        None => clips.first().cloned(),
+    };
+    let named = clip
+        .as_ref()
+        .map(|c| format!(" with animation `{}`", c.name));
     let extension = args.path.extension().and_then(|e| e.to_str());
-    match extension {
-        Some("glb") => project.export_gltf(&args.path).map(|_| ()),
-        Some("usda") => project.export_usd(&args.path).map(|_| ()),
-        _ => return Err("path must end in .glb or .usda".into()),
+    let detail = match extension {
+        Some("glb") => project
+            .export_gltf(&args.path)
+            .map(|report| format!(" with {} animations", report.animation_count)),
+        Some("usda") => project
+            .export_usd_with(&args.path, clip.as_ref())
+            .map(|_| named.unwrap_or_default()),
+        Some("gif") => {
+            let clip = clip.ok_or("the project has no animation to show")?;
+            let view = parse_view(args.view.as_deref().unwrap_or("iso"))?;
+            let gif = project
+                .render_animation_gif(&clip, view, 480, 20.0, None)
+                .map_err(|err| err.to_string())?;
+            std::fs::write(&args.path, gif).map_err(|err| err.to_string())?;
+            Ok(named.unwrap_or_default())
+        }
+        _ => return Err("path must end in .glb, .usda, or .gif".into()),
     }
     .map_err(|err| err.to_string())?;
-    Ok(vec![text(format!("wrote {}", args.path.display()))])
+    Ok(vec![text(format!("wrote {}{detail}", args.path.display()))])
 }

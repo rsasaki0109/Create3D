@@ -56,10 +56,10 @@ class Frames:
         self.models = {}
         self.frames = []
 
-    def add(self, model, azimuth, elevation, focus, title, subtitle, code):
+    def add(self, model, azimuth, elevation, focus, title, subtitle, code, clip=()):
         key = json.dumps(model)
         index = self.models.setdefault(key, len(self.models))
-        self.frames.append((index, azimuth, elevation, focus, title, subtitle, code))
+        self.frames.append((index, azimuth, elevation, focus, title, subtitle, code, clip))
 
     def run(self, command):
         command = [str(part) for part in command]
@@ -76,12 +76,12 @@ class Frames:
         return json.loads(out)
 
     def draw(self, item):
-        number, (index, azimuth, elevation, focus, title, subtitle, code) = item
+        number, (index, azimuth, elevation, focus, title, subtitle, code, clip) = item
         shot = self.work / f"shot-{number}.png"
         self.run([
             CLI, "render", "--project", self.work / f"{index}.c3d", "--output", shot,
             "--views", f"orbit:{azimuth:.3f}:{elevation:.3f}", "--size", HEIGHT,
-            "--focus", ",".join(f"{v:.5f}" for v in focus),
+            "--focus", ",".join(f"{v:.5f}" for v in focus), *clip,
         ])
         image = Image.new("RGB", (WIDTH, HEIGHT), DARK)
         image.paste(Image.open(shot), (PANEL, 0))
@@ -122,6 +122,7 @@ def assemble(frames):
         shown = min(i // each + 1, steps)
         model = copy.deepcopy(drone)
         model["parts"] = model["parts"][:shown]
+        model["animations"] = []
         code = ['{ "name": "quadcopter",', '  "parts": [']
         for k, part in enumerate(model["parts"]):
             shape = part["shape"]["op"]
@@ -180,23 +181,37 @@ def dress(frames):
         ({"pattern": "brushed", "size": 0.1}, 1, 0.3),
         ({"pattern": "wood", "size": 0.16}, 0, 0.35),
     ]
-    each, count = 18, 0
-    for step, (texture, metallic, roughness) in enumerate(looks):
-        last = step == len(looks) - 1
-        for i in range(each * 3 if last else each):
+    each, count = 17, 0
+    for texture, metallic, roughness in looks:
+        for _ in range(each):
             model = copy.deepcopy(radio)
             model["parts"][0].update(texture=texture, metallic=metallic, roughness=roughness)
             code = ['{ "name": "case",', '  "texture": {', f'*    "pattern": "{texture["pattern"]}",',
                     f'*    "size": {texture["size"]} }},', f'  "metallic": {metallic},',
                     f'  "roughness": {roughness},', '  "shape": { ... } }']
-            title, subtitle = "Dress it", "Textures, metal, gloss, glow."
-            if last and i >= each * 0.8:
-                title, subtitle = "Create3D", "3D modeling for AI agents."
-                code = ["describe > measure > look > fix", "", "MCP server and CLI", "exports GLB and USD",
-                        "runs headless, no GPU", "", "*every frame here was built", "*and rendered by create3d-cli"]
-            angle = -38 + 62 * (0.5 - 0.5 * math.cos(math.pi * count / 70))
+            angle = -38 + 62 * (0.5 - 0.5 * math.cos(math.pi * count / 68))
             count += 1
-            frames.add(model, angle, 15, (0.01, 0.092, 0, 0.24), title, subtitle, lambda _, code=code: code)
+            frames.add(model, angle, 15, (0.01, 0.092, 0, 0.24), "Dress it",
+                       "Textures, metal, gloss, glow.", lambda _, code=code: code)
+
+
+def move(frames):
+    walker = recipe("walker")
+    period = walker["animations"][0]["duration"]
+    count = 108
+    for i in range(count):
+        code = ['{ "name": "shin", "repeat": 4,', '  "parent": "thigh",', '  "joint": { "type": "revolute",',
+                '    "axis": "x", ... } }', "", '"animations": [{ "name": "trot",', '  "tracks": [',
+                '*    { "part": "thigh", "wave": {', '*      "swing": "=stride",',
+                '*      "phase": "=180 * ..." } },', "    ... four more"]
+        title, subtitle = "Move it", "Joints, limits, keyframes, waves."
+        if i >= 56:
+            title, subtitle = "Create3D", "3D modeling for AI agents."
+            code = ["describe > measure > look > fix", "", "MCP server and CLI", "exports GLB and USD, animated",
+                    "runs headless, no GPU", "", "*every frame here was built", "*and rendered by create3d-cli"]
+        clip = ("--animation", "trot", "--times", f"{i / FPS % period:.4f}")
+        frames.add(walker, 75 - 95 * ease(i / count), 14, (0, -0.06, 0, 0.23), title, subtitle,
+                   lambda _, code=code: code, clip)
 
 
 def main():
@@ -205,7 +220,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         frames = Frames(Path(temp))
-        for scene in (assemble, stretch, drill, dress):
+        for scene in (assemble, stretch, drill, dress, move):
             scene(frames)
         frames.finish()
         source = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", FPS, "-i", f"{temp}/frame-%04d.png"]

@@ -71,12 +71,12 @@ enum Command {
         #[arg(long, default_value = "create3d-project")]
         name: String,
     },
-    /// Render a project's meshes to a PNG on the CPU.
+    /// Render a project's meshes to a PNG, or an animation to a PNG or GIF, on the CPU.
     Render {
         /// Existing project directory.
         #[arg(long)]
         project: PathBuf,
-        /// Output PNG file path.
+        /// Output .png file path, or .gif for one loop of an animation.
         #[arg(long)]
         output: PathBuf,
         /// Comma-separated views: iso, iso_back, front, back, right, left, top, bottom,
@@ -89,6 +89,15 @@ enum Command {
         /// Zoom in on a sphere, `x,y,z,radius` in meters. Default: the whole scene.
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         focus: Option<Vec<f32>>,
+        /// Animation to show; needed for .gif unless there is only one.
+        #[arg(long)]
+        animation: Option<String>,
+        /// Comma-separated times in seconds for a .png of an animation. Default: 8 even steps.
+        #[arg(long, value_delimiter = ',')]
+        times: Option<Vec<f64>>,
+        /// Frames per second of a .gif.
+        #[arg(long, default_value_t = 20.0)]
+        fps: f64,
     },
     /// Export mesh entities from a project to a GLB snapshot.
     ExportGltf {
@@ -218,7 +227,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             views,
             size,
             focus,
-        } => render(project, output, views, size, focus),
+            animation,
+            times,
+            fps,
+        } => render(
+            &Project::open(&project)?,
+            output,
+            views,
+            size,
+            focus,
+            animation,
+            times,
+            fps,
+        ),
         Command::ExportGltf { project, output } => export_gltf(project, output),
         Command::ExportUsd { project, output } => export_usd(project, output),
         Command::ExportPly {
@@ -315,12 +336,16 @@ fn import_mesh(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render(
-    project: PathBuf,
+    project: &Project,
     output: PathBuf,
     views: Vec<String>,
     size: u32,
     focus: Option<Vec<f32>>,
+    animation: Option<String>,
+    times: Option<Vec<f64>>,
+    fps: f64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let views = views
         .iter()
@@ -341,11 +366,35 @@ fn render(
         }),
         Some(_) => return Err("--focus takes x,y,z,radius".into()),
     };
-    std::fs::write(
-        &output,
-        Project::open(&project)?.render_preview(&views, size, focus)?,
-    )?;
-    println!("Rendered {} view(s) to {}", views.len(), output.display());
+    let gif = output.extension().is_some_and(|e| e == "gif");
+    let clip = match animation {
+        Some(name) => Some(project.animation(&name)?),
+        None if gif || times.is_some() => match project.animations()?.as_slice() {
+            [clip] => Some(clip.clone()),
+            clips => {
+                let names: Vec<_> = clips.iter().map(|clip| clip.name.as_str()).collect();
+                return Err(format!("choose one --animation of: [{}]", names.join(", ")).into());
+            }
+        },
+        None => None,
+    };
+    let bytes = match (clip, gif) {
+        (None, _) => project.render_preview(&views, size, focus)?,
+        (Some(clip), true) => project.render_animation_gif(&clip, views[0], size, fps, focus)?,
+        (Some(clip), false) => {
+            let times = times
+                .unwrap_or_else(|| (0..8).map(|i| clip.duration * f64::from(i) / 8.0).collect());
+            // The default of four views would leave no room for time.
+            let views = if views.len() * times.len() > 16 {
+                &views[..1]
+            } else {
+                &views[..]
+            };
+            project.render_animation(&clip, &times, views, size, focus)?
+        }
+    };
+    std::fs::write(&output, bytes)?;
+    println!("Rendered {}", output.display());
     Ok(())
 }
 

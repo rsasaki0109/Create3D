@@ -2,6 +2,7 @@
 
 #![warn(missing_docs)]
 
+mod animation;
 mod authoring;
 mod error;
 mod export;
@@ -17,6 +18,7 @@ mod solid_source;
 mod template;
 
 pub use authoring::PrimitiveCreateReport;
+pub use c3d_animation::{Clip, Motion, Track};
 pub use c3d_export_gltf::GltfExportReport;
 pub use c3d_export_gsplat::GsplatExportReport;
 pub use c3d_export_ply::{PlyExportFormat, PlyExportOptions, PlyExportReport};

@@ -17,6 +17,7 @@ mod recipe;
 mod shading;
 mod shape;
 
+use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;
 use serde::Serialize;
 use thiserror::Error;
@@ -24,8 +25,8 @@ use thiserror::Error;
 pub use analyze::{analyze_mesh, MeshReport};
 pub use field::MeshField;
 pub use recipe::{
-    Part, Recipe, Surface, Texture, TextureSource, DEFAULT_RESOLUTION, MAX_RESOLUTION,
-    MIN_RESOLUTION,
+    Joint, JointKind, Part, Recipe, Surface, Texture, TextureSource, DEFAULT_RESOLUTION,
+    MAX_RESOLUTION, MIN_RESOLUTION,
 };
 pub use shape::{MeshSource, Shape};
 
@@ -55,6 +56,10 @@ pub struct BuiltPart {
     pub name: String,
     /// Look of the surface.
     pub surface: Surface,
+    /// Part that carries this one.
+    pub parent: Option<String>,
+    /// How the part moves against its parent.
+    pub joint: Option<Joint>,
     /// Render mesh with vertices split along creases, and UVs if textured.
     pub mesh: MeshAssetData,
     /// Measurements of the solid.
@@ -79,15 +84,23 @@ pub struct PartReport {
     pub warnings: Vec<String>,
 }
 
+/// Everything a recipe describes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuiltModel {
+    /// Meshed parts in recipe order.
+    pub parts: Vec<BuiltPart>,
+    /// Motions, with tracks naming parts.
+    pub animations: Vec<Clip<String>>,
+}
+
 /// Build every part of a recipe, taking `mesh` shapes from `meshes`.
-pub fn build_recipe(
-    recipe: &Recipe,
-    meshes: &MeshSource<'_>,
-) -> Result<Vec<BuiltPart>, SolidError> {
+pub fn build_recipe(recipe: &Recipe, meshes: &MeshSource<'_>) -> Result<BuiltModel, SolidError> {
     let parts = recipe.parts(meshes)?;
-    mesher::parallel_map(&parts, build_part)
+    let animations = recipe.animations(&parts)?;
+    let parts = mesher::parallel_map(&parts, build_part)
         .into_iter()
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok(BuiltModel { parts, animations })
 }
 
 fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
@@ -164,6 +177,8 @@ fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
     Ok(BuiltPart {
         name: part.name.clone(),
         surface: part.surface.clone(),
+        parent: part.parent.clone(),
+        joint: part.joint.clone(),
         mesh,
         report: PartReport {
             mesh: report,

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use c3d_animation::{Channel, NodeAnimation, Values};
 use c3d_asset_material::MaterialAssetData;
 use c3d_asset_mesh::MeshAssetData;
 use c3d_core::math::{Quat, Vec3};
@@ -45,9 +46,15 @@ pub struct UsdExportReport {
     pub byte_length: u64,
 }
 
+/// Time codes per second in animated files.
+const TIME_CODES: f32 = 30.0;
+
 /// Export a SceneDB document and mesh/material assets to an ASCII USD file.
+///
+/// USD has a single timeline, hence at most one animation.
 pub fn export_scene_usda(
     scene: &SceneDoc,
+    animation: Option<&NodeAnimation>,
     mesh_loader: impl Fn(AssetId) -> Result<MeshAssetData, ExportError>,
     material_loader: impl Fn(AssetId) -> Result<MaterialAssetData, ExportError>,
     texture_loader: impl Fn(AssetId) -> Result<TextureExportData, ExportError>,
@@ -67,6 +74,11 @@ pub fn export_scene_usda(
         material_loader: &material_loader,
         texture_loader: &texture_loader,
         output,
+        channels: animation
+            .iter()
+            .flat_map(|animation| &animation.channels)
+            .map(|channel| (channel.entity, channel))
+            .collect(),
         texture_paths: &mut texture_paths,
         names: &mut names,
         stats: &mut stats,
@@ -88,6 +100,12 @@ pub fn export_scene_usda(
     document.push_str("(\n");
     document.push_str("    defaultPrim = \"Scene\"\n");
     document.push_str("    doc = \"Create3D mesh snapshot export\"\n");
+    if let Some(animation) = animation {
+        document.push_str(&format!(
+            "    startTimeCode = 0\n    endTimeCode = {}\n    timeCodesPerSecond = {TIME_CODES}\n",
+            fmt_f64(animation.duration * f64::from(TIME_CODES))
+        ));
+    }
     document.push_str("    metersPerUnit = 1\n");
     document.push_str("    upAxis = \"Y\"\n");
     document.push_str(")\n\n");
@@ -162,19 +180,43 @@ fn export_entity_tree(
     let (translation, rotation, scale) = transform_to_trs(entity.transform);
 
     let mut block = format!("{pad}def Xform \"{prim_name}\"\n{pad}{{\n");
-    block.push_str(&format!(
-        "{inner}double3 xformOp:translate = ({}, {}, {})\n",
-        fmt_f64(translation.x as f64),
-        fmt_f64(translation.y as f64),
-        fmt_f64(translation.z as f64)
-    ));
-    block.push_str(&format!(
-        "{inner}quatf xformOp:orient = ({}, {}, {}, {})\n",
-        fmt_f32(rotation.w),
-        fmt_f32(rotation.x),
-        fmt_f32(rotation.y),
-        fmt_f32(rotation.z)
-    ));
+    let channel = ctx.channels.get(&entity_id).copied();
+    let samples = |values: Vec<String>, channel: &Channel| time_samples(channel, values, &inner);
+    let translate = |v: Vec3| {
+        let [x, y, z] = v.to_array().map(|v| fmt_f64(f64::from(v)));
+        format!("({x}, {y}, {z})")
+    };
+    let orient = |q: Quat| {
+        let [w, x, y, z] = [q.w, q.x, q.y, q.z].map(fmt_f32);
+        format!("({w}, {x}, {y}, {z})")
+    };
+    block.push_str(&match channel {
+        Some(
+            c @ Channel {
+                values: Values::Translation(values),
+                ..
+            },
+        ) => format!(
+            "{inner}double3 xformOp:translate.timeSamples = {}\n",
+            samples(values.iter().map(|v| translate(*v)).collect(), c)
+        ),
+        _ => format!(
+            "{inner}double3 xformOp:translate = {}\n",
+            translate(translation)
+        ),
+    });
+    block.push_str(&match channel {
+        Some(
+            c @ Channel {
+                values: Values::Rotation(values),
+                ..
+            },
+        ) => format!(
+            "{inner}quatf xformOp:orient.timeSamples = {}\n",
+            samples(values.iter().map(|q| orient(*q)).collect(), c)
+        ),
+        _ => format!("{inner}quatf xformOp:orient = {}\n", orient(rotation)),
+    });
     block.push_str(&format!(
         "{inner}double3 xformOp:scale = ({}, {}, {})\n",
         fmt_f64(scale.x as f64),
@@ -198,11 +240,29 @@ fn export_entity_tree(
     Ok(Some(block))
 }
 
+/// USD samples of a channel; steps get an extra sample right before each jump.
+fn time_samples(channel: &Channel, values: Vec<String>, pad: &str) -> String {
+    let mut text = String::from("{\n");
+    let mut line = |time: f32, value: &str| {
+        text.push_str(&format!("{pad}    {}: {value},\n", fmt_f32(time)));
+    };
+    for (i, (time, value)) in channel.times.iter().zip(&values).enumerate() {
+        let code = time * TIME_CODES;
+        if channel.step && i > 0 {
+            line(code - 0.01, &values[i - 1]);
+        }
+        line(code, value);
+    }
+    text.push_str(&format!("{pad}}}"));
+    text
+}
+
 struct ExportContext<'a> {
     mesh_loader: &'a dyn Fn(AssetId) -> Result<MeshAssetData, ExportError>,
     material_loader: &'a dyn Fn(AssetId) -> Result<MaterialAssetData, ExportError>,
     texture_loader: &'a dyn Fn(AssetId) -> Result<TextureExportData, ExportError>,
     output: &'a Path,
+    channels: HashMap<EntityId, &'a Channel>,
     texture_paths: &'a mut HashMap<AssetId, String>,
     names: &'a mut NameRegistry,
     stats: &'a mut ExportStats,
@@ -522,6 +582,7 @@ mod tests {
 
         let report = export_scene_usda(
             project.scene(),
+            None,
             |asset_id| {
                 project
                     .mesh_asset(asset_id)
@@ -597,6 +658,7 @@ mod tests {
         let output = temp.path().join("textured.usda");
         let report = export_scene_usda(
             &scene,
+            None,
             |asset| {
                 if asset == mesh_id {
                     Ok(mesh.clone())

@@ -702,6 +702,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "c3d-animation"
+version = "0.1.10-beta"
+dependencies = [
+ "c3d-core",
+ "c3d-scene-schema",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "c3d-asset-db"
 version = "0.1.10-beta"
 dependencies = [
@@ -806,6 +816,7 @@ dependencies = [
 name = "c3d-export-gltf"
 version = "0.1.10-beta"
 dependencies = [
+ "c3d-animation",
  "c3d-asset-material",
  "c3d-asset-mesh",
  "c3d-asset-pointcloud",
@@ -852,6 +863,7 @@ dependencies = [
 name = "c3d-export-usd"
 version = "0.1.10-beta"
 dependencies = [
+ "c3d-animation",
  "c3d-asset-material",
  "c3d-asset-mesh",
  "c3d-core",
@@ -927,6 +939,7 @@ dependencies = [
 name = "c3d-project"
 version = "0.1.10-beta"
 dependencies = [
+ "c3d-animation",
  "c3d-asset-db",
  "c3d-asset-gsplat",
  "c3d-asset-material",
@@ -1040,6 +1053,7 @@ dependencies = [
 name = "c3d-solid"
 version = "0.1.10-beta"
 dependencies = [
+ "c3d-animation",
  "c3d-asset-mesh",
  "c3d-core",
  "c3d-texture",
@@ -1949,6 +1963,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "gl_generator"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2380,6 +2404,8 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif 0.14.2",
  "moxcms",
  "num-traits",
  "png",
@@ -3496,7 +3522,7 @@ dependencies = [
  "c3d-scene-ops",
  "c3d-scene-schema",
  "c3d-viewport",
- "gif",
+ "gif 0.13.3",
  "image",
  "pollster",
 ]

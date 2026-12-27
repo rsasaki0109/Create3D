@@ -11,6 +11,7 @@
   "parts": [
     {
       "name": "frame",
+      "joint": { "type": "prismatic", "axis": "y" },
       "color": [0.05, 0.06, 0.08],
       "shape": {
         "op": "difference",
@@ -53,6 +54,7 @@
     },
     {
       "name": "motors",
+      "parent": "frame",
       "color": [0.55, 0.57, 0.6],
       "shape": {
         "op": "polar_array", "count": 4,
@@ -66,32 +68,37 @@
       }
     },
     {
-      "name": "propellers",
+      "name": "propeller",
+      "repeat": 4,
+      "parent": "frame",
+      "joint": {
+        "type": "revolute", "axis": "y",
+        "at": ["=arm * cos(45 + 90 * i)", 0.03, "=arm * sin(45 + 90 * i)"]
+      },
       "color": [0.95, 0.32, 0.05],
-      "resolution": 256,
       "shape": {
-        "op": "polar_array", "count": 4,
-        "child": {
-          "op": "union", "smooth": 0.004,
-          "at": ["=arm * cos(45)", 0.03, "=arm * sin(45)"],
-          "children": [
-            { "op": "cylinder", "radius": 0.006, "height": 0.007, "round": 0.001 },
-            {
-              "op": "polar_array", "count": 2,
-              "child": {
-                "op": "extrude", "height": 0.0025, "rotate": [-78, 0, 0],
-                "points": [
-                  [0, -0.003], ["=prop_r * 0.35", -0.008], ["=prop_r * 0.8", -0.006], ["=prop_r", -0.001],
-                  ["=prop_r", 0.002], ["=prop_r * 0.7", 0.005], ["=prop_r * 0.3", 0.006], [0, 0.003]
-                ]
-              }
+        "op": "union", "smooth": 0.004,
+        "at": ["=arm * cos(45 + 90 * i)", 0.03, "=arm * sin(45 + 90 * i)"],
+        "rotate": [0, "=-90 * i", 0],
+        "children": [
+          { "op": "cylinder", "radius": 0.006, "height": 0.007, "round": 0.001 },
+          {
+            "op": "polar_array", "count": 2,
+            "child": {
+              "op": "extrude", "height": 0.0025, "rotate": [-78, 0, 0],
+              "points": [
+                [0, -0.003], ["=prop_r * 0.35", -0.008], ["=prop_r * 0.8", -0.006], ["=prop_r", -0.001],
+                ["=prop_r", 0.002], ["=prop_r * 0.7", 0.005], ["=prop_r * 0.3", 0.006], [0, 0.003]
+              ]
             }
-          ]
-        }
+          }
+        ]
       }
     },
     {
       "name": "camera",
+      "parent": "frame",
+      "joint": { "type": "revolute", "axis": "x", "at": [0, 0, "=body_w * 0.675"], "limits": [-30, 60] },
       "color": [0.02, 0.1, 0.35],
       "resolution": 96,
       "shape": {
@@ -104,6 +111,7 @@
     },
     {
       "name": "skids",
+      "parent": "frame",
       "color": [0.05, 0.06, 0.08],
       "shape": {
         "op": "mirror", "axis": "x",
@@ -116,6 +124,17 @@
           ]
         }
       }
+    }
+  ],
+  "animations": [
+    {
+      "name": "hover",
+      "duration": 2,
+      "tracks": [
+        { "part": "frame", "wave": { "swing": 0.012 } },
+        { "part": "propeller", "keys": [[0, 0], [2, "=1800 * cos(180 * i)"]], "ease": "linear" },
+        { "part": "camera", "keys": [[0, 0], [0.7, 40], [1.2, 40], [2, 0]] }
+      ]
     }
   ]
 }

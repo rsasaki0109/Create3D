@@ -16,7 +16,10 @@ fn build_at(shape: Value, resolution: u32) -> BuiltPart {
         "parts": [{ "name": "part", "shape": shape }]
     }))
     .expect("recipe");
-    let part = build_recipe(&recipe, &no_meshes).expect("build").remove(0);
+    let part = build_recipe(&recipe, &no_meshes)
+        .expect("build")
+        .parts
+        .remove(0);
     assert!(part.report.mesh.watertight, "{:?}", part.report);
     part.mesh.validate().expect("valid asset");
     // The stored f32 render mesh must stay closed too, unless flagged.
@@ -205,7 +208,7 @@ fn parameters_drive_geometry() {
               "child": { "op": "box", "size": ["=width", "=half", "=max(half, 0.1) + 2 * 0.1"] } } }]
     }))
     .expect("recipe");
-    let report = &build_recipe(&recipe, &no_meshes).expect("build")[0].report;
+    let report = &build_recipe(&recipe, &no_meshes).expect("build").parts[0].report;
     assert_eq!(report.mesh.shells, 3);
     close(report.mesh.volume, 3.0 * 0.4 * 0.2 * 0.4, 1e-5);
 }
@@ -228,7 +231,10 @@ fn undersampled_details_are_reported() {
         ]}}
     ]}))
     .expect("recipe");
-    let part = build_recipe(&recipe, &no_meshes).expect("build").remove(0);
+    let part = build_recipe(&recipe, &no_meshes)
+        .expect("build")
+        .parts
+        .remove(0);
     assert!(part.report.warnings[0].contains("smallest feature"));
 }
 
@@ -286,7 +292,7 @@ fn normals_follow_the_exact_surface() {
 fn sample_recipe_builds() {
     let text = include_str!("../../../samples/recipes/quadcopter.json");
     let recipe = Recipe::from_value(serde_json::from_str(text).expect("json")).expect("recipe");
-    for part in build_recipe(&recipe, &no_meshes).expect("build") {
+    for part in build_recipe(&recipe, &no_meshes).expect("build").parts {
         assert!(part.report.mesh.watertight, "{}", part.name);
         assert!(part.report.mesh.triangles < 15_000, "{}", part.name);
         assert!(part.report.max_deviation < part.report.cell_size * 0.5);
@@ -301,6 +307,7 @@ fn build_with(source: &MeshAssetData, shape: Value, resolution: u32) -> BuiltPar
     .expect("recipe");
     let part = build_recipe(&recipe, &|_| Ok(field.clone()))
         .expect("build")
+        .parts
         .remove(0);
     assert!(part.report.mesh.watertight, "{:?}", part.report);
     part
@@ -436,7 +443,10 @@ fn textured(texture: Value) -> BuiltPart {
     let recipe = Recipe::from_value(json!({ "name": "t", "parts": [{ "name": "a",
         "resolution": 24, "texture": texture, "shape": { "op": "box", "size": [2, 1, 1] } }] }))
     .expect("recipe");
-    build_recipe(&recipe, &no_meshes).expect("build").remove(0)
+    build_recipe(&recipe, &no_meshes)
+        .expect("build")
+        .parts
+        .remove(0)
 }
 
 /// UV of the corner of a side, found by its position and normal.
@@ -490,4 +500,91 @@ fn bad_surfaces_are_explained() {
     assert!(with("texture", json!({ "pattern": "plaid" })).contains("checker"));
     assert!(with("texture", json!({})).contains("either"));
     assert!(with("texture", json!({ "pattern": "wood", "size": 0 })).contains("size"));
+}
+
+fn jointed(parts: Value, animations: Value) -> Result<BuiltModel, SolidError> {
+    let recipe = Recipe::from_value(json!({ "name": "t", "resolution": 8,
+        "parameters": { "speed": 90 }, "parts": parts, "animations": animations }))?;
+    build_recipe(&recipe, &no_meshes)
+}
+
+fn ball(name: &str, extra: Value) -> Value {
+    let mut part = json!({ "name": name, "shape": { "op": "sphere", "radius": 0.1 } });
+    let extra = extra.as_object().expect("object").clone();
+    part.as_object_mut().expect("object").extend(extra);
+    part
+}
+
+#[test]
+fn repeated_parts_pair_up_and_move_apart() {
+    let hinge = json!({ "type": "revolute", "axis": "x", "at": ["=i", 0, 0], "limits": [-90, 90] });
+    let model = jointed(
+        json!([
+            ball("body", json!({})),
+            ball(
+                "hip",
+                json!({ "repeat": 3, "parent": "body", "joint": hinge })
+            ),
+            ball(
+                "knee",
+                json!({ "repeat": 3, "parent": "hip", "joint": hinge })
+            ),
+        ]),
+        json!([{ "name": "walk", "duration": 1, "tracks": [
+            { "part": "hip", "keys": [[0, 0], [1, "=speed * i / 2"]], "ease": "linear" },
+            { "part": "knee_1", "wave": { "swing": 10 } }
+        ] }]),
+    )
+    .expect("model");
+    let names: Vec<_> = model.parts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["body", "hip_0", "hip_1", "hip_2", "knee_0", "knee_1", "knee_2"]
+    );
+    assert_eq!(model.parts[2].parent.as_deref(), Some("body"));
+    assert_eq!(model.parts[5].parent.as_deref(), Some("hip_1"));
+    assert_eq!(model.parts[5].joint.as_ref().expect("joint").at, Vec3::X);
+    let tracks = &model.animations[0].tracks;
+    assert_eq!(tracks.len(), 4);
+    close(tracks[2].keys[1][1], std::f64::consts::FRAC_PI_2, 1e-9);
+}
+
+#[test]
+fn broken_mechanisms_are_explained() {
+    let error = |parts: Value, animations: Value| {
+        jointed(parts, animations)
+            .expect_err("must fail")
+            .to_string()
+    };
+    let hinge = |extra: Value| {
+        let mut joint = json!({ "type": "revolute", "axis": "y" });
+        let extra = extra.as_object().expect("object").clone();
+        joint.as_object_mut().expect("object").extend(extra);
+        ball("a", json!({ "joint": joint }))
+    };
+    let clip = |track: Value| json!([{ "name": "c", "duration": 1, "tracks": [track] }]);
+    let none = json!([]);
+    let message = error(json!([ball("a", json!({ "parent": "b" }))]), none.clone());
+    assert!(message.contains("parts[0].parent") && message.contains("no part `b`"));
+    let ring = json!([
+        ball("a", json!({ "parent": "b" })),
+        ball("b", json!({ "parent": "a" }))
+    ]);
+    assert!(error(ring, none.clone()).contains("itself"));
+    let message = error(json!([hinge(json!({ "axis": [0, 0, 0] }))]), none.clone());
+    assert!(message.contains("axis"));
+    let message = error(json!([hinge(json!({ "limits": [10, 20] }))]), none.clone());
+    assert!(message.contains("around 0"));
+    assert!(error(json!([ball("a", json!({ "repeat": 0 }))]), none).contains("repeat"));
+
+    let still = json!([ball("a", json!({}))]);
+    let track = json!({ "part": "a", "keys": [[0, 0]] });
+    assert!(error(still, clip(track)).contains("no `joint`"));
+    let limited = json!([hinge(json!({ "limits": [-45, 45] }))]);
+    let track = json!({ "part": "a", "keys": [[0, 0], [1, 60]] });
+    let message = error(limited, clip(track));
+    assert!(
+        message.contains("animations[0].tracks[0]") && message.contains("-45.0000 to 45.0000"),
+        "{message}"
+    );
 }

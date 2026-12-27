@@ -14,6 +14,9 @@ pub enum ProjectError {
     /// Manifest parse failure.
     #[error("manifest error: {0}")]
     Manifest(String),
+    /// Animation failure.
+    #[error("animation error: {0}")]
+    Animation(String),
     /// Asset database failure.
     #[error(transparent)]
     Asset(#[from] AssetError),

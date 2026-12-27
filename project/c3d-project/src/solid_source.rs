@@ -80,7 +80,7 @@ impl Project {
                 append(
                     &mut merged,
                     &self.mesh_asset(mesh_ref.asset_id)?,
-                    self.world_matrix(id),
+                    crate::model::world_matrix(self.scene(), id),
                 );
             }
         }

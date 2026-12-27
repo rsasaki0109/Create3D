@@ -1,6 +1,6 @@
 # Create3D
 
-[![Models described in JSON, resized, cut, and textured by create3d-cli](docs/assets/montage.gif)](docs/assets/montage.mp4)
+[![Models described in JSON, resized, cut, textured, and animated by create3d-cli](docs/assets/montage.gif)](docs/assets/montage.mp4)
 
 Create3D is an AI-native, GPU-native, cloud-native 3D creation platform built in Rust.
 
@@ -29,7 +29,7 @@ cargo run -p xtask -- bench     # scene replay benchmark
 ## Model with an AI agent
 
 `create3d-mcp` gives AI agents a full modeling loop with no Blender, GPU, or display: write a
-parametric recipe, get measurements and a rendered image back, adjust, export GLB/USD.
+parametric recipe, get measurements and a rendered image back, adjust, animate, export GLB/USD.
 
 ```bash
 cargo build --release -p create3d-mcp
@@ -200,6 +200,7 @@ Create3D/
 │   ├── c3d-import-ply/     # ASCII + binary PLY import + spatial chunking
 │   ├── c3d-import-gsplat/  # ASCII 3DGS PLY import + spatial chunking
 │   ├── c3d-solid/          # parametric recipes, SDF booleans, manifold meshing
+│   ├── c3d-texture/        # seamless procedural patterns
 │   ├── c3d-mesh-authoring/ # primitives, topology validation, thumbnails
 │   ├── c3d-import-gltf/    # glTF/GLB importer
 │   ├── c3d-import-stl/     # STL mesh importer
@@ -216,6 +217,7 @@ Create3D/
 │   ├── c3d-editor-core/     # selection state + command registry
 │   └── c3d-viewport/        # orbit camera, picking, gizmo, mesh + point rendering
 ├── scene/
+│   ├── c3d-animation/       # joint clips: keyframes, evaluation, baking
 │   ├── c3d-scene-schema/    # Transform, Name, MeshRef, MaterialBinding, PointCloudRef, GaussianSplatRef, RobotRoot/Link/Joint
 │   ├── c3d-scene-doc/       # SceneDB document + serialization
 │   └── c3d-scene-ops/       # operations, transactions, undo/redo

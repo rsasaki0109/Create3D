@@ -278,6 +278,84 @@ fn images_texture_parts_and_renders_zoom() {
 }
 
 #[test]
+fn recipe_and_urdf_animations_render_and_export() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("demo.c3d");
+    let mut client = Client::start();
+    let mut recipe = json!({ "name": "fan", "resolution": 16,
+        "parts": [{ "name": "blade", "joint": { "type": "revolute", "axis": "z" },
+            "shape": { "op": "box", "size": [1, 0.2, 0.1] } }],
+        "animations": [{ "name": "spin", "duration": 1, "tracks": [
+            { "part": "blde", "keys": [[0, 0], [1, 360]], "ease": "linear" }] }] });
+    let build = |recipe: &Value| json!({ "project": project, "recipe": recipe, "size": 64 });
+    let message = client
+        .call("model_build", build(&recipe))
+        .expect_err("typo");
+    assert!(message.contains("animations[0].tracks[0]") && message.contains("blde"));
+    assert!(!project.exists());
+    recipe["animations"][0]["tracks"][0]["part"] = json!("blade");
+    let built = client.call("model_build", build(&recipe)).expect("build");
+    assert_eq!(body(&built)["animations"], json!(["fan.spin"]));
+
+    let shoot = |times: Value| json!({ "project": project, "animation": "spin", "times": times, "size": 64, "views": ["front"] });
+    let rest = client.call("render", shoot(json!([0]))).expect("render");
+    let turned = client.call("render", shoot(json!([0.25]))).expect("render");
+    assert_ne!(image(&rest), image(&turned));
+    let message = client.call("render", shoot(json!([2]))).expect_err("late");
+    assert!(message.contains("lasts 1 s"), "{message}");
+    let blade = body(&built)["parts"][0]["entity_id"].clone();
+    let message = client
+        .call(
+            "entity_transform",
+            json!({ "project": project, "entity": blade, "translation": [0, 1, 0] }),
+        )
+        .expect_err("jointed");
+    assert!(message.contains("fan/blade"), "{message}");
+
+    for (file, content) in [
+        ("a.glb", "glTF"),
+        ("a.usda", "timeSamples"),
+        ("a.gif", "GIF89a"),
+    ] {
+        let path = temp.path().join(file);
+        client
+            .call("export", json!({ "project": project, "path": path }))
+            .expect("export");
+        let bytes = std::fs::read(&path).expect("read");
+        assert!(String::from_utf8_lossy(&bytes).contains(content), "{file}");
+    }
+
+    let urdf = temp.path().join("robot.urdf");
+    std::fs::write(
+        &urdf,
+        r#"<robot name="r"><link name="base"/><link name="arm"><visual><geometry>
+        <box size="1 0.1 0.1"/></geometry></visual></link><joint name="shoulder" type="revolute">
+        <parent link="base"/><child link="arm"/><axis xyz="0 0 1"/>
+        <limit lower="-1" upper="1" effort="1" velocity="1"/></joint></robot>"#,
+    )
+    .expect("write");
+    let robot = temp.path().join("robot.c3d");
+    client
+        .call("import_urdf", json!({ "project": robot, "path": urdf }))
+        .expect("urdf");
+    let mut animate = |degrees: f64| {
+        client.call(
+            "animation_set",
+            json!({ "project": robot, "name": "wave", "duration": 1,
+                "tracks": [{ "joint": "shoulder", "wave": { "swing": degrees } }] }),
+        )
+    };
+    assert!(animate(90.0).expect_err("limits").contains("57.2958"));
+    animate(45.0).expect("animate");
+    client
+        .call(
+            "render",
+            json!({ "project": robot, "animation": "wave", "size": 64 }),
+        )
+        .expect("render");
+}
+
+#[test]
 fn refuses_to_take_over_a_foreign_directory() {
     let temp = tempfile::tempdir().expect("tempdir");
     std::fs::write(temp.path().join("notes.txt"), "mine").expect("write");

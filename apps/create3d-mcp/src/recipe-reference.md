@@ -61,6 +61,43 @@ Fields of a part, next to `shape`. All colors are linear RGB in 0..1.
 - Textures are projected straight from the six sides in the part's own axes, so slanted faces
   stretch slightly. Images come from `image_import`.
 
+## Joints and animation
+
+Model everything assembled; that pose is 0 for every joint. Two part fields build the mechanism:
+
+- `parent`: name of the part that carries this one. It follows whatever the parent does.
+- `joint`: `{ "type": "revolute", "axis": "x", "at": [x,y,z], "limits": [-90, 90] }`. `at` is a
+  point on the axis in model coordinates, `axis` is `"x"`, `"y"`, `"z"` or a vector. `revolute`
+  turns in degrees, counterclockwise when the axis points at you; `prismatic` slides in meters.
+  Without `limits` it moves freely. One part has one joint; chain parts for more.
+
+`"repeat": 4` builds a part four times, named `leg_0` to `leg_3`, with `i` = 0..3 in its
+expressions. Unlike `polar_array`, each copy moves on its own. A repeated part whose `parent` is
+also repeated goes with the copy of the same number.
+
+```json
+"parts": [
+  { "name": "body", "shape": { "op": "box", "size": [0.2, 0.05, 0.1] } },
+  { "name": "wheel", "repeat": 2, "parent": "body",
+    "joint": { "type": "revolute", "axis": "z", "at": ["=0.16 * i - 0.08", -0.03, 0.06] },
+    "shape": { "op": "cylinder", "radius": 0.03, "height": 0.01, "rotate": [90, 0, 0],
+               "at": ["=0.16 * i - 0.08", -0.03, 0.06] } }
+],
+"animations": [
+  { "name": "drive", "duration": 2, "tracks": [
+    { "part": "wheel", "keys": [[0, 0], [2, -720]], "ease": "linear" } ] }
+]
+```
+
+- A track names a jointed part, or a repeated part to move all copies; `i` works in its values.
+- `keys` are `[seconds, value]`, values as in `limits`. `ease`: `smooth` (default, never passes
+  beyond the keys), `linear` (constant speed, for spinning), `step` (jumps).
+- `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
+  as `center + swing * sin(...)`, with whole `cycles` per clip. It always loops cleanly.
+- To loop with `keys`, end in the pose you start in, or on whole turns.
+- Check motion with `render` and `animation`; the image after a build shows the rest pose. Look
+  for parts running into each other: nothing checks that for you.
+
 ## Imported meshes
 
 `{ "op": "mesh", "name": "engine" }` uses a mesh brought in with `mesh_import`. It works
@@ -92,6 +129,7 @@ anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `r
 
 - `watertight`, `bad_edges`: closed manifold surface.
 - `shells`: connected surfaces. More than expected means floating pieces or sealed cavities.
+- Measurements are in model coordinates with every joint at 0.
 - `size`, `min`, `max`, `volume`, `area`: check them against what you intended.
 - `max_detail_loss`: only with imported meshes, see above.
 - `max_deviation`: sampled distance between mesh and exact shape.

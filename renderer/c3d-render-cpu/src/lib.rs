@@ -43,7 +43,7 @@ pub enum RenderError {
 #[derive(Debug, Clone)]
 pub struct Instance {
     /// Geometry.
-    pub mesh: MeshAssetData,
+    pub mesh: Arc<MeshAssetData>,
     /// Local-to-world transform.
     pub transform: Mat4,
     /// Look of the surface.
@@ -123,6 +123,9 @@ struct Triangle {
     surface: Arc<Surface>,
 }
 
+/// Most tiles in one image.
+pub const MAX_TILES: usize = 16;
+
 /// Render views left to right, top to bottom, into one PNG. `size` is per view.
 ///
 /// Without a `focus`, the whole scene is framed.
@@ -132,19 +135,31 @@ pub fn render_png(
     size: u32,
     focus: Option<Focus>,
 ) -> Result<Vec<u8>, RenderError> {
-    if views.is_empty() || views.len() > 9 {
+    render_sheet(&[instances], views, size, focus)
+}
+
+/// Render several states of a scene into one PNG, all framed alike.
+///
+/// States run left to right. With several views, each view gets a row.
+pub fn render_sheet<S: AsRef<[Instance]> + Sync>(
+    states: &[S],
+    views: &[View],
+    size: u32,
+    focus: Option<Focus>,
+) -> Result<Vec<u8>, RenderError> {
+    let count = states.len() * views.len();
+    if count == 0 || count > MAX_TILES {
         return Err(RenderError::Invalid(format!(
-            "expected 1 to 9 views, got {}",
-            views.len()
+            "expected 1 to {MAX_TILES} tiles, got {count}"
         )));
     }
-    if !(16..=MAX_VIEW_SIZE).contains(&size) {
-        return Err(RenderError::Invalid(format!(
-            "view size must be 16 to {MAX_VIEW_SIZE} pixels, got {size}"
-        )));
-    }
-    let columns = (1..=3).find(|c| c * c >= views.len()).unwrap_or(3) as u32;
-    let rows = (views.len() as u32).div_ceil(columns);
+    check_size(size)?;
+    let columns = if states.len() > 1 && views.len() > 1 {
+        states.len()
+    } else {
+        (1..=4).find(|c| c * c >= count).unwrap_or(4)
+    } as u32;
+    let rows = (count as u32).div_ceil(columns);
     let (width, height) = (
         columns * size + (columns - 1) * GAP,
         rows * size + (rows - 1) * GAP,
@@ -154,57 +169,119 @@ pub fn render_png(
             "image would exceed 16 megapixels; use fewer views or a smaller size".into(),
         ));
     }
-
-    let triangles = world_triangles(instances);
-    let (min, max) = triangles
-        .iter()
-        .flat_map(|t| t.points)
-        .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
-            (lo.min(p), hi.max(p))
-        });
-    let center = (min + max) * 0.5;
-    let radius = triangles
-        .iter()
-        .flat_map(|t| t.points)
-        .map(|p| p.distance(center))
-        .fold(0.0, f32::max);
-    if triangles.is_empty() || !radius.is_finite() || radius <= 0.0 {
-        return Err(RenderError::Empty);
-    }
-    let focus = focus.unwrap_or(Focus { center, radius });
-    if !focus.center.is_finite() || !focus.radius.is_finite() || focus.radius <= 0.0 {
-        return Err(RenderError::Invalid(
-            "focus needs a finite center and a radius greater than 0".into(),
-        ));
-    }
-    // How far the scene reaches from the point of interest.
-    let extent = radius + center.distance(focus.center);
+    let framing = Framing::new(states, focus)?;
+    let by_state = in_parallel(states, |state| {
+        let triangles = world_triangles(state.as_ref());
+        in_parallel(views, |view| render_view(&triangles, *view, &framing, size))
+    });
 
     let mut image = RgbImage::from_pixel(width, height, Rgb([90, 94, 102]));
-    let tiles: Vec<RgbImage> = std::thread::scope(|scope| {
-        let handles: Vec<_> = views
-            .iter()
-            .map(|view| scope.spawn(|| render_view(&triangles, *view, focus, extent, size)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("render thread panicked"))
-            .collect()
-    });
-    for (i, tile) in tiles.iter().enumerate() {
-        let (column, row) = (i as u32 % columns, i as u32 / columns);
-        image::imageops::replace(
-            &mut image,
-            tile,
-            i64::from(column * (size + GAP)),
-            i64::from(row * (size + GAP)),
-        );
+    for (state, tiles) in by_state.iter().enumerate() {
+        for (view, tile) in tiles.iter().enumerate() {
+            let i = (view * states.len() + state) as u32;
+            let (column, row) = (i % columns, i / columns);
+            image::imageops::replace(
+                &mut image,
+                tile,
+                i64::from(column * (size + GAP)),
+                i64::from(row * (size + GAP)),
+            );
+        }
     }
     let mut bytes = std::io::Cursor::new(Vec::new());
     image
         .write_to(&mut bytes, image::ImageFormat::Png)
         .map_err(|err| RenderError::Encode(err.to_string()))?;
     Ok(bytes.into_inner())
+}
+
+/// Render many states of a scene as separate images, all framed alike.
+pub fn render_frames<S: AsRef<[Instance]> + Sync>(
+    states: &[S],
+    view: View,
+    size: u32,
+    focus: Option<Focus>,
+) -> Result<Vec<RgbImage>, RenderError> {
+    check_size(size)?;
+    let framing = Framing::new(states, focus)?;
+    Ok(in_parallel(states, |state| {
+        render_view(&world_triangles(state.as_ref()), view, &framing, size)
+    }))
+}
+
+fn check_size(size: u32) -> Result<(), RenderError> {
+    if (16..=MAX_VIEW_SIZE).contains(&size) {
+        return Ok(());
+    }
+    Err(RenderError::Invalid(format!(
+        "view size must be 16 to {MAX_VIEW_SIZE} pixels, got {size}"
+    )))
+}
+
+/// Map in order on as many threads as there are processors.
+fn in_parallel<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = items.get(index) else {
+                return done;
+            };
+            done.push((index, run(item)));
+        }
+    };
+    let mut results: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads.min(items.len()))
+            .map(|_| scope.spawn(work))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("render thread panicked"))
+            .collect()
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// What the camera looks at, and how far the scene reaches from there.
+struct Framing {
+    focus: Focus,
+    extent: f32,
+}
+
+impl Framing {
+    fn new<S: AsRef<[Instance]>>(states: &[S], focus: Option<Focus>) -> Result<Self, RenderError> {
+        let points = || {
+            states.iter().flat_map(|s| s.as_ref()).flat_map(|instance| {
+                let mesh = &instance.mesh;
+                mesh.indices.iter().map(|i| {
+                    instance
+                        .transform
+                        .transform_point3(mesh.positions[*i as usize].into())
+                })
+            })
+        };
+        let (min, max) = points().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p), hi.max(p))
+        });
+        let center = (min + max) * 0.5;
+        let radius = points().map(|p| p.distance(center)).fold(0.0, f32::max);
+        if !min.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return Err(RenderError::Empty);
+        }
+        let focus = focus.unwrap_or(Focus { center, radius });
+        if !focus.center.is_finite() || !focus.radius.is_finite() || focus.radius <= 0.0 {
+            return Err(RenderError::Invalid(
+                "focus needs a finite center and a radius greater than 0".into(),
+            ));
+        }
+        Ok(Self {
+            focus,
+            extent: radius + center.distance(focus.center),
+        })
+    }
 }
 
 fn world_triangles(instances: &[Instance]) -> Vec<Triangle> {
@@ -252,13 +329,9 @@ fn world_triangles(instances: &[Instance]) -> Vec<Triangle> {
     out
 }
 
-fn render_view(
-    triangles: &[Triangle],
-    view: View,
-    Focus { center, radius }: Focus,
-    extent: f32,
-    size: u32,
-) -> RgbImage {
+fn render_view(triangles: &[Triangle], view: View, framing: &Framing, size: u32) -> RgbImage {
+    let Focus { center, radius } = framing.focus;
+    let extent = framing.extent;
     let side = size * SAMPLES;
     let (eye, up, projection, near, far) = match view {
         View::Orbit { azimuth, elevation } => {
@@ -449,7 +522,7 @@ mod tests {
             vec![0, 1, 2, 0, 2, 3]
         };
         Instance {
-            mesh: MeshAssetData {
+            mesh: Arc::new(MeshAssetData {
                 positions: vec![
                     [-1.0, -1.0, 0.0],
                     [1.0, -1.0, 0.0],
@@ -458,7 +531,7 @@ mod tests {
                 ],
                 indices,
                 ..MeshAssetData::default()
-            },
+            }),
             transform: Mat4::IDENTITY,
             surface: paint([0.0, 1.0, 0.0]),
         }
@@ -524,7 +597,7 @@ mod tests {
             Rgb(if y < 4 { [255, 0, 0] } else { [0, 0, 255] })
         });
         let mut quad = quad(false);
-        quad.mesh.uvs = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        Arc::make_mut(&mut quad.mesh).uvs = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
         quad.surface = Arc::new(Surface {
             color: [1.0; 3],
             texture: Some(Arc::new(TextureImage::new(&image))),
@@ -575,6 +648,32 @@ mod tests {
             assert!(r > g + 60, "{view}");
         }
         assert!(matches!(shoot("front", 0.0), Err(RenderError::Invalid(_))));
+    }
+
+    #[test]
+    fn sheets_put_states_in_columns_and_views_in_rows() {
+        let mut moved = quad(false);
+        moved.surface = paint([1.0, 0.0, 0.0]);
+        moved.transform = Mat4::from_translation(Vec3::X * 4.0);
+        let states = [vec![quad(false)], vec![moved]];
+        let views = ["front", "back"].map(|v| View::parse(v).expect("view"));
+        let png = render_sheet(&states, &views, 64, None).expect("png");
+        let image = image::load_from_memory(&png).expect("decode").to_rgb8();
+        assert_eq!(image.dimensions(), (64 * 2 + GAP, 64 * 2 + GAP));
+        // Shared framing: the first state sits left, the second right.
+        let [r, g, _] = image.get_pixel(14, 32).0;
+        assert!(g > r + 60);
+        let [r, g, _] = image.get_pixel(64 + GAP + 50, 32).0;
+        assert!(r > g + 60);
+        // The second row looks from behind, at magenta back faces, mirrored.
+        let [r, g, b] = image.get_pixel(50, 64 + GAP + 32).0;
+        assert!(r > g + 60 && b > g + 60);
+        let frames = render_frames(&states, views[0], 64, None).expect("frames");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            frames[1].get_pixel(50, 32),
+            image.get_pixel(64 + GAP + 50, 32)
+        );
     }
 
     #[test]

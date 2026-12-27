@@ -1,0 +1,82 @@
+{
+  "name": "walker",
+  "parameters": { "w": 0.12, "l": 0.3, "thigh": 0.1, "shin": 0.1, "stride": 24 },
+  "resolution": 96,
+  "parts": [
+    {
+      "name": "body", "color": [0.92, 0.6, 0.08], "roughness": 0.4,
+      "joint": { "type": "prismatic", "axis": "y" },
+      "shape": { "op": "difference", "children": [
+        { "op": "box", "size": ["=w", 0.075, "=l"], "round": 0.022 },
+        { "op": "linear_array", "count": 5, "step": [0, 0, 0.018],
+          "child": { "op": "box", "size": ["=w * 0.5", 0.01, 0.007], "at": [0, 0.0375, -0.08] } }
+      ] }
+    },
+    {
+      "name": "head", "parent": "body", "color": [0.06, 0.07, 0.09], "roughness": 0.3,
+      "joint": { "type": "revolute", "axis": "y", "at": [0, 0.03, "=l / 2"], "limits": [-60, 60] },
+      "shape": { "op": "union", "smooth": 0.01, "children": [
+        { "op": "box", "size": [0.078, 0.05, 0.06], "round": 0.014, "at": [0, 0.045, "=l / 2 + 0.028"] },
+        { "op": "capsule", "from": [0, 0.01, "=l / 2 - 0.02"], "to": [0, 0.04, "=l / 2 + 0.01"], "radius": 0.014 }
+      ] }
+    },
+    {
+      "name": "eyes", "parent": "head", "color": [0.2, 0.9, 1], "emissive": [0.1, 0.75, 0.9],
+      "shape": { "op": "mirror", "axis": "x",
+        "child": { "op": "sphere", "radius": 0.0085, "at": [0.019, 0.05, "=l / 2 + 0.056"] } }
+    },
+    {
+      "name": "thigh", "repeat": 4, "parent": "body", "color": [0.06, 0.07, 0.09], "roughness": 0.35,
+      "joint": { "type": "revolute", "axis": "x", "limits": [-60, 60],
+        "at": ["=(w / 2 + 0.016) * (1 - 2 * (i - 2 * floor(i / 2)))",
+          -0.01, "=l * 0.36 * (1 - 2 * floor(i / 2)) + 0"] },
+      "shape": { "op": "union", "smooth": 0.006, "children": [
+        { "op": "cylinder", "radius": 0.024, "height": 0.026, "round": 0.004, "rotate": [0, 0, 90],
+          "at": ["=(w / 2 + 0.016) * (1 - 2 * (i - 2 * floor(i / 2)))",
+          -0.01, "=l * 0.36 * (1 - 2 * floor(i / 2)) + 0"] },
+        { "op": "capsule", "radius": 0.0125, "from": ["=(w / 2 + 0.016) * (1 - 2 * (i - 2 * floor(i / 2)))",
+          -0.01, "=l * 0.36 * (1 - 2 * floor(i / 2)) + 0"],
+          "to": ["=(w / 2 + 0.016) * (1 - 2 * (i - 2 * floor(i / 2)))",
+          "=-0.01 - thigh * cos(25)", "=l * 0.36 * (1 - 2 * floor(i / 2)) - thigh * sin(25)"] }
+      ] }
+    },
+    {
+      "name": "shin", "repeat": 4, "parent": "thigh", "metallic": 1, "roughness": 0.3, "color": [0.8, 0.82, 0.85],
+      "joint": { "type": "revolute", "axis": "x", "limits": [-100, 20],
+        "at": ["=(w / 2 + 0.016) * (1 - 2 * (i - 2 * floor(i / 2)))",
+          "=-0.01 - thigh * cos(25)", "=l * 0.36 * (1 - 2 * floor(i / 2)) - thigh * sin(25)"] },
+      "shape": { "op": "union", "smooth": 0.004, "children": [
+        { "op": "cylinder", "radius": 0.016, "height": 0.03, "round": 0.003, "rotate": [0, 0, 90],
+          "at": ["=(w / 2 + 0.016) * (1 - 2 * (i - 2 * floor(i / 2)))",
+          "=-0.01 - thigh * cos(25)", "=l * 0.36 * (1 - 2 * floor(i / 2)) - thigh * sin(25)"] },
+        { "op": "capsule", "radius": 0.008, "from": ["=(w / 2 + 0.016) * (1 - 2 * (i - 2 * floor(i / 2)))",
+          "=-0.01 - thigh * cos(25)", "=l * 0.36 * (1 - 2 * floor(i / 2)) - thigh * sin(25)"],
+          "to": ["=(w / 2 + 0.016) * (1 - 2 * (i - 2 * floor(i / 2)))",
+          "=-0.01 - thigh * cos(25) - shin * cos(20)", "=l * 0.36 * (1 - 2 * floor(i / 2)) + (shin * sin(20) - thigh * sin(25))"] }
+      ] }
+    },
+    {
+      "name": "foot", "repeat": 4, "parent": "shin", "color": [0.03, 0.03, 0.03], "roughness": 0.95,
+      "shape": { "op": "sphere", "radius": 0.0145, "at": ["=(w / 2 + 0.016) * (1 - 2 * (i - 2 * floor(i / 2)))",
+          "=-0.01 - thigh * cos(25) - shin * cos(20)", "=l * 0.36 * (1 - 2 * floor(i / 2)) + (shin * sin(20) - thigh * sin(25))"] }
+    },
+    {
+      "name": "tail", "parent": "body", "color": [0.06, 0.07, 0.09],
+      "joint": { "type": "revolute", "axis": "y", "at": [0, 0.02, "=-l / 2 + 0.01"] },
+      "shape": { "op": "capsule", "from": [0, 0.02, "=-l / 2 + 0.01"], "to": [0, 0.075, "=-l / 2 - 0.07"], "radius": 0.006 }
+    }
+  ],
+  "animations": [
+    {
+      "name": "trot",
+      "duration": 0.8,
+      "tracks": [
+        { "part": "body", "wave": { "swing": 0.005, "cycles": 2, "phase": 90 } },
+        { "part": "thigh", "wave": { "swing": "=stride", "phase": "=180 * abs(floor(i / 2) - (i - 2 * floor(i / 2)))" } },
+        { "part": "shin", "wave": { "center": -16, "swing": 22, "phase": "=180 * abs(floor(i / 2) - (i - 2 * floor(i / 2))) + 90" } },
+        { "part": "head", "wave": { "swing": 7 } },
+        { "part": "tail", "wave": { "swing": 28, "cycles": 2 } }
+      ]
+    }
+  ]
+}

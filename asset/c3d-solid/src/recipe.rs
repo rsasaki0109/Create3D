@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use c3d_animation::{Clip, Motion, Track};
 use c3d_texture::Pattern;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{expr, MeshSource, Shape, SolidError};
+use crate::{expr, MeshSource, Shape, SolidError, Vec3};
 
 /// Grid cells along the longest axis when a recipe does not say.
 pub const DEFAULT_RESOLUTION: u32 = 96;
@@ -28,6 +29,9 @@ pub struct Recipe {
     pub resolution: Option<u32>,
     /// Parts, each a single-material solid.
     pub parts: Vec<Value>,
+    /// Named motions of jointed parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animations: Vec<Value>,
 }
 
 /// One part with every expression evaluated.
@@ -39,9 +43,59 @@ pub struct Part {
     pub surface: Surface,
     /// Grid cells along the longest axis.
     pub resolution: u32,
-    /// Solid to mesh.
+    /// Solid to mesh, in model coordinates with every joint at 0.
     pub shape: Shape,
+    /// Part that carries this one.
+    pub parent: Option<String>,
+    /// How the part moves against its parent.
+    pub joint: Option<Joint>,
+    /// Name before `repeat` numbered it, and the number.
+    copy: Option<(String, usize)>,
     pub(crate) path: String,
+}
+
+/// Single-axis joint between a part and its parent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Joint {
+    /// Turning or sliding.
+    pub kind: JointKind,
+    /// A point on the axis, in model coordinates.
+    pub at: Vec3,
+    /// Unit axis in model coordinates.
+    pub axis: Vec3,
+    /// Allowed range in radians or meters, always including 0.
+    pub limits: Option<[f64; 2]>,
+}
+
+/// Motion a joint allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JointKind {
+    /// Turns about the axis; recipes use degrees.
+    Revolute,
+    /// Slides along the axis; recipes use meters.
+    Prismatic,
+}
+
+impl JointKind {
+    /// Factor from recipe units to radians or meters.
+    pub fn unit(self) -> f64 {
+        match self {
+            JointKind::Revolute => std::f64::consts::PI / 180.0,
+            JointKind::Prismatic => 1.0,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJoint {
+    #[serde(rename = "type")]
+    kind: JointKind,
+    #[serde(default)]
+    at: [f64; 3],
+    axis: Value,
+    limits: Option<[f64; 2]>,
 }
 
 /// Look of a part.
@@ -105,6 +159,8 @@ struct RawPart {
     #[serde(default)]
     resolution: Option<u32>,
     shape: Value,
+    parent: Option<String>,
+    joint: Option<Value>,
 }
 
 impl Recipe {
@@ -134,82 +190,311 @@ impl Recipe {
         let mut parts = Vec::with_capacity(self.parts.len());
         for (index, raw) in self.parts.iter().enumerate() {
             let path = format!("parts[{index}]");
-            let mut value = raw.clone();
-            expr::substitute(&mut value, &parameters, &path)?;
-            let raw: RawPart = serde_json::from_value(value)
-                .map_err(|err| SolidError::new(&path, err.to_string()))?;
-            if raw.name.trim().is_empty() || !names.insert(raw.name.clone()) {
-                return Err(SolidError::new(
-                    format!("{path}.name"),
-                    format!(
-                        "part names must be unique and non-empty, got `{}`",
-                        raw.name
-                    ),
-                ));
-            }
-            let resolution = raw
-                .resolution
-                .or(self.resolution)
-                .unwrap_or(DEFAULT_RESOLUTION);
-            if !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(&resolution) {
-                return Err(SolidError::new(
-                    format!("{path}.resolution"),
-                    format!("must be {MIN_RESOLUTION} to {MAX_RESOLUTION}, got {resolution}"),
-                ));
-            }
-            let color = match raw.color.as_deref() {
-                None if raw.texture.is_some() => [1.0; 4],
-                None => [0.72, 0.74, 0.78, 1.0],
-                Some([r, g, b]) => [*r, *g, *b, 1.0],
-                Some([r, g, b, a]) => [*r, *g, *b, *a],
-                Some(_) => {
-                    return Err(SolidError::new(
-                        format!("{path}.color"),
-                        "expected [r, g, b] or [r, g, b, a] in 0..1",
-                    ))
+            let mut raw = raw.clone();
+            let repeat = raw.as_object_mut().and_then(|part| part.remove("repeat"));
+            for copy in copies(repeat, &parameters, &path)? {
+                let path = copy.map_or(path.clone(), |i| format!("{path}(i={i})"));
+                let mut value = raw.clone();
+                substitute_copy(&mut value, &parameters, copy, &path)?;
+                let mut raw: RawPart = serde_json::from_value(value)
+                    .map_err(|err| SolidError::new(&path, err.to_string()))?;
+                let base = raw.name.clone();
+                if let Some(i) = copy {
+                    raw.name = format!("{base}_{i}");
                 }
-            };
-            if color.iter().any(|c| !(0.0..=1.0).contains(c)) {
-                return Err(SolidError::new(
-                    format!("{path}.color"),
-                    "components must be in 0..1, not 0..255",
-                ));
-            }
-            let roughness = raw.roughness.unwrap_or(0.6);
-            for (key, value) in [("metallic", raw.metallic), ("roughness", roughness)] {
-                if !(0.0..=1.0).contains(&value) {
+                if raw.name.trim().is_empty() || !names.insert(raw.name.clone()) {
                     return Err(SolidError::new(
-                        format!("{path}.{key}"),
-                        format!("must be 0 to 1, got {value}"),
+                        format!("{path}.name"),
+                        format!(
+                            "part names must be unique and non-empty, got `{}`",
+                            raw.name
+                        ),
                     ));
                 }
+                let resolution = raw
+                    .resolution
+                    .or(self.resolution)
+                    .unwrap_or(DEFAULT_RESOLUTION);
+                if !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(&resolution) {
+                    return Err(SolidError::new(
+                        format!("{path}.resolution"),
+                        format!("must be {MIN_RESOLUTION} to {MAX_RESOLUTION}, got {resolution}"),
+                    ));
+                }
+                let color = match raw.color.as_deref() {
+                    None if raw.texture.is_some() => [1.0; 4],
+                    None => [0.72, 0.74, 0.78, 1.0],
+                    Some([r, g, b]) => [*r, *g, *b, 1.0],
+                    Some([r, g, b, a]) => [*r, *g, *b, *a],
+                    Some(_) => {
+                        return Err(SolidError::new(
+                            format!("{path}.color"),
+                            "expected [r, g, b] or [r, g, b, a] in 0..1",
+                        ))
+                    }
+                };
+                if color.iter().any(|c| !(0.0..=1.0).contains(c)) {
+                    return Err(SolidError::new(
+                        format!("{path}.color"),
+                        "components must be in 0..1, not 0..255",
+                    ));
+                }
+                let roughness = raw.roughness.unwrap_or(0.6);
+                for (key, value) in [("metallic", raw.metallic), ("roughness", roughness)] {
+                    if !(0.0..=1.0).contains(&value) {
+                        return Err(SolidError::new(
+                            format!("{path}.{key}"),
+                            format!("must be 0 to 1, got {value}"),
+                        ));
+                    }
+                }
+                if raw.emissive.iter().any(|v| !(0.0..=1.0).contains(v)) {
+                    return Err(SolidError::new(
+                        format!("{path}.emissive"),
+                        "components must be in 0..1",
+                    ));
+                }
+                let texture = raw
+                    .texture
+                    .map(|value| parse_texture(value, &format!("{path}.texture")))
+                    .transpose()?;
+                if parts.len() == MAX_PARTS {
+                    return Err(SolidError::new(
+                        path,
+                        format!("over {MAX_PARTS} parts after `repeat`"),
+                    ));
+                }
+                let joint = raw
+                    .joint
+                    .map(|value| parse_joint(value, &format!("{path}.joint")))
+                    .transpose()?;
+                parts.push(Part {
+                    name: raw.name,
+                    surface: Surface {
+                        color,
+                        metallic: raw.metallic,
+                        roughness,
+                        emissive: raw.emissive,
+                        texture,
+                    },
+                    resolution,
+                    shape: Shape::parse(raw.shape, &format!("{path}.shape"), meshes)?,
+                    parent: raw.parent,
+                    joint,
+                    copy: copy.map(|i| (base, i)),
+                    path,
+                });
             }
-            if raw.emissive.iter().any(|v| !(0.0..=1.0).contains(v)) {
-                return Err(SolidError::new(
-                    format!("{path}.emissive"),
-                    "components must be in 0..1",
-                ));
-            }
-            let texture = raw
-                .texture
-                .map(|value| parse_texture(value, &format!("{path}.texture")))
-                .transpose()?;
-            parts.push(Part {
-                name: raw.name,
-                surface: Surface {
-                    color,
-                    metallic: raw.metallic,
-                    roughness,
-                    emissive: raw.emissive,
-                    texture,
-                },
-                resolution,
-                shape: Shape::parse(raw.shape, &format!("{path}.shape"), meshes)?,
-                path,
-            });
         }
+        resolve_parents(&mut parts)?;
         Ok(parts)
     }
+
+    /// Evaluate the animations against the parts returned by [`Recipe::parts`].
+    pub fn animations(&self, parts: &[Part]) -> Result<Vec<Clip<String>>, SolidError> {
+        let parameters = self.parameter_values()?;
+        let mut clips: Vec<Clip<String>> = Vec::new();
+        for (index, raw) in self.animations.iter().enumerate() {
+            let path = format!("animations[{index}]");
+            let fail =
+                |key: &str, message: String| SolidError::new(format!("{path}{key}"), message);
+            let mut raw: RawClip =
+                serde_json::from_value(raw.clone()).map_err(|err| fail("", err.to_string()))?;
+            if !valid_name(&raw.name) || clips.iter().any(|clip| clip.name == raw.name) {
+                return Err(fail(
+                    ".name",
+                    "must be unique and made of letters, digits, `-` or `_`".into(),
+                ));
+            }
+            expr::substitute(&mut raw.duration, &parameters, &format!("{path}.duration"))?;
+            let duration = raw
+                .duration
+                .as_f64()
+                .ok_or_else(|| fail(".duration", "expected seconds".into()))?;
+            let mut tracks: Vec<Track<String>> = Vec::new();
+            for (index, mut value) in raw.tracks.into_iter().enumerate() {
+                let path = format!("{path}.tracks[{index}]");
+                let fail = |message: String| SolidError::new(&path, message);
+                let name = value.as_object_mut().and_then(|track| track.remove("part"));
+                let Some(Value::String(name)) = name else {
+                    return Err(fail("needs `part`, the name of a jointed part".into()));
+                };
+                let mut targets: Vec<&Part> = parts.iter().filter(|p| p.name == name).collect();
+                if targets.is_empty() {
+                    let copy_of = |p: &&Part| p.copy.as_ref().is_some_and(|c| c.0 == name);
+                    targets = parts.iter().filter(copy_of).collect();
+                }
+                if targets.is_empty() {
+                    return Err(fail(format!("there is no part `{name}`")));
+                }
+                for part in targets {
+                    let Some(joint) = &part.joint else {
+                        return Err(fail(format!("part `{}` has no `joint`", part.name)));
+                    };
+                    if tracks.iter().any(|t| t.target == part.name) {
+                        return Err(fail(format!("part `{}` already has a track", part.name)));
+                    }
+                    let mut value = value.clone();
+                    let copy = part.copy.as_ref().map(|c| c.1);
+                    substitute_copy(&mut value, &parameters, copy, &path)?;
+                    let motion: Motion =
+                        serde_json::from_value(value).map_err(|err| fail(err.to_string()))?;
+                    let (interpolation, keys) = motion
+                        .keys(duration, joint.kind.unit(), joint.limits)
+                        .map_err(|message| fail(format!("part `{}`: {message}", part.name)))?;
+                    tracks.push(Track {
+                        target: part.name.clone(),
+                        interpolation,
+                        keys,
+                    });
+                }
+            }
+            if tracks.is_empty() {
+                return Err(fail(".tracks", "must not be empty".into()));
+            }
+            clips.push(Clip {
+                name: raw.name,
+                duration,
+                tracks,
+            });
+        }
+        Ok(clips)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClip {
+    name: String,
+    duration: Value,
+    tracks: Vec<Value>,
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Numbers to build a part for: one unnumbered part, or `0..repeat`.
+fn copies(
+    repeat: Option<Value>,
+    parameters: &BTreeMap<String, f64>,
+    path: &str,
+) -> Result<Vec<Option<usize>>, SolidError> {
+    let Some(mut repeat) = repeat else {
+        return Ok(vec![None]);
+    };
+    let path = format!("{path}.repeat");
+    expr::substitute(&mut repeat, parameters, &path)?;
+    if parameters.contains_key("i") {
+        return Err(SolidError::new(
+            path,
+            "`i` counts the copies; rename the parameter `i`",
+        ));
+    }
+    match repeat.as_u64() {
+        Some(count) if (1..=MAX_PARTS as u64).contains(&count) => {
+            Ok((0..count as usize).map(Some).collect())
+        }
+        _ => Err(SolidError::new(
+            path,
+            format!("must be a whole number from 1 to {MAX_PARTS}, got {repeat}"),
+        )),
+    }
+}
+
+/// Evaluate expressions, with `i` standing for the number of the copy.
+fn substitute_copy(
+    value: &mut Value,
+    parameters: &BTreeMap<String, f64>,
+    copy: Option<usize>,
+    path: &str,
+) -> Result<(), SolidError> {
+    match copy {
+        None => expr::substitute(value, parameters, path),
+        Some(i) => {
+            let mut parameters = parameters.clone();
+            parameters.insert("i".into(), i as f64);
+            expr::substitute(value, &parameters, path)
+        }
+    }
+}
+
+/// Replace parent names by names of actual parts and reject loops.
+///
+/// Copies of a repeated part belong to the parent copy with the same number.
+fn resolve_parents(parts: &mut [Part]) -> Result<(), SolidError> {
+    let names: BTreeSet<String> = parts.iter().map(|p| p.name.clone()).collect();
+    for part in parts.iter_mut() {
+        let Some(parent) = &part.parent else {
+            continue;
+        };
+        let numbered = part.copy.as_ref().map(|(_, i)| format!("{parent}_{i}"));
+        let found = names
+            .get(parent)
+            .or_else(|| numbered.and_then(|name| names.get(&name)));
+        let Some(found) = found else {
+            return Err(SolidError::new(
+                format!("{}.parent", part.path),
+                format!(
+                    "there is no part `{parent}`; parts: {}",
+                    names.iter().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            ));
+        };
+        part.parent = Some(found.clone());
+    }
+    let parent_of: BTreeMap<&str, &str> = parts
+        .iter()
+        .filter_map(|p| Some((p.name.as_str(), p.parent.as_deref()?)))
+        .collect();
+    for part in parts.iter() {
+        let mut next = parent_of.get(part.name.as_str());
+        for _ in 0..parts.len() {
+            next = next.and_then(|name| parent_of.get(name));
+        }
+        if next.is_some() {
+            return Err(SolidError::new(
+                format!("{}.parent", part.path),
+                format!("`{}` ends up carrying itself", part.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_joint(value: Value, path: &str) -> Result<Joint, SolidError> {
+    let fail = |message: &str| SolidError::new(path, message);
+    let raw: RawJoint = serde_json::from_value(value).map_err(|err| fail(&err.to_string()))?;
+    let axis = match &raw.axis {
+        Value::String(name) => match name.as_str() {
+            "x" => Some(Vec3::X),
+            "y" => Some(Vec3::Y),
+            "z" => Some(Vec3::Z),
+            _ => None,
+        },
+        value => serde_json::from_value::<[f64; 3]>(value.clone())
+            .ok()
+            .and_then(|axis| Vec3::from(axis).try_normalize()),
+    };
+    let axis =
+        axis.ok_or_else(|| fail("`axis` must be \"x\", \"y\", \"z\" or a non-zero [x, y, z]"))?;
+    if raw
+        .limits
+        .is_some_and(|[low, high]| !(low <= 0.0 && high >= 0.0 && low < high))
+    {
+        return Err(fail(
+            "`limits` are [low, high] around 0, the pose the part is modeled in",
+        ));
+    }
+    Ok(Joint {
+        kind: raw.kind,
+        at: Vec3::from(raw.at),
+        axis,
+        limits: raw.limits.map(|l| l.map(|v| v * raw.kind.unit())),
+    })
 }
 
 fn parse_texture(value: Value, path: &str) -> Result<Texture, SolidError> {

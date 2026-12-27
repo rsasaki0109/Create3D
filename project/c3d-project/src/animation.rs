@@ -1,0 +1,482 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use c3d_animation::{bake, Clip, NodeAnimation};
+use c3d_render_cpu::{render_frames, render_sheet, Focus, View};
+use c3d_scene_doc::SceneDoc;
+use c3d_scene_schema::{RobotJoint, RobotJointType};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ProjectError, ProjectResult};
+use crate::Project;
+
+const SUFFIX: &str = ".c3danim.json";
+/// Most frames in one GIF.
+const MAX_FRAMES: f64 = 900.0;
+
+#[derive(Serialize, Deserialize)]
+struct ClipDocument {
+    version: u32,
+    /// Model whose recipe wrote the clip, and rewrites it on every build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(flatten)]
+    clip: Clip,
+}
+
+impl Project {
+    /// All playable clips, by name. Tracks of deleted joints are left out.
+    pub fn animations(&self) -> ProjectResult<Vec<Clip>> {
+        let mut clips: Vec<_> = self
+            .clip_documents()?
+            .into_iter()
+            .map(|document| document.clip)
+            .collect();
+        for clip in &mut clips {
+            clip.tracks
+                .retain(|track| moving_joint(self.scene(), track.target).is_some());
+        }
+        clips.retain(|clip| !clip.tracks.is_empty());
+        Ok(clips)
+    }
+
+    /// Find a clip by name. The model prefix of `model.clip` may be left out if
+    /// that leaves no doubt.
+    pub fn animation(&self, name: &str) -> ProjectResult<Clip> {
+        let mut clips = self.animations()?;
+        let exact = clips.iter().position(|clip| clip.name == name);
+        let short = |clip: &Clip| {
+            clip.name
+                .split_once('.')
+                .is_some_and(|(_, rest)| rest == name)
+        };
+        let index = exact.or_else(|| {
+            let first = clips.iter().position(short)?;
+            (clips.iter().filter(|clip| short(clip)).count() == 1).then_some(first)
+        });
+        match index {
+            Some(index) => Ok(clips.swap_remove(index)),
+            None => {
+                let names: Vec<_> = clips.into_iter().map(|clip| clip.name).collect();
+                Err(ProjectError::Animation(format!(
+                    "no single animation `{name}`; animations: [{}]",
+                    names.join(", ")
+                )))
+            }
+        }
+    }
+
+    /// Save a clip, replacing one with the same name.
+    pub fn save_animation(&self, clip: Clip) -> ProjectResult<()> {
+        let valid = (1..=64).contains(&clip.name.len())
+            && clip
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valid {
+            return Err(ProjectError::Animation(format!(
+                "animation name `{}` must be 1-64 letters, digits, `-` or `_`",
+                clip.name
+            )));
+        }
+        self.write_clip(None, clip)
+    }
+
+    /// Delete a clip saved with [`Project::save_animation`].
+    pub fn delete_animation(&self, name: &str) -> ProjectResult<()> {
+        let found = self
+            .clip_documents()?
+            .into_iter()
+            .find(|document| document.clip.name == name);
+        match found {
+            None => Err(ProjectError::Animation(format!("no animation `{name}`"))),
+            Some(document) if document.model.is_some() => Err(ProjectError::Animation(format!(
+                "`{name}` comes from a recipe; remove it there"
+            ))),
+            Some(_) => Ok(fs::remove_file(self.clip_path(name))?),
+        }
+    }
+
+    /// Replace the clips that a model's recipe describes.
+    pub(crate) fn store_model_clips(&self, model: &str, clips: Vec<Clip>) -> ProjectResult<()> {
+        let stale = self
+            .clip_documents()?
+            .into_iter()
+            .filter(|document| document.model.as_deref() == Some(model))
+            .map(|document| document.clip.name)
+            .filter(|name| clips.iter().all(|clip| clip.name != *name));
+        for name in stale {
+            fs::remove_file(self.clip_path(&name))?;
+        }
+        for clip in clips {
+            self.write_clip(Some(model.into()), clip)?;
+        }
+        Ok(())
+    }
+
+    /// Clips as transforms, for exporters.
+    pub(crate) fn baked_animations(&self) -> ProjectResult<Vec<NodeAnimation>> {
+        let clips = self.animations()?;
+        Ok(clips.iter().map(|clip| self.bake_clip(clip)).collect())
+    }
+
+    pub(crate) fn bake_clip(&self, clip: &Clip) -> NodeAnimation {
+        bake(clip, |entity| moving_joint(self.scene(), entity))
+    }
+
+    /// Render a clip at several times into one PNG.
+    ///
+    /// Frames run left to right; with several views, each view gets a row.
+    pub fn render_animation(
+        &self,
+        clip: &Clip,
+        times: &[f64],
+        views: &[View],
+        size: u32,
+        focus: Option<Focus>,
+    ) -> ProjectResult<Vec<u8>> {
+        render_sheet(&self.posed_frames(clip, times)?, views, size, focus)
+            .map_err(|err| ProjectError::Render(err.to_string()))
+    }
+
+    /// Render one loop of a clip as an animated GIF.
+    pub fn render_animation_gif(
+        &self,
+        clip: &Clip,
+        view: View,
+        size: u32,
+        fps: f64,
+        focus: Option<Focus>,
+    ) -> ProjectResult<Vec<u8>> {
+        use image::codecs::gif::{GifEncoder, Repeat};
+
+        let fail = |message: String| ProjectError::Render(message);
+        // GIF time is counted in hundredths of a second.
+        if !(1.0..=50.0).contains(&fps) {
+            return Err(fail(format!("fps must be 1 to 50, got {fps}")));
+        }
+        let count = (clip.duration * fps).round().max(1.0);
+        if count > MAX_FRAMES {
+            return Err(fail(format!(
+                "{count} frames are too many for a GIF (max {MAX_FRAMES}); lower the fps"
+            )));
+        }
+        // The end of a loop is its start, so the last frame stops one step short.
+        let times: Vec<_> = (0..count as usize)
+            .map(|i| clip.duration * i as f64 / count)
+            .collect();
+        let images = render_frames(&self.posed_frames(clip, &times)?, view, size, focus)
+            .map_err(|err| fail(err.to_string()))?;
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new_with_speed(&mut bytes, 1);
+            encoder
+                .set_repeat(Repeat::Infinite)
+                .map_err(|err| fail(err.to_string()))?;
+            let tick = |i: usize| (clip.duration * 100.0 * i as f64 / count).round() as u32;
+            for (i, image) in images.into_iter().enumerate() {
+                let delay =
+                    image::Delay::from_numer_denom_ms((tick(i + 1) - tick(i)).max(2) * 10, 1);
+                let image = image::DynamicImage::ImageRgb8(image).to_rgba8();
+                encoder
+                    .encode_frame(image::Frame::from_parts(image, 0, 0, delay))
+                    .map_err(|err| fail(err.to_string()))?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn posed_frames(
+        &self,
+        clip: &Clip,
+        times: &[f64],
+    ) -> ProjectResult<Vec<Vec<c3d_render_cpu::Instance>>> {
+        let base = self.preview_instances()?;
+        let mut frames = Vec::with_capacity(times.len());
+        for time in times {
+            if !(0.0..=clip.duration).contains(time) {
+                return Err(ProjectError::Animation(format!(
+                    "time {time} is outside `{}`, which lasts {} s",
+                    clip.name, clip.duration
+                )));
+            }
+            let mut scene = self.scene().clone();
+            for track in &clip.tracks {
+                if let Some(joint) = moving_joint(self.scene(), track.target) {
+                    let mut joint = joint.clone();
+                    joint.position = track.sample(*time, clip.duration);
+                    scene.set_transform(track.target, joint.motion_transform())?;
+                }
+            }
+            let frame = base
+                .iter()
+                .map(|(entity, instance)| c3d_render_cpu::Instance {
+                    mesh: Arc::clone(&instance.mesh),
+                    surface: Arc::clone(&instance.surface),
+                    transform: crate::model::world_matrix(&scene, *entity),
+                });
+            frames.push(frame.collect());
+        }
+        Ok(frames)
+    }
+
+    fn clip_documents(&self) -> ProjectResult<Vec<ClipDocument>> {
+        let dir = self.root().join("animations");
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut documents = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if !path.to_string_lossy().ends_with(SUFFIX) {
+                continue;
+            }
+            let document: ClipDocument = serde_json::from_str(&fs::read_to_string(&path)?)
+                .map_err(|err| ProjectError::Animation(format!("{}: {err}", path.display())))?;
+            let clip = &document.clip;
+            let sound = clip.duration > 0.0
+                && clip.duration.is_finite()
+                && clip.tracks.iter().all(|track| {
+                    !track.keys.is_empty()
+                        && track.keys.iter().flatten().all(|v| v.is_finite())
+                        && track.keys.windows(2).all(|w| w[0][0] < w[1][0])
+                });
+            if !sound {
+                return Err(ProjectError::Animation(format!(
+                    "{}: keys must exist and increase in time",
+                    path.display()
+                )));
+            }
+            documents.push(document);
+        }
+        documents.sort_by(|a, b| a.clip.name.cmp(&b.clip.name));
+        Ok(documents)
+    }
+
+    fn write_clip(&self, model: Option<String>, clip: Clip) -> ProjectResult<()> {
+        let path = self.clip_path(&clip.name);
+        let document = ClipDocument {
+            version: 1,
+            model,
+            clip,
+        };
+        let json = serde_json::to_string(&document)
+            .map_err(|err| ProjectError::Animation(err.to_string()))?;
+        fs::create_dir_all(self.root().join("animations"))?;
+        Ok(fs::write(path, json)?)
+    }
+
+    fn clip_path(&self, name: &str) -> PathBuf {
+        self.root()
+            .join("animations")
+            .join(format!("{name}{SUFFIX}"))
+    }
+}
+
+fn moving_joint(scene: &SceneDoc, entity: c3d_core::EntityId) -> Option<&RobotJoint> {
+    scene
+        .get(entity)?
+        .robot_joint
+        .as_ref()
+        .filter(|joint| joint.joint_type != RobotJointType::Fixed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use c3d_core::math::{Quat, Vec3};
+    use c3d_core::UlidGenerator;
+    use c3d_solid::Recipe;
+    use serde_json::{json, Value};
+
+    fn arm(parts: Value, animations: Value) -> Recipe {
+        Recipe::from_value(json!({
+            "name": "arm", "resolution": 8, "parts": parts, "animations": animations
+        }))
+        .expect("recipe")
+    }
+
+    fn part(name: &str, x: f64, parent: Option<&str>, hinged: bool) -> Value {
+        let mut part = json!({ "name": name,
+            "shape": { "op": "box", "size": [1, 0.2, 0.2], "at": [x, 0, 0] } });
+        if let Some(parent) = parent {
+            part["parent"] = json!(parent);
+        }
+        if hinged {
+            part["joint"] = json!({ "type": "revolute", "axis": "z", "at": [x - 0.5, 0, 0] });
+        }
+        part
+    }
+
+    fn wave() -> Value {
+        json!([{ "name": "lift", "duration": 2, "tracks": [
+            { "part": "upper", "keys": [[0, 0], [1, 90], [2, 0]], "ease": "linear" }] }])
+    }
+
+    /// World position of a point given in model coordinates at rest.
+    fn place(scene: &SceneDoc, part: &str, local: Vec3) -> Vec3 {
+        let entity = scene
+            .entities()
+            .find(|e| e.name.as_ref().is_some_and(|n| n.value == part))
+            .expect("part");
+        crate::model::world_matrix(scene, entity.id).transform_point3(local)
+    }
+
+    #[test]
+    fn children_follow_turning_parents() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path().join("p"), "t").expect("project");
+        let parts = json!([
+            part("hand", 2.5, Some("upper"), false),
+            part("upper", 1.5, Some("base"), true),
+            part("base", 0.5, None, false)
+        ]);
+        let built = project
+            .build_model(&mut ids, &arm(parts, wave()))
+            .expect("build");
+        // Reports stay in model coordinates although meshes hang off their joints.
+        assert_eq!(built.parts[0].report.mesh.max[0].round(), 3.0);
+        let clip = project.animation("lift").expect("short name");
+        assert_eq!(clip.name, "arm.lift");
+
+        let frames = project.posed_frames(&clip, &[0.0, 1.0]).expect("frames");
+        let far = |frame: &[c3d_render_cpu::Instance]| {
+            frame
+                .iter()
+                .flat_map(|i| {
+                    let matrix = i.transform;
+                    i.mesh
+                        .positions
+                        .iter()
+                        .map(move |p| matrix.transform_point3((*p).into()))
+                })
+                .fold(Vec3::NEG_INFINITY, Vec3::max)
+        };
+        assert!((far(&frames[0]) - Vec3::new(3.0, 0.1, 0.1)).length() < 1e-3);
+        // Raised by 90 degrees about x = 1, the hand points up.
+        assert!((far(&frames[1]) - Vec3::new(1.1, 2.0, 0.1)).length() < 1e-3);
+
+        let glb = temp.path().join("arm.glb");
+        project.export_gltf(&glb).expect("glb");
+        let bytes = fs::read(&glb).expect("read");
+        let length = u32::from_le_bytes(bytes[12..16].try_into().expect("length")) as usize;
+        let gltf: Value = serde_json::from_slice(&bytes[20..20 + length]).expect("json");
+        let channel = &gltf["animations"][0]["channels"][0];
+        let node = channel["target"]["node"].as_u64().expect("node") as usize;
+        assert_eq!(gltf["nodes"][node]["name"], "upper");
+        assert_eq!(channel["target"]["path"], "rotation");
+
+        let gif = project
+            .render_animation_gif(&clip, View::parse("front").expect("view"), 32, 10.0, None)
+            .expect("gif");
+        assert!(gif.starts_with(b"GIF89a"));
+    }
+
+    #[test]
+    fn rebuilding_can_rearrange_the_skeleton() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        let first = project
+            .build_model(
+                &mut ids,
+                &arm(
+                    json!([
+                        part("upper", 1.5, None, true),
+                        part("hand", 2.5, Some("upper"), true)
+                    ]),
+                    wave(),
+                ),
+            )
+            .expect("build");
+        let upper = first.parts[0].entity_id;
+        let hand = first.parts[1].entity_id;
+        let mut joint = project
+            .scene()
+            .get(hand)
+            .and_then(|e| e.robot_joint.clone())
+            .expect("joint");
+        assert_eq!(joint.origin.translation, Vec3::X);
+        joint.position = 0.5;
+        let pose = joint.motion_transform();
+        project
+            .scene_mut()
+            .set_robot_joint(hand, joint)
+            .expect("set");
+        project.scene_mut().set_transform(hand, pose).expect("set");
+
+        // The hand now hangs off a new part, and the upper arm goes away.
+        let second = project
+            .build_model(
+                &mut ids,
+                &arm(
+                    json!([
+                        part("hand", 2.5, Some("wrist"), true),
+                        part("wrist", 0.0, None, false)
+                    ]),
+                    json!([]),
+                ),
+            )
+            .expect("rebuild");
+        assert_eq!(second.parts[0].entity_id, hand);
+        assert!(!project.scene().contains(upper));
+        let entity = project.scene().get(hand).expect("hand");
+        assert_eq!(entity.parent, Some(second.parts[1].entity_id));
+        assert_eq!(entity.transform.translation, Vec3::X * 2.0);
+        assert!(
+            entity
+                .transform
+                .rotation
+                .angle_between(Quat::from_rotation_z(0.5))
+                < 1e-3
+        );
+        assert!(project.animations().expect("clips").is_empty());
+
+        // Without its joint, the part returns to where it was modeled.
+        project
+            .build_model(
+                &mut ids,
+                &arm(json!([part("hand", 2.5, None, false)]), json!([])),
+            )
+            .expect("rebuild");
+        let entity = project.scene().get(hand).expect("hand");
+        assert!(entity.robot_joint.is_none());
+        let end = place(project.scene(), "hand", Vec3::ZERO);
+        assert_eq!(end, Vec3::ZERO);
+    }
+
+    #[test]
+    fn urdf_joints_can_be_animated() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path().join("p"), "t").expect("project");
+        project
+            .import_urdf_xml(c3d_urdf::preview_arm_urdf(), &mut ids)
+            .expect("urdf");
+        let joint = project
+            .scene()
+            .entities()
+            .find(|e| e.robot_joint.is_some())
+            .expect("joint");
+        let clip = Clip {
+            name: "turn".into(),
+            duration: 1.0,
+            tracks: vec![c3d_animation::Track {
+                target: joint.id,
+                interpolation: c3d_animation::Interpolation::Smooth,
+                keys: vec![[0.0, 0.0], [1.0, 1.0]],
+            }],
+        };
+        project.save_animation(clip.clone()).expect("save");
+        assert_eq!(project.animation("turn").expect("clip"), clip);
+        project.delete_animation("turn").expect("delete");
+        assert!(project.animations().expect("clips").is_empty());
+        let odd = Clip {
+            name: "../x".into(),
+            ..clip
+        };
+        assert!(project.save_animation(odd).is_err());
+    }
+}

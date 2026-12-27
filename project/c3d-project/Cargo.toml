@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+c3d-animation.workspace = true
 c3d-asset-db.workspace = true
 c3d-asset-material.workspace = true
 c3d-asset-mesh.workspace = true

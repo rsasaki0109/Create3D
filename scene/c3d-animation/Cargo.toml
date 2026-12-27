@@ -1,0 +1,19 @@
+[package]
+name = "c3d-animation"
+description = "Joint animation clips: keyframes, evaluation, and baking for exporters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+c3d-core = { workspace = true, features = ["serde"] }
+c3d-scene-schema.workspace = true
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

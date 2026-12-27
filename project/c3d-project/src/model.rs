@@ -3,15 +3,19 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use c3d_animation::{Clip, Track};
 use c3d_asset_db::AssetKind;
 use c3d_asset_material::{MaterialAsset, MaterialAssetData, MaterialGraphData};
 use c3d_asset_mesh::MeshAsset;
-use c3d_core::math::Mat4;
+use c3d_core::math::{Mat4, Vec3};
 use c3d_core::{AssetId, EntityId, UlidGenerator};
 use c3d_render_cpu::{render_png, Focus, Instance, Surface, TextureImage, View};
+use c3d_scene_doc::{EntitySnapshot, SceneDoc};
 use c3d_scene_ops::{apply_operations, SceneOperation};
-use c3d_scene_schema::{MaterialBinding, MeshRef, Name, Transform};
-use c3d_solid::{build_recipe, BuiltPart, PartReport, Recipe, TextureSource};
+use c3d_scene_schema::{
+    MaterialBinding, MeshRef, Name, RobotJoint, RobotJointLimits, RobotJointType, Transform,
+};
+use c3d_solid::{build_recipe, BuiltPart, Joint, JointKind, PartReport, Recipe, TextureSource};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProjectError, ProjectResult};
@@ -25,8 +29,11 @@ pub struct ModelBuildReport {
     pub model: String,
     /// Entity that groups the parts; move this to move the model.
     pub root: EntityId,
-    /// Per-part measurements, in part-local coordinates.
+    /// Per-part measurements, in model coordinates with every joint at 0.
     pub parts: Vec<ModelPartReport>,
+    /// Names of the model's animations.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub animations: Vec<String>,
 }
 
 /// Result of building one part.
@@ -54,7 +61,8 @@ impl Project {
     /// Build a recipe into the scene and save its source under `models/`.
     ///
     /// A model with the same name is updated in place: entity ids and any
-    /// transforms set since the last build survive. Nothing changes on error.
+    /// transforms set since the last build survive, except that jointed parts go
+    /// where their joints put them. Nothing changes on error.
     pub fn build_model(
         &mut self,
         ids: &mut UlidGenerator,
@@ -69,6 +77,7 @@ impl Project {
         let built = build_recipe(recipe, &self.solid_source())
             .map_err(|err| ProjectError::Recipe(err.to_string()))?;
 
+        let (built, animations) = (built.parts, built.animations);
         for part in &built {
             if let Some(TextureSource::Image(name)) =
                 part.surface.texture.as_ref().map(|t| &t.source)
@@ -88,55 +97,165 @@ impl Project {
                 id
             });
         let old_parts = previous.map(|doc| doc.parts).unwrap_or_default();
-        let mut parts = BTreeMap::new();
-        let mut reports = Vec::new();
-        for part in &built {
-            let existing = old_parts
-                .get(&part.name)
+        let kept = |name: &str| {
+            old_parts
+                .get(name)
                 .copied()
-                .filter(|id| self.scene().contains(*id));
-            let assets = existing.and_then(|id| {
-                let entity = self.scene().get(id)?;
+                .filter(|id| self.scene().contains(*id))
+        };
+        let ids_by_name: BTreeMap<String, EntityId> = built
+            .iter()
+            .map(|part| {
+                let id = kept(&part.name).unwrap_or_else(|| ids.next_entity_id());
+                (part.name.clone(), id)
+            })
+            .collect();
+        let parent_id = |part: &BuiltPart| match &part.parent {
+            Some(parent) => ids_by_name[parent],
+            None => root,
+        };
+        let by_name: HashMap<&str, &BuiltPart> = built
+            .iter()
+            .map(|part| (part.name.as_str(), part))
+            .collect();
+
+        // The scene has no operation to move an entity to another parent, so a
+        // changed skeleton is taken apart and put together again.
+        let rearranged = built.iter().any(|part| {
+            kept(&part.name)
+                .and_then(|id| self.scene().get(id))
+                .is_some_and(|entity| entity.parent != Some(parent_id(part)))
+        });
+        let mut loose = BTreeMap::new();
+        if rearranged {
+            let roots = self.scene().get(root).map(|e| e.children.clone());
+            for child in roots.unwrap_or_default() {
+                for operation in self.delete_operations(child) {
+                    if let SceneOperation::DeleteEntity { snapshot } = &operation {
+                        loose.insert(snapshot.id, snapshot.clone());
+                    }
+                    operations.push(operation);
+                }
+            }
+        }
+
+        let mut changes = Vec::new();
+        for part in parents_first(&built, &by_name) {
+            let entity_id = ids_by_name[&part.name];
+            let entity = self.scene().get(entity_id);
+            let assets = entity.and_then(|entity| {
                 Some((
                     entity.mesh_ref.as_ref()?.asset_id,
                     entity.material_binding.as_ref()?.material_id,
                 ))
             });
-            let (mesh_id, material_id) = self.store_part(ids, &recipe.name, part, assets)?;
-            let entity_id = match existing {
-                Some(entity_id) => {
-                    if assets.is_none() {
-                        operations.push(SceneOperation::SetMeshRef {
-                            entity_id,
-                            mesh_ref: MeshRef::new(mesh_id),
-                        });
-                        operations.push(SceneOperation::SetMaterialBinding {
-                            entity_id,
-                            material_binding: MaterialBinding::new(material_id),
-                        });
-                    }
-                    entity_id
+            let old_joint = entity.and_then(|entity| entity.robot_joint.clone());
+            let is_new = entity.is_none();
+
+            let pivot = pivot(part, &by_name);
+            let (mesh_id, material_id) = self.store_part(ids, &recipe.name, part, pivot, assets)?;
+            let refs = (mesh_id, material_id);
+            if is_new {
+                let parent = parent_id(part);
+                operations.push(create(entity_id, Some(parent), &part.name, Some(refs)));
+            } else {
+                if let Some(mut snapshot) = loose.remove(&entity_id) {
+                    snapshot.parent = Some(parent_id(part));
+                    operations.push(restore(snapshot));
                 }
-                None => {
-                    let id = ids.next_entity_id();
-                    let refs = Some((mesh_id, material_id));
-                    operations.push(create(id, Some(root), &part.name, refs));
-                    id
+                if assets.is_none() {
+                    changes.push(SceneOperation::SetMeshRef {
+                        entity_id,
+                        mesh_ref: MeshRef::new(mesh_id),
+                    });
+                    changes.push(SceneOperation::SetMaterialBinding {
+                        entity_id,
+                        material_binding: MaterialBinding::new(material_id),
+                    });
                 }
-            };
-            parts.insert(part.name.clone(), entity_id);
-            reports.push(ModelPartReport {
-                name: part.name.clone(),
-                entity_id,
-                report: part.report.clone(),
-            });
-        }
-        for (name, id) in &old_parts {
-            if !parts.contains_key(name) {
-                operations.extend(self.delete_operations(*id));
+            }
+
+            if let Some(joint) = &part.joint {
+                let carrier = part.parent.as_deref().map(|name| by_name[name]);
+                let origin = pivot - carrier.map_or(Vec3::ZERO, |p| self::pivot(p, &by_name));
+                let robot_joint =
+                    robot_joint(&recipe.name, part, joint, origin, old_joint.as_ref());
+                changes.push(SceneOperation::SetTransform {
+                    entity_id,
+                    transform: robot_joint.motion_transform(),
+                });
+                changes.push(SceneOperation::SetRobotJoint {
+                    entity_id,
+                    robot_joint,
+                });
+            } else if old_joint.is_some() {
+                changes.push(SceneOperation::RestoreRobotJoint {
+                    entity_id,
+                    robot_joint: None,
+                });
+                changes.push(SceneOperation::SetTransform {
+                    entity_id,
+                    transform: Transform::IDENTITY,
+                });
             }
         }
+        if rearranged {
+            // Things the user attached stay with what they were attached to.
+            for (name, id) in &old_parts {
+                if !ids_by_name.contains_key(name) {
+                    loose.remove(id);
+                }
+            }
+            let mut present: std::collections::HashSet<EntityId> =
+                ids_by_name.values().copied().chain([root]).collect();
+            loop {
+                let next = loose
+                    .values()
+                    .find(|s| s.parent.is_some_and(|id| present.contains(&id)))
+                    .map(|s| s.id);
+                let Some(snapshot) = next.and_then(|id| loose.remove(&id)) else {
+                    break;
+                };
+                present.insert(snapshot.id);
+                operations.push(restore(snapshot));
+            }
+        } else {
+            for (name, id) in &old_parts {
+                if !ids_by_name.contains_key(name) {
+                    operations.extend(self.delete_operations(*id));
+                }
+            }
+        }
+        operations.extend(changes);
         apply_operations(self.scene_mut(), &operations)?;
+
+        let clips: Vec<Clip> = animations
+            .into_iter()
+            .map(|clip| Clip {
+                name: format!("{}.{}", recipe.name, clip.name),
+                duration: clip.duration,
+                tracks: clip
+                    .tracks
+                    .into_iter()
+                    .map(|track| Track {
+                        target: ids_by_name[&track.target],
+                        interpolation: track.interpolation,
+                        keys: track.keys,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let clip_names = clips.iter().map(|clip| clip.name.clone()).collect();
+        self.store_model_clips(&recipe.name, clips)?;
+        let reports = built
+            .iter()
+            .map(|part| ModelPartReport {
+                name: part.name.clone(),
+                entity_id: ids_by_name[&part.name],
+                report: part.report.clone(),
+            })
+            .collect();
+        let parts = ids_by_name;
 
         let document = ModelDocument {
             version: 1,
@@ -153,19 +272,24 @@ impl Project {
             model: recipe.name.clone(),
             root,
             parts: reports,
+            animations: clip_names,
         })
     }
 
     /// Check a recipe that is about to start a new project, before creating it.
     pub fn check_first_recipe(recipe: &Recipe) -> ProjectResult<()> {
-        recipe
+        let parts = recipe
             .parts(&|name| {
                 Err(format!(
                     "no imported mesh named `{name}`; the project does not exist yet, \
                      so import the mesh first"
                 ))
             })
-            .map_err(|err| ProjectError::Recipe(err.to_string()))?
+            .map_err(|err| ProjectError::Recipe(err.to_string()))?;
+        recipe
+            .animations(&parts)
+            .map_err(|err| ProjectError::Recipe(err.to_string()))?;
+        parts
             .iter()
             .filter_map(|part| part.surface.texture.as_ref())
             .find_map(|texture| match &texture.source {
@@ -220,6 +344,17 @@ impl Project {
         size: u32,
         focus: Option<Focus>,
     ) -> ProjectResult<Vec<u8>> {
+        let instances: Vec<_> = self
+            .preview_instances()?
+            .into_iter()
+            .map(|(_, instance)| instance)
+            .collect();
+        render_png(&instances, views, size, focus)
+            .map_err(|err| ProjectError::Render(err.to_string()))
+    }
+
+    /// Mesh entities ready to render.
+    pub(crate) fn preview_instances(&self) -> ProjectResult<Vec<(EntityId, Instance)>> {
         let mut surfaces: HashMap<AssetId, Arc<Surface>> = HashMap::new();
         let plain = Arc::new(Surface::default());
         let mut instances = Vec::new();
@@ -238,14 +373,14 @@ impl Project {
                     }
                 },
             };
-            instances.push(Instance {
-                mesh: self.mesh_asset(mesh_ref.asset_id)?,
-                transform: self.world_matrix(entity.id),
+            let instance = Instance {
+                mesh: Arc::new(self.mesh_asset(mesh_ref.asset_id)?),
+                transform: world_matrix(self.scene(), entity.id),
                 surface,
-            });
+            };
+            instances.push((entity.id, instance));
         }
-        render_png(&instances, views, size, focus)
-            .map_err(|err| ProjectError::Render(err.to_string()))
+        Ok(instances)
     }
 
     fn preview_surface(&self, material_id: AssetId) -> ProjectResult<Surface> {
@@ -271,24 +406,19 @@ impl Project {
         })
     }
 
-    pub(crate) fn world_matrix(&self, entity_id: EntityId) -> Mat4 {
-        let mut matrix = Mat4::IDENTITY;
-        let mut next = Some(entity_id);
-        while let Some(entity) = next.and_then(|id| self.scene().get(id)) {
-            matrix = local_matrix(entity.transform) * matrix;
-            next = entity.parent;
-        }
-        matrix
-    }
-
     fn store_part(
         &mut self,
         ids: &mut UlidGenerator,
         model: &str,
         part: &BuiltPart,
+        pivot: Vec3,
         existing: Option<(AssetId, AssetId)>,
     ) -> ProjectResult<(AssetId, AssetId)> {
         let surface = &part.surface;
+        let mut mesh = part.mesh.clone();
+        for position in &mut mesh.positions {
+            *position = (Vec3::from(*position) - pivot).to_array();
+        }
         let material = MaterialAssetData {
             version: 1,
             base_color: surface.color,
@@ -300,7 +430,7 @@ impl Project {
         };
         if let Some((mesh_id, material_id)) = existing {
             let bytes =
-                MeshAsset::encode(&part.mesh).map_err(|err| ProjectError::Mesh(err.to_string()))?;
+                MeshAsset::encode(&mesh).map_err(|err| ProjectError::Mesh(err.to_string()))?;
             self.assets_mut().replace_blob(mesh_id, &bytes)?;
             let bytes = MaterialAsset::encode(&material)
                 .map_err(|err| ProjectError::Material(err.to_string()))?;
@@ -308,7 +438,7 @@ impl Project {
             return Ok((mesh_id, material_id));
         }
         let label = format!("{model}/{}", part.name);
-        let mesh_id = self.store_mesh(ids, format!("{label}-mesh"), part.mesh.clone())?;
+        let mesh_id = self.store_mesh(ids, format!("{label}-mesh"), mesh)?;
         let material_id = self.store_material(ids, format!("{label}-material"), material)?;
         Ok((mesh_id, material_id))
     }
@@ -402,6 +532,107 @@ impl Project {
     }
 }
 
+pub(crate) fn world_matrix(scene: &SceneDoc, entity_id: EntityId) -> Mat4 {
+    let mut matrix = Mat4::IDENTITY;
+    let mut next = Some(entity_id);
+    while let Some(entity) = next.and_then(|id| scene.get(id)) {
+        matrix = local_matrix(entity.transform) * matrix;
+        next = entity.parent;
+    }
+    matrix
+}
+
+/// Point that is the part's own origin: its joint, or that of whatever carries it.
+///
+/// Turning about the origin needs no matching translation, which animation
+/// players could only interpolate along a chord.
+fn pivot(part: &BuiltPart, by_name: &HashMap<&str, &BuiltPart>) -> Vec3 {
+    let mut next = Some(part);
+    while let Some(part) = next {
+        if let Some(joint) = &part.joint {
+            return joint.at.as_vec3();
+        }
+        next = part.parent.as_deref().map(|name| by_name[name]);
+    }
+    Vec3::ZERO
+}
+
+fn parents_first<'a>(
+    parts: &'a [BuiltPart],
+    by_name: &HashMap<&str, &'a BuiltPart>,
+) -> Vec<&'a BuiltPart> {
+    let depth = |part: &BuiltPart| {
+        let mut depth = 0;
+        let mut next = part.parent.as_deref();
+        while let Some(name) = next {
+            depth += 1;
+            next = by_name[name].parent.as_deref();
+        }
+        depth
+    };
+    let mut ordered: Vec<_> = parts.iter().collect();
+    ordered.sort_by_key(|part| depth(part));
+    ordered
+}
+
+/// Joint component for a part, keeping its current position where still allowed.
+fn robot_joint(
+    model: &str,
+    part: &BuiltPart,
+    joint: &Joint,
+    origin: Vec3,
+    old: Option<&RobotJoint>,
+) -> RobotJoint {
+    let limits = joint.limits.map(|[lower, upper]| RobotJointLimits {
+        lower,
+        upper,
+        effort: 0.0,
+        velocity: 0.0,
+    });
+    let joint_type = match (joint.kind, limits) {
+        (JointKind::Prismatic, _) => RobotJointType::Prismatic,
+        (JointKind::Revolute, Some(_)) => RobotJointType::Revolute,
+        (JointKind::Revolute, None) => RobotJointType::Continuous,
+    };
+    let mut result = RobotJoint::fixed(
+        format!("{model}/{}", part.name),
+        part.parent.clone().unwrap_or_else(|| model.into()),
+        part.name.clone(),
+        Transform {
+            translation: origin,
+            ..Transform::IDENTITY
+        },
+    );
+    result.joint_type = joint_type;
+    result.axis = joint.axis.to_array();
+    result.limits = limits;
+    let slides = |kind: RobotJointType| kind == RobotJointType::Prismatic;
+    if let Some(old) = old.filter(|old| slides(old.joint_type) == slides(joint_type)) {
+        result.position = old.position;
+        result.ros_topic.clone_from(&old.ros_topic);
+        if result.validate_position().is_err() {
+            result.position = 0.0;
+        }
+    }
+    result
+}
+
+fn restore(snapshot: EntitySnapshot) -> SceneOperation {
+    SceneOperation::CreateEntity {
+        entity_id: snapshot.id,
+        parent: snapshot.parent,
+        name: snapshot.name,
+        transform: snapshot.transform,
+        mesh_ref: snapshot.mesh_ref,
+        material_binding: snapshot.material_binding,
+        point_cloud_ref: snapshot.point_cloud_ref,
+        gaussian_splat_ref: snapshot.gaussian_splat_ref,
+        robot_root: snapshot.robot_root,
+        robot_link: snapshot.robot_link,
+        robot_joint: snapshot.robot_joint,
+    }
+}
+
 fn create(
     entity_id: EntityId,
     parent: Option<EntityId>,
@@ -426,7 +657,6 @@ fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use c3d_core::math::Vec3;
     use serde_json::json;
 
     fn recipe(width: f64, parts: &[&str]) -> Recipe {
