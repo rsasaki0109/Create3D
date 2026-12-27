@@ -1,0 +1,746 @@
+use c3d_core::math::{DQuat, DVec2};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{SolidError, Vec3};
+
+const MAX_DEPTH: usize = 64;
+const MAX_COPIES: u32 = 1024;
+const MAX_NODES: usize = 4096;
+
+/// A solid: an operation placed in its parent's space.
+///
+/// Every operation keeps the field 1-Lipschitz (it never overestimates the
+/// distance to the surface), which lets the mesher skip empty space safely.
+#[derive(Debug, Clone)]
+pub struct Shape {
+    at: Vec3,
+    inverse_rotation: DQuat,
+    rotation: DQuat,
+    scale: f64,
+    op: Op,
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Box { half: Vec3, round: f64 },
+    Sphere { radius: f64 },
+    Cylinder { radius: f64, half: f64, round: f64 },
+    Torus { radius: f64, tube: f64 },
+    Capsule { from: Vec3, to: Vec3, radius: f64 },
+    Extrude { points: Vec<DVec2>, half: f64 },
+    Revolve { points: Vec<DVec2> },
+    Union { children: Vec<Shape>, smooth: f64 },
+    Difference { children: Vec<Shape>, smooth: f64 },
+    Intersect { children: Vec<Shape>, smooth: f64 },
+    Shell { child: Box<Shape>, thickness: f64 },
+    Offset { child: Box<Shape>, distance: f64 },
+}
+
+/// JSON form of an operation, after `at`, `rotate` and `scale` are taken off.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum RawOp {
+    Box {
+        size: [f64; 3],
+        #[serde(default)]
+        round: f64,
+    },
+    Sphere {
+        radius: f64,
+    },
+    Cylinder {
+        radius: f64,
+        height: f64,
+        #[serde(default)]
+        round: f64,
+    },
+    Cone {
+        radius_bottom: f64,
+        #[serde(default)]
+        radius_top: f64,
+        height: f64,
+    },
+    Torus {
+        radius: f64,
+        tube: f64,
+    },
+    Capsule {
+        from: [f64; 3],
+        to: [f64; 3],
+        radius: f64,
+    },
+    Extrude {
+        points: Vec<[f64; 2]>,
+        height: f64,
+    },
+    Revolve {
+        points: Vec<[f64; 2]>,
+    },
+    Union {
+        children: Vec<Value>,
+        #[serde(default)]
+        smooth: f64,
+    },
+    Difference {
+        children: Vec<Value>,
+        #[serde(default)]
+        smooth: f64,
+    },
+    Intersect {
+        children: Vec<Value>,
+        #[serde(default)]
+        smooth: f64,
+    },
+    Shell {
+        child: Value,
+        thickness: f64,
+    },
+    Offset {
+        child: Value,
+        distance: f64,
+    },
+    Mirror {
+        child: Value,
+        axis: Axis,
+    },
+    LinearArray {
+        child: Value,
+        count: u32,
+        step: [f64; 3],
+    },
+    PolarArray {
+        child: Value,
+        count: u32,
+        #[serde(default)]
+        axis: Axis,
+        #[serde(default = "full_turn")]
+        angle: f64,
+    },
+}
+
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(rename_all = "lowercase")]
+enum Axis {
+    X,
+    #[default]
+    Y,
+    Z,
+}
+
+fn full_turn() -> f64 {
+    360.0
+}
+
+impl Axis {
+    fn unit(self) -> Vec3 {
+        match self {
+            Axis::X => Vec3::X,
+            Axis::Y => Vec3::Y,
+            Axis::Z => Vec3::Z,
+        }
+    }
+}
+
+impl Shape {
+    /// Parse and validate a shape; `path` prefixes error locations.
+    pub fn parse(value: Value, path: &str) -> Result<Self, SolidError> {
+        let mut budget = MAX_NODES;
+        parse(value, path, 0, &mut budget)
+    }
+
+    /// Lower bound on the signed distance to the surface; negative inside.
+    pub fn distance(&self, point: Vec3) -> f64 {
+        let p = self.inverse_rotation * (point - self.at) / self.scale;
+        self.op.distance(p) * self.scale
+    }
+
+    /// Outward unit normal estimated with central differences.
+    pub(crate) fn normal(&self, p: Vec3, step: f64) -> Vec3 {
+        let axis = |d: Vec3| self.distance(p + d * step) - self.distance(p - d * step);
+        Vec3::new(axis(Vec3::X), axis(Vec3::Y), axis(Vec3::Z)).normalize_or_zero()
+    }
+
+    /// Box guaranteed to contain the solid.
+    pub(crate) fn bounds(&self) -> (Vec3, Vec3) {
+        let (min, max) = self.op.bounds();
+        if min.cmpgt(max).any() {
+            return (min, max);
+        }
+        let mut out = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for corner in 0..8 {
+            let pick = |axis: usize| {
+                if corner >> axis & 1 == 0 {
+                    min[axis]
+                } else {
+                    max[axis]
+                }
+            };
+            let p = self.rotation * (Vec3::new(pick(0), pick(1), pick(2)) * self.scale) + self.at;
+            out = (out.0.min(p), out.1.max(p));
+        }
+        out
+    }
+
+    /// Smallest declared dimension, used to warn about under-sampling.
+    pub(crate) fn smallest_feature(&self) -> f64 {
+        let local = match &self.op {
+            Op::Box { half, .. } => half.min_element() * 2.0,
+            Op::Sphere { radius } => radius * 2.0,
+            Op::Cylinder { radius, half, .. } => radius.min(*half) * 2.0,
+            Op::Torus { tube, .. } => tube * 2.0,
+            Op::Capsule { radius, .. } => radius * 2.0,
+            Op::Extrude { half, .. } => half * 2.0,
+            Op::Revolve { .. } => f64::INFINITY,
+            Op::Union { children, .. }
+            | Op::Difference { children, .. }
+            | Op::Intersect { children, .. } => children
+                .iter()
+                .map(Shape::smallest_feature)
+                .fold(f64::INFINITY, f64::min),
+            Op::Shell { child, thickness } => child.smallest_feature().min(*thickness),
+            Op::Offset { child, distance } => child.smallest_feature() + distance.max(0.0) * 2.0,
+        };
+        local * self.scale
+    }
+
+    fn placed(op: Op) -> Self {
+        Self {
+            at: Vec3::ZERO,
+            inverse_rotation: DQuat::IDENTITY,
+            rotation: DQuat::IDENTITY,
+            scale: 1.0,
+            op,
+        }
+    }
+
+    fn with_rotation(mut self, rotation: DQuat) -> Self {
+        self.rotation = rotation;
+        self.inverse_rotation = rotation.conjugate();
+        self
+    }
+
+    /// Reflect across the plane through the origin perpendicular to `axis`.
+    ///
+    /// Reflection cannot be a rotation, so it is pushed down to the primitives.
+    fn mirrored(&self, axis: Axis) -> Self {
+        let n = axis.unit();
+        let flip = |v: Vec3| v - n * (2.0 * v.dot(n));
+        // M R M is a rotation: the axis component along n keeps its sign, the others flip.
+        let q = self.rotation;
+        let v = Vec3::new(q.x, q.y, q.z);
+        let v = -flip(v);
+        let rotation = DQuat::from_xyzw(v.x, v.y, v.z, q.w);
+        let all = |children: &[Shape]| children.iter().map(|c| c.mirrored(axis)).collect();
+        let op = match &self.op {
+            Op::Capsule { from, to, radius } => Op::Capsule {
+                from: flip(*from),
+                to: flip(*to),
+                radius: *radius,
+            },
+            Op::Extrude { points, half } => Op::Extrude {
+                points: points
+                    .iter()
+                    .map(|p| {
+                        let f = flip(Vec3::new(p.x, p.y, 0.0));
+                        DVec2::new(f.x, f.y)
+                    })
+                    .collect(),
+                half: *half,
+            },
+            Op::Revolve { points } => Op::Revolve {
+                points: points
+                    .iter()
+                    .map(|p| DVec2::new(p.x, flip(Vec3::new(0.0, p.y, 0.0)).y))
+                    .collect(),
+            },
+            Op::Union { children, smooth } => Op::Union {
+                children: all(children),
+                smooth: *smooth,
+            },
+            Op::Difference { children, smooth } => Op::Difference {
+                children: all(children),
+                smooth: *smooth,
+            },
+            Op::Intersect { children, smooth } => Op::Intersect {
+                children: all(children),
+                smooth: *smooth,
+            },
+            Op::Shell { child, thickness } => Op::Shell {
+                child: Box::new(child.mirrored(axis)),
+                thickness: *thickness,
+            },
+            Op::Offset { child, distance } => Op::Offset {
+                child: Box::new(child.mirrored(axis)),
+                distance: *distance,
+            },
+            symmetric @ (Op::Box { .. }
+            | Op::Sphere { .. }
+            | Op::Cylinder { .. }
+            | Op::Torus { .. }) => symmetric.clone(),
+        };
+        Self {
+            at: flip(self.at),
+            scale: self.scale,
+            ..Self::placed(op).with_rotation(rotation)
+        }
+    }
+}
+
+impl Op {
+    fn distance(&self, p: Vec3) -> f64 {
+        match self {
+            Op::Box { half, round } => {
+                let q = p.abs() - (*half - Vec3::splat(*round));
+                q.max(Vec3::ZERO).length() + q.max_element().min(0.0) - round
+            }
+            Op::Sphere { radius } => p.length() - radius,
+            Op::Cylinder {
+                radius,
+                half,
+                round,
+            } => {
+                let q = DVec2::new(
+                    DVec2::new(p.x, p.z).length() - (radius - round),
+                    p.y.abs() - (half - round),
+                );
+                q.max(DVec2::ZERO).length() + q.max_element().min(0.0) - round
+            }
+            Op::Torus { radius, tube } => {
+                DVec2::new(DVec2::new(p.x, p.z).length() - radius, p.y).length() - tube
+            }
+            Op::Capsule { from, to, radius } => {
+                let axis = *to - *from;
+                let t = ((p - *from).dot(axis) / axis.length_squared()).clamp(0.0, 1.0);
+                (p - *from - axis * t).length() - radius
+            }
+            Op::Extrude { points, half } => {
+                let q = DVec2::new(
+                    polygon_distance(points, DVec2::new(p.x, p.y), false),
+                    p.z.abs() - half,
+                );
+                q.max(DVec2::ZERO).length() + q.max_element().min(0.0)
+            }
+            Op::Revolve { points } => {
+                let q = DVec2::new(DVec2::new(p.x, p.z).length(), p.y);
+                polygon_distance(points, q, true)
+            }
+            Op::Union { children, smooth } => children
+                .iter()
+                .map(|c| c.distance(p))
+                .reduce(|a, b| smooth_min(a, b, *smooth))
+                .unwrap_or(f64::INFINITY),
+            Op::Intersect { children, smooth } => children
+                .iter()
+                .map(|c| c.distance(p))
+                .reduce(|a, b| -smooth_min(-a, -b, *smooth))
+                .unwrap_or(f64::INFINITY),
+            Op::Difference { children, smooth } => {
+                let base = children[0].distance(p);
+                children[1..]
+                    .iter()
+                    .fold(base, |a, c| -smooth_min(-a, c.distance(p), *smooth))
+            }
+            Op::Shell { child, thickness } => {
+                let d = child.distance(p);
+                d.max(-(d + thickness))
+            }
+            Op::Offset { child, distance } => child.distance(p) - distance,
+        }
+    }
+
+    fn bounds(&self) -> (Vec3, Vec3) {
+        let centered = |half: Vec3| (-half, half);
+        let polygon = |points: &[DVec2]| {
+            points
+                .iter()
+                .fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), p| {
+                    (lo.min(*p), hi.max(*p))
+                })
+        };
+        match self {
+            Op::Box { half, .. } => centered(*half),
+            Op::Sphere { radius } => centered(Vec3::splat(*radius)),
+            Op::Cylinder { radius, half, .. } => centered(Vec3::new(*radius, *half, *radius)),
+            Op::Torus { radius, tube } => centered(Vec3::new(radius + tube, *tube, radius + tube)),
+            Op::Capsule { from, to, radius } => (
+                from.min(*to) - Vec3::splat(*radius),
+                from.max(*to) + Vec3::splat(*radius),
+            ),
+            Op::Extrude { points, half } => {
+                let (lo, hi) = polygon(points);
+                (lo.extend(-half), hi.extend(*half))
+            }
+            Op::Revolve { points } => {
+                let (lo, hi) = polygon(points);
+                (Vec3::new(-hi.x, lo.y, -hi.x), Vec3::new(hi.x, hi.y, hi.x))
+            }
+            Op::Union { children, smooth } => {
+                let (lo, hi) = children.iter().map(Shape::bounds).fold(
+                    (Vec3::INFINITY, Vec3::NEG_INFINITY),
+                    |(lo, hi), (a, b)| {
+                        if a.cmpgt(b).any() {
+                            (lo, hi)
+                        } else {
+                            (lo.min(a), hi.max(b))
+                        }
+                    },
+                );
+                // A smooth union bulges by at most smooth/4 per blend.
+                let grow = Vec3::splat(smooth * 0.25 * (children.len() - 1) as f64);
+                (lo - grow, hi + grow)
+            }
+            Op::Difference { children, .. } => children[0].bounds(),
+            Op::Intersect { children, .. } => children
+                .iter()
+                .map(Shape::bounds)
+                .fold((Vec3::NEG_INFINITY, Vec3::INFINITY), |(lo, hi), (a, b)| {
+                    (lo.max(a), hi.min(b))
+                }),
+            Op::Shell { child, .. } => child.bounds(),
+            Op::Offset { child, distance } => {
+                let (lo, hi) = child.bounds();
+                // Field values underestimate distance outside booleans, so sharp
+                // corners can move further than `distance` along the diagonal.
+                let grow = Vec3::splat(if *distance > 0.0 { distance * 2.0 } else { 0.0 });
+                (lo - grow, hi + grow)
+            }
+        }
+    }
+}
+
+/// Quadratic polynomial smooth minimum; exact `min` when `k` is zero.
+fn smooth_min(a: f64, b: f64, k: f64) -> f64 {
+    if k <= 0.0 {
+        return a.min(b);
+    }
+    let h = (k - (a - b).abs()).max(0.0) / k;
+    a.min(b) - h * h * k * 0.25
+}
+
+/// Exact signed distance to a closed polygon (even-odd fill).
+///
+/// For a revolved profile, edges lying on the axis are interior, not surface.
+fn polygon_distance(points: &[DVec2], p: DVec2, revolved: bool) -> f64 {
+    let mut best = f64::INFINITY;
+    let mut inside = false;
+    let mut previous = points[points.len() - 1];
+    for &current in points {
+        let edge = current - previous;
+        if !(revolved && previous.x == 0.0 && current.x == 0.0) {
+            let t = ((p - previous).dot(edge) / edge.length_squared()).clamp(0.0, 1.0);
+            best = best.min((p - previous - edge * t).length_squared());
+        }
+        if (previous.y > p.y) != (current.y > p.y)
+            && p.x < edge.x * (p.y - previous.y) / edge.y + previous.x
+        {
+            inside = !inside;
+        }
+        previous = current;
+    }
+    if inside {
+        -best.sqrt()
+    } else {
+        best.sqrt()
+    }
+}
+
+fn parse(
+    mut value: Value,
+    path: &str,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Shape, SolidError> {
+    let fail = |message: String| SolidError::new(path, message);
+    if depth > MAX_DEPTH {
+        return Err(fail(format!("shapes are nested deeper than {MAX_DEPTH}")));
+    }
+    spend(budget, 1, path)?;
+    let Some(object) = value.as_object_mut() else {
+        return Err(fail("expected a shape object with an `op` field".into()));
+    };
+    let vector = |raw: Option<Value>, key: &str| -> Result<Vec3, SolidError> {
+        match raw {
+            None => Ok(Vec3::ZERO),
+            Some(raw) => serde_json::from_value::<[f64; 3]>(raw)
+                .map(Vec3::from)
+                .map_err(|_| SolidError::new(format!("{path}.{key}"), "expected [x, y, z]")),
+        }
+    };
+    let at = vector(object.remove("at"), "at")?;
+    let rotate = vector(object.remove("rotate"), "rotate")?;
+    let scale = match object.remove("scale") {
+        None => 1.0,
+        Some(raw) => raw
+            .as_f64()
+            .filter(|s| *s > 0.0)
+            .ok_or_else(|| fail("`scale` must be one positive number (uniform)".into()))?,
+    };
+    let raw: RawOp = serde_json::from_value(value).map_err(|err| fail(err.to_string()))?;
+
+    let positive = |values: &[(&str, f64)]| -> Result<(), SolidError> {
+        match values.iter().find(|(_, v)| *v <= 0.0) {
+            Some((key, v)) => Err(SolidError::new(
+                path,
+                format!("`{key}` must be greater than 0, got {v}"),
+            )),
+            None => Ok(()),
+        }
+    };
+    let rounding = |round: f64, limit: f64| -> Result<(), SolidError> {
+        if (0.0..=limit).contains(&round) {
+            Ok(())
+        } else {
+            Err(SolidError::new(
+                path,
+                format!("`round` must be 0 to {limit} (half the smallest side), got {round}"),
+            ))
+        }
+    };
+    let blend = |smooth: f64| -> Result<(), SolidError> {
+        if smooth >= 0.0 {
+            Ok(())
+        } else {
+            Err(SolidError::new(path, "`smooth` must not be negative"))
+        }
+    };
+    let mut list = |children: Vec<Value>, least: usize| -> Result<Vec<Shape>, SolidError> {
+        if children.len() < least {
+            return Err(SolidError::new(
+                path,
+                format!("needs at least {least} children, got {}", children.len()),
+            ));
+        }
+        children
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| parse(c, &format!("{path}.children[{i}]"), depth + 1, budget))
+            .collect()
+    };
+
+    let op = match raw {
+        RawOp::Box { size, round } => {
+            positive(&[
+                ("size.x", size[0]),
+                ("size.y", size[1]),
+                ("size.z", size[2]),
+            ])?;
+            let half = Vec3::from(size) * 0.5;
+            rounding(round, half.min_element())?;
+            Op::Box { half, round }
+        }
+        RawOp::Sphere { radius } => {
+            positive(&[("radius", radius)])?;
+            Op::Sphere { radius }
+        }
+        RawOp::Cylinder {
+            radius,
+            height,
+            round,
+        } => {
+            positive(&[("radius", radius), ("height", height)])?;
+            let half = height * 0.5;
+            rounding(round, half.min(radius))?;
+            Op::Cylinder {
+                radius,
+                half,
+                round,
+            }
+        }
+        RawOp::Cone {
+            radius_bottom,
+            radius_top,
+            height,
+        } => {
+            positive(&[
+                ("height", height),
+                ("radius_bottom + radius_top", radius_bottom + radius_top),
+            ])?;
+            if radius_bottom < 0.0 || radius_top < 0.0 {
+                return Err(fail("cone radii must not be negative".into()));
+            }
+            let half = height * 0.5;
+            let mut points = vec![DVec2::new(0.0, -half)];
+            if radius_bottom > 0.0 {
+                points.push(DVec2::new(radius_bottom, -half));
+            }
+            if radius_top > 0.0 {
+                points.push(DVec2::new(radius_top, half));
+            }
+            points.push(DVec2::new(0.0, half));
+            Op::Revolve { points }
+        }
+        RawOp::Torus { radius, tube } => {
+            positive(&[("radius", radius), ("tube", tube)])?;
+            Op::Torus { radius, tube }
+        }
+        RawOp::Capsule { from, to, radius } => {
+            positive(&[("radius", radius)])?;
+            if from == to {
+                return Err(fail("`from` and `to` are equal; use a sphere".into()));
+            }
+            Op::Capsule {
+                from: from.into(),
+                to: to.into(),
+                radius,
+            }
+        }
+        RawOp::Extrude { points, height } => {
+            positive(&[("height", height)])?;
+            Op::Extrude {
+                points: outline(points, path, budget)?,
+                half: height * 0.5,
+            }
+        }
+        RawOp::Revolve { points } => {
+            if points.iter().any(|p| p[0] < 0.0) {
+                return Err(fail(
+                    "revolve points are [radius, y]; radius must not be negative".into(),
+                ));
+            }
+            Op::Revolve {
+                points: outline(points, path, budget)?,
+            }
+        }
+        RawOp::Union { children, smooth } => {
+            blend(smooth)?;
+            Op::Union {
+                children: list(children, 1)?,
+                smooth,
+            }
+        }
+        RawOp::Difference { children, smooth } => {
+            blend(smooth)?;
+            Op::Difference {
+                children: list(children, 2)?,
+                smooth,
+            }
+        }
+        RawOp::Intersect { children, smooth } => {
+            blend(smooth)?;
+            Op::Intersect {
+                children: list(children, 2)?,
+                smooth,
+            }
+        }
+        RawOp::Shell { child, thickness } => {
+            positive(&[("thickness", thickness)])?;
+            Op::Shell {
+                child: Box::new(parse(child, &format!("{path}.child"), depth + 1, budget)?),
+                thickness,
+            }
+        }
+        RawOp::Offset { child, distance } => Op::Offset {
+            child: Box::new(parse(child, &format!("{path}.child"), depth + 1, budget)?),
+            distance,
+        },
+        RawOp::Mirror { child, axis } => {
+            let before = *budget;
+            let child = parse(child, &format!("{path}.child"), depth + 1, budget)?;
+            spend(budget, before - *budget, path)?;
+            Op::Union {
+                children: vec![child.mirrored(axis), child],
+                smooth: 0.0,
+            }
+        }
+        RawOp::LinearArray { child, count, step } => {
+            copies(child, count, path, depth, budget, |i| Shape {
+                at: Vec3::from(step) * f64::from(i),
+                ..Shape::placed(Op::Sphere { radius: 1.0 })
+            })?
+        }
+        RawOp::PolarArray {
+            child,
+            count,
+            axis,
+            angle,
+        } => {
+            // A full turn must not place the last copy on top of the first.
+            let gaps = if (angle.abs() - 360.0).abs() < 1e-9 {
+                count
+            } else {
+                count.saturating_sub(1).max(1)
+            };
+            let step = angle.to_radians() / f64::from(gaps.max(1));
+            copies(child, count, path, depth, budget, |i| {
+                Shape::placed(Op::Sphere { radius: 1.0 })
+                    .with_rotation(DQuat::from_axis_angle(axis.unit(), step * f64::from(i)))
+            })?
+        }
+    };
+
+    let r = rotate * std::f64::consts::PI / 180.0;
+    // Rotate about X, then Y, then Z in the parent's fixed axes.
+    let rotation =
+        DQuat::from_rotation_z(r.z) * DQuat::from_rotation_y(r.y) * DQuat::from_rotation_x(r.x);
+    Ok(Shape {
+        at,
+        scale,
+        ..Shape::placed(op).with_rotation(rotation)
+    })
+}
+
+fn copies(
+    child: Value,
+    count: u32,
+    path: &str,
+    depth: usize,
+    budget: &mut usize,
+    place: impl Fn(u32) -> Shape,
+) -> Result<Op, SolidError> {
+    if !(1..=MAX_COPIES).contains(&count) {
+        return Err(SolidError::new(
+            path,
+            format!("`count` must be 1 to {MAX_COPIES}, got {count}"),
+        ));
+    }
+    let before = *budget;
+    let child = parse(child, &format!("{path}.child"), depth + 1, budget)?;
+    spend(budget, (before - *budget) * (count as usize - 1), path)?;
+    Ok(Op::Union {
+        children: (0..count)
+            .map(|i| {
+                let mut copy = place(i);
+                copy.op = Op::Union {
+                    children: vec![child.clone()],
+                    smooth: 0.0,
+                };
+                copy
+            })
+            .collect(),
+        smooth: 0.0,
+    })
+}
+
+fn spend(budget: &mut usize, amount: usize, path: &str) -> Result<(), SolidError> {
+    *budget = budget.checked_sub(amount).ok_or_else(|| {
+        SolidError::new(
+            path,
+            format!("part expands to more than {MAX_NODES} shapes; split it into several parts"),
+        )
+    })?;
+    Ok(())
+}
+
+fn outline(
+    points: Vec<[f64; 2]>,
+    path: &str,
+    budget: &mut usize,
+) -> Result<Vec<DVec2>, SolidError> {
+    spend(budget, points.len(), path)?;
+    let mut points: Vec<DVec2> = points.into_iter().map(DVec2::from).collect();
+    points.dedup();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    let area: f64 = (0..points.len())
+        .map(|i| points[i].perp_dot(points[(i + 1) % points.len()]))
+        .sum();
+    if points.len() < 3 || area == 0.0 {
+        return Err(SolidError::new(
+            path,
+            "`points` must outline an area with at least 3 distinct points",
+        ));
+    }
+    Ok(points)
+}

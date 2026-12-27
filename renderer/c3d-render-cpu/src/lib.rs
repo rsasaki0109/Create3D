@@ -1,0 +1,455 @@
+//! Software preview renderer.
+//!
+//! Produces shaded PNG previews without a GPU, window, or display server, so
+//! agents and CI can look at a scene anywhere the process runs.
+
+#![warn(missing_docs)]
+
+use c3d_asset_mesh::MeshAssetData;
+use c3d_core::math::{Mat4, Vec3};
+use image::{Rgb, RgbImage};
+use thiserror::Error;
+
+/// Largest accepted size of one view, in pixels.
+pub const MAX_VIEW_SIZE: u32 = 2048;
+const SAMPLES: u32 = 2;
+const BACKGROUND_TOP: Vec3 = Vec3::new(0.93, 0.94, 0.96);
+const BACKGROUND_BOTTOM: Vec3 = Vec3::new(0.78, 0.80, 0.84);
+const GAP: u32 = 4;
+
+/// Rendering failure.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RenderError {
+    /// Nothing to frame.
+    #[error("the scene has no mesh triangles to render")]
+    Empty,
+    /// Unusable request.
+    #[error("{0}")]
+    Invalid(String),
+    /// PNG encoding failure.
+    #[error("png encoding failed: {0}")]
+    Encode(String),
+}
+
+/// One mesh placed in the world.
+#[derive(Debug, Clone)]
+pub struct Instance {
+    /// Geometry.
+    pub mesh: MeshAssetData,
+    /// Local-to-world transform.
+    pub transform: Mat4,
+    /// Linear RGB color.
+    pub color: [f32; 3],
+}
+
+/// Camera direction. The camera always frames the whole scene.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum View {
+    /// Perspective from a direction, given as degrees around +Y (0 looks from +Z,
+    /// 90 from +X) and degrees above the horizon.
+    Orbit {
+        /// Degrees around the vertical axis.
+        azimuth: f32,
+        /// Degrees above the horizon.
+        elevation: f32,
+    },
+    /// Orthographic along an axis; use for comparing proportions.
+    Axis {
+        /// Unit vector from the scene toward the camera.
+        from: Vec3,
+        /// Screen up.
+        up: Vec3,
+    },
+}
+
+impl View {
+    /// Names accepted by [`View::parse`].
+    pub const NAMES: [&'static str; 8] = [
+        "iso", "iso_back", "front", "back", "right", "left", "top", "bottom",
+    ];
+
+    /// Look up a named view.
+    pub fn parse(name: &str) -> Option<Self> {
+        let axis = |from, up| Some(View::Axis { from, up });
+        match name {
+            "iso" => Some(View::Orbit {
+                azimuth: 35.0,
+                elevation: 28.0,
+            }),
+            "iso_back" => Some(View::Orbit {
+                azimuth: 215.0,
+                elevation: 28.0,
+            }),
+            "front" => axis(Vec3::Z, Vec3::Y),
+            "back" => axis(Vec3::NEG_Z, Vec3::Y),
+            "right" => axis(Vec3::X, Vec3::Y),
+            "left" => axis(Vec3::NEG_X, Vec3::Y),
+            "top" => axis(Vec3::Y, Vec3::NEG_Z),
+            "bottom" => axis(Vec3::NEG_Y, Vec3::Z),
+            _ => None,
+        }
+    }
+}
+
+struct Triangle {
+    points: [Vec3; 3],
+    normals: [Vec3; 3],
+    color: Vec3,
+}
+
+/// Render views left to right, top to bottom, into one PNG. `size` is per view.
+pub fn render_png(
+    instances: &[Instance],
+    views: &[View],
+    size: u32,
+) -> Result<Vec<u8>, RenderError> {
+    if views.is_empty() || views.len() > 9 {
+        return Err(RenderError::Invalid(format!(
+            "expected 1 to 9 views, got {}",
+            views.len()
+        )));
+    }
+    if !(16..=MAX_VIEW_SIZE).contains(&size) {
+        return Err(RenderError::Invalid(format!(
+            "view size must be 16 to {MAX_VIEW_SIZE} pixels, got {size}"
+        )));
+    }
+    let columns = (1..=3).find(|c| c * c >= views.len()).unwrap_or(3) as u32;
+    let rows = (views.len() as u32).div_ceil(columns);
+    let (width, height) = (
+        columns * size + (columns - 1) * GAP,
+        rows * size + (rows - 1) * GAP,
+    );
+    if u64::from(width) * u64::from(height) > 4096 * 4096 {
+        return Err(RenderError::Invalid(
+            "image would exceed 16 megapixels; use fewer views or a smaller size".into(),
+        ));
+    }
+
+    let triangles = world_triangles(instances);
+    let (min, max) = triangles
+        .iter()
+        .flat_map(|t| t.points)
+        .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p), hi.max(p))
+        });
+    let center = (min + max) * 0.5;
+    let radius = triangles
+        .iter()
+        .flat_map(|t| t.points)
+        .map(|p| p.distance(center))
+        .fold(0.0, f32::max);
+    if triangles.is_empty() || !radius.is_finite() || radius <= 0.0 {
+        return Err(RenderError::Empty);
+    }
+
+    let mut image = RgbImage::from_pixel(width, height, Rgb([90, 94, 102]));
+    let tiles: Vec<RgbImage> = std::thread::scope(|scope| {
+        let handles: Vec<_> = views
+            .iter()
+            .map(|view| scope.spawn(|| render_view(&triangles, *view, center, radius, size)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("render thread panicked"))
+            .collect()
+    });
+    for (i, tile) in tiles.iter().enumerate() {
+        let (column, row) = (i as u32 % columns, i as u32 / columns);
+        image::imageops::replace(
+            &mut image,
+            tile,
+            i64::from(column * (size + GAP)),
+            i64::from(row * (size + GAP)),
+        );
+    }
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .map_err(|err| RenderError::Encode(err.to_string()))?;
+    Ok(bytes.into_inner())
+}
+
+fn world_triangles(instances: &[Instance]) -> Vec<Triangle> {
+    let mut out = Vec::new();
+    for instance in instances {
+        let mesh = &instance.mesh;
+        let normal_matrix = instance.transform.inverse().transpose();
+        let mirrored = instance.transform.determinant() < 0.0;
+        let smooth = mesh.normals.len() == mesh.positions.len();
+        for t in mesh.indices.chunks_exact(3) {
+            let mut t = [t[0] as usize, t[1] as usize, t[2] as usize];
+            if mirrored {
+                t.swap(1, 2);
+            }
+            let points = t.map(|v| {
+                instance
+                    .transform
+                    .transform_point3(mesh.positions[v].into())
+            });
+            let face = (points[1] - points[0])
+                .cross(points[2] - points[0])
+                .normalize_or_zero();
+            let normals = if smooth {
+                t.map(|v| {
+                    normal_matrix
+                        .transform_vector3(mesh.normals[v].into())
+                        .normalize_or(face)
+                })
+            } else {
+                [face; 3]
+            };
+            out.push(Triangle {
+                points,
+                normals,
+                color: Vec3::from(instance.color),
+            });
+        }
+    }
+    out
+}
+
+fn render_view(
+    triangles: &[Triangle],
+    view: View,
+    center: Vec3,
+    radius: f32,
+    size: u32,
+) -> RgbImage {
+    let side = size * SAMPLES;
+    let (eye, up, projection, near, far) = match view {
+        View::Orbit { azimuth, elevation } => {
+            let (a, e) = (
+                azimuth.to_radians(),
+                elevation.clamp(-89.0, 89.0).to_radians(),
+            );
+            let from = Vec3::new(a.sin() * e.cos(), e.sin(), a.cos() * e.cos());
+            let fov = 30f32.to_radians();
+            let distance = radius * 1.04 / (fov * 0.5).sin();
+            let (near, far) = (distance - radius * 1.1, distance + radius * 1.1);
+            (
+                from * distance,
+                Vec3::Y,
+                Mat4::perspective_rh(fov, 1.0, near, far),
+                near,
+                far,
+            )
+        }
+        View::Axis { from, up } => {
+            let r = radius * 1.04;
+            let (near, far) = (radius * 0.9, radius * 3.1);
+            (
+                from * radius * 2.0,
+                up,
+                Mat4::orthographic_rh(-r, r, -r, r, near, far),
+                near,
+                far,
+            )
+        }
+    };
+    let world_to_view = Mat4::look_at_rh(center + eye, center, up);
+    let clip = projection * world_to_view;
+    // Lights follow the camera so no view is ever unlit.
+    let to_world = world_to_view.inverse();
+    let key = to_world
+        .transform_vector3(Vec3::new(-0.45, 0.7, 0.75))
+        .normalize();
+    let fill = to_world
+        .transform_vector3(Vec3::new(0.8, 0.1, 0.5))
+        .normalize();
+
+    let mut depth = vec![f32::INFINITY; (side * side) as usize];
+    let mut color: Vec<Vec3> = (0..side * side)
+        .map(|i| BACKGROUND_TOP.lerp(BACKGROUND_BOTTOM, (i / side) as f32 / side as f32))
+        .collect();
+
+    for triangle in triangles {
+        let mut inv_w = [0.0; 3];
+        let mut screen = [Vec3::ZERO; 3];
+        for i in 0..3 {
+            let p = clip * triangle.points[i].extend(1.0);
+            inv_w[i] = 1.0 / p.w;
+            let ndc = p.truncate() / p.w;
+            screen[i] = Vec3::new(
+                (ndc.x * 0.5 + 0.5) * side as f32,
+                (0.5 - ndc.y * 0.5) * side as f32,
+                ndc.z,
+            );
+        }
+        let edge =
+            |a: Vec3, b: Vec3, x: f32, y: f32| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+        let area = edge(screen[0], screen[1], screen[2].x, screen[2].y);
+        if area == 0.0 {
+            continue;
+        }
+        // Screen y points down, so front faces have negative area. Back faces stay
+        // visible in magenta: they reveal holes and inside-out meshes.
+        let back = area > 0.0;
+        let low = screen[0].min(screen[1]).min(screen[2]);
+        let high = screen[0].max(screen[1]).max(screen[2]);
+        let range = |low: f32, high: f32| {
+            let last = side as f32 - 1.0;
+            (low.floor().clamp(0.0, last) as u32)..=(high.ceil().clamp(0.0, last) as u32)
+        };
+        for y in range(low.y, high.y) {
+            for x in range(low.x, high.x) {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let w = [
+                    edge(screen[1], screen[2], px, py) / area,
+                    edge(screen[2], screen[0], px, py) / area,
+                    edge(screen[0], screen[1], px, py) / area,
+                ];
+                if w.iter().any(|w| *w < 0.0) {
+                    continue;
+                }
+                let z = w[0] * screen[0].z + w[1] * screen[1].z + w[2] * screen[2].z;
+                let slot = (y * side + x) as usize;
+                if z >= depth[slot] {
+                    continue;
+                }
+                depth[slot] = z;
+                color[slot] = if back {
+                    Vec3::new(0.85, 0.1, 0.65)
+                } else {
+                    let normal = (0..3)
+                        .map(|i| triangle.normals[i] * (w[i] * inv_w[i]))
+                        .sum::<Vec3>()
+                        .normalize_or(Vec3::Y);
+                    let ambient = 0.24 + 0.10 * normal.y;
+                    let light = ambient
+                        + 0.72 * normal.dot(key).max(0.0)
+                        + 0.18 * normal.dot(fill).max(0.0);
+                    let linear = triangle.color * light;
+                    linear.max(Vec3::ZERO).powf(1.0 / 2.2)
+                };
+            }
+        }
+    }
+    // Back to distance from the camera, so depth steps mean the same everywhere.
+    for d in depth.iter_mut().filter(|d| d.is_finite()) {
+        *d = match view {
+            View::Orbit { .. } => near * far / (far - *d * (far - near)),
+            View::Axis { .. } => near + *d * (far - near),
+        };
+    }
+    outline(&depth, &mut color, side, radius * 0.008);
+
+    RgbImage::from_fn(size, size, |x, y| {
+        let mut sum = Vec3::ZERO;
+        for sy in 0..SAMPLES {
+            for sx in 0..SAMPLES {
+                sum += color[((y * SAMPLES + sy) * side + x * SAMPLES + sx) as usize];
+            }
+        }
+        let c = (sum / (SAMPLES * SAMPLES) as f32).clamp(Vec3::ZERO, Vec3::ONE) * 255.0;
+        Rgb([c.x.round() as u8, c.y.round() as u8, c.z.round() as u8])
+    })
+}
+
+/// Darken silhouettes and depth steps larger than `step`.
+///
+/// Without this, recesses vanish in axis views where all faces share a shade.
+fn outline(depth: &[f32], color: &mut [Vec3], side: u32, step: f32) {
+    let at = |x: u32, y: u32| depth[(y * side + x) as usize];
+    for y in 1..side - 1 {
+        for x in 1..side - 1 {
+            let here = at(x, y);
+            if !here.is_finite() {
+                continue;
+            }
+            // Second differences ignore slopes and respond to steps only.
+            let jump =
+                |a: f32, b: f32| a.is_infinite() || b.is_infinite() || a + b - 2.0 * here > step;
+            if jump(at(x - 1, y), at(x + 1, y)) || jump(at(x, y - 1), at(x, y + 1)) {
+                color[(y * side + x) as usize] *= 0.45;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A front-facing (+Z) unit triangle pair.
+    fn quad(flip: bool) -> Instance {
+        let indices = if flip {
+            vec![0, 2, 1, 0, 3, 2]
+        } else {
+            vec![0, 1, 2, 0, 2, 3]
+        };
+        Instance {
+            mesh: MeshAssetData {
+                positions: vec![
+                    [-1.0, -1.0, 0.0],
+                    [1.0, -1.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [-1.0, 1.0, 0.0],
+                ],
+                indices,
+                ..MeshAssetData::default()
+            },
+            transform: Mat4::IDENTITY,
+            color: [0.0, 1.0, 0.0],
+        }
+    }
+
+    fn center_pixel(instances: &[Instance], view: &str) -> [u8; 3] {
+        let view = View::parse(view).expect("view");
+        let png = render_png(instances, &[view], 64).expect("png");
+        image::load_from_memory(&png)
+            .expect("decode")
+            .to_rgb8()
+            .get_pixel(32, 32)
+            .0
+    }
+
+    #[test]
+    fn front_faces_are_lit_and_back_faces_flagged() {
+        let [r, g, b] = center_pixel(&[quad(false)], "front");
+        assert!(g > 150 && r < 50 && b < 50);
+        let [r, g, _] = center_pixel(&[quad(true)], "front");
+        assert!(r > 150 && g < 100);
+    }
+
+    #[test]
+    fn nearer_surfaces_hide_farther_ones() {
+        let mut near = quad(false);
+        near.color = [1.0, 0.0, 0.0];
+        near.transform = Mat4::from_translation(Vec3::Z);
+        for order in [[quad(false), near.clone()], [near, quad(false)]] {
+            let [r, g, _] = center_pixel(&order, "front");
+            assert!(r > 150 && g < 50);
+        }
+    }
+
+    #[test]
+    fn recesses_are_outlined_in_axis_views() {
+        let mut step = quad(false);
+        step.transform = Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.5),
+            c3d_core::math::Quat::IDENTITY,
+            Vec3::Z * 0.1,
+        );
+        let view = View::parse("front").expect("view");
+        let png = render_png(&[quad(false), step], &[view], 256).expect("png");
+        let image = image::load_from_memory(&png).expect("decode").to_rgb8();
+        let row: Vec<u8> = (40..128).map(|x| image.get_pixel(x, 128)[1]).collect();
+        let (low, high) = (row.iter().min(), row.iter().max());
+        assert!(high.expect("row") - low.expect("row") > 40);
+    }
+
+    #[test]
+    fn views_tile_into_a_sheet() {
+        let views = ["front", "top", "right", "iso"].map(|v| View::parse(v).expect("view"));
+        let png = render_png(&[quad(false)], &views, 32).expect("png");
+        let image = image::load_from_memory(&png).expect("decode");
+        assert_eq!((image.width(), image.height()), (68, 68));
+    }
+
+    #[test]
+    fn empty_scenes_are_an_error() {
+        let view = View::parse("iso").expect("view");
+        assert_eq!(render_png(&[], &[view], 64), Err(RenderError::Empty));
+    }
+}

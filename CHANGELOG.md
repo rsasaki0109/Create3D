@@ -1,3 +1,16 @@
+# Unreleased
+
+AI agents can model without Blender.
+
+- **`create3d-mcp`** — MCP server: build parametric recipes, see and measure the result, adjust, export
+- **`c3d-solid`** — JSON recipes with expressions, primitives, booleans, blends, shells, arrays; closed manifold meshes with sharp edges
+- **`c3d-render-cpu`** — multi-view PNG previews without a GPU
+- **CLI** — `build` and `render` commands
+- **Fix** — the built-in unit cube was inside out, so its normals and GLB exports pointed inward. Projects saved earlier keep the old mesh
+- **Fix** — meshes with triangles under about 0.5 mm across were rejected as zero-area
+
+---
+
 # Create3D Beta (0.1.10-beta)
 
 Point cloud GLB export v0: scene point cloud entities as glTF POINTS primitives.

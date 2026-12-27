@@ -1,0 +1,66 @@
+# Create3D recipe reference
+
+Units are meters. +Y is up, +Z faces the viewer in the `front` view. Angles are degrees.
+
+```json
+{
+  "name": "bracket",
+  "parameters": { "width": 0.08, "hole": "=width / 16" },
+  "resolution": 96,
+  "parts": [
+    { "name": "body", "color": [0.8, 0.3, 0.1], "resolution": 160,
+      "shape": { "op": "difference", "children": [
+        { "op": "box", "size": ["=width", 0.01, 0.04], "round": 0.002 },
+        { "op": "cylinder", "radius": "=hole", "height": 0.02, "at": ["=width / 4", 0, 0] }
+      ] } }
+  ]
+}
+```
+
+- `name`: letters, digits, `-`, `_`. Building the same name again updates that model.
+- `parts`: each part is one mesh with one linear RGB `color` (0..1).
+- `resolution`: grid cells along the part's longest side, 8..320, default 96. Flat faces and
+  sharp edges are reproduced at any resolution; raise it for small holes, thin walls and fine
+  curves. A feature needs at least 2 cells.
+- Any number may be an expression string starting with `=`: parameters, `+ - * / ( )`, `pi`,
+  `sin cos tan` (degrees), `sqrt abs floor ceil round min max`.
+
+Every shape also accepts `at: [x,y,z]`, `rotate: [x,y,z]` (about X, then Y, then Z, around the
+shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
+
+## Primitives (centered on the origin)
+
+| op | fields |
+|---|---|
+| `box` | `size: [x,y,z]`, `round` |
+| `sphere` | `radius` |
+| `cylinder` | `radius`, `height` (along Y), `round` |
+| `cone` | `radius_bottom`, `radius_top` (default 0), `height` (along Y) |
+| `torus` | `radius` (ring), `tube` (thickness radius); lies flat, axis Y |
+| `capsule` | `from: [x,y,z]`, `to: [x,y,z]`, `radius` |
+| `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
+| `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
+
+## Combining
+
+| op | fields |
+|---|---|
+| `union` | `children`, `smooth` |
+| `difference` | `children`: first minus all others, `smooth` |
+| `intersect` | `children`, `smooth` |
+| `shell` | `child`, `thickness`: hollow, walls grow inward. Subtract an opening to reach the inside |
+| `offset` | `child`, `distance`: grow (+) or shrink (-) |
+| `mirror` | `child`, `axis: "x"/"y"/"z"`: keeps the original and adds its reflection |
+| `linear_array` | `child`, `count`, `step: [x,y,z]` |
+| `polar_array` | `child`, `count`, `axis` (default `"y"`), `angle` (default 360) |
+
+`smooth` is a blend width in meters; 0 keeps hard edges. Flush and coplanar cutters are fine.
+`shell` walls can come out thicker than asked where booleans meet underneath.
+
+## Reading the result
+
+- `watertight`, `bad_edges`: closed manifold surface.
+- `shells`: connected surfaces. More than expected means floating pieces or sealed cavities.
+- `size`, `min`, `max`, `volume`, `area`: check them against what you intended.
+- `max_deviation`: sampled distance between mesh and exact shape.
+- In renders, magenta means you are looking at the inside of a surface.

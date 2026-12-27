@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use c3d_core::{init_logging, LoggingConfig, UlidGenerator};
-use c3d_project::{PlyExportFormat, PlyExportOptions, Project, ProjectTemplate};
+use c3d_project::{PlyExportFormat, PlyExportOptions, Project, ProjectTemplate, Recipe, View};
 use c3d_scene_ops::{SceneOperation, Transaction, TransactionManager};
 use c3d_scene_schema::TransformOp;
 use clap::{Parser, Subcommand};
@@ -40,6 +40,33 @@ enum Command {
         /// Number of translate replay iterations.
         #[arg(long, default_value_t = 256)]
         iterations: usize,
+    },
+    /// Build a parametric model recipe into a new or existing project.
+    Build {
+        /// Recipe JSON file.
+        #[arg(long)]
+        recipe: PathBuf,
+        /// Project output directory.
+        #[arg(long)]
+        output: PathBuf,
+        /// Project name when creating a new project.
+        #[arg(long, default_value = "create3d-project")]
+        name: String,
+    },
+    /// Render a project's meshes to a PNG on the CPU.
+    Render {
+        /// Existing project directory.
+        #[arg(long)]
+        project: PathBuf,
+        /// Output PNG file path.
+        #[arg(long)]
+        output: PathBuf,
+        /// Comma-separated views: iso, iso_back, front, back, right, left, top, bottom.
+        #[arg(long, value_delimiter = ',', default_value = "iso,front,right,top")]
+        views: Vec<String>,
+        /// Pixels per view.
+        #[arg(long, default_value_t = 512)]
+        size: u32,
     },
     /// Export mesh entities from a project to a GLB snapshot.
     ExportGltf {
@@ -152,6 +179,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             entities,
             iterations,
         } => bench_scene_replay(entities, iterations),
+        Command::Build {
+            recipe,
+            output,
+            name,
+        } => build_model(recipe, output, name),
+        Command::Render {
+            project,
+            output,
+            views,
+            size,
+        } => render(project, output, views, size),
         Command::ExportGltf { project, output } => export_gltf(project, output),
         Command::ExportUsd { project, output } => export_usd(project, output),
         Command::ExportPly {
@@ -212,6 +250,44 @@ fn create_project(
         output.display(),
         project.scene().entity_count()
     );
+    Ok(())
+}
+
+fn build_model(
+    recipe: PathBuf,
+    output: PathBuf,
+    name: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let recipe = Recipe::from_value(serde_json::from_str(&std::fs::read_to_string(recipe)?)?)?;
+    recipe.parts()?;
+    let mut project = if output.join("manifest.c3d.toml").is_file() {
+        Project::open(&output)?
+    } else {
+        Project::create(&output, name)?
+    };
+    let report = project.build_model(&mut UlidGenerator::new(), &recipe)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn render(
+    project: PathBuf,
+    output: PathBuf,
+    views: Vec<String>,
+    size: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let views = views
+        .iter()
+        .map(|name| {
+            View::parse(name)
+                .ok_or_else(|| format!("unknown view `{name}`; use {}", View::NAMES.join(", ")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    std::fs::write(
+        &output,
+        Project::open(&project)?.render_preview(&views, size)?,
+    )?;
+    println!("Rendered {} view(s) to {}", views.len(), output.display());
     Ok(())
 }
 

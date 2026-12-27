@@ -111,7 +111,8 @@ fn validate_indices(mesh: &MeshAssetData) -> Result<(), TopologyError> {
             mesh.positions[triangle[1] as usize],
             mesh.positions[triangle[2] as usize],
         );
-        if area <= f32::EPSILON {
+        // Exactly zero only: an absolute threshold would reject millimeter-scale detail.
+        if area.is_nan() || area <= 0.0 {
             return Err(TopologyError::Invalid(format!("face {face} has zero area")));
         }
     }
@@ -126,7 +127,8 @@ fn undirected_edge(a: u32, b: u32) -> (u32, u32) {
     }
 }
 
-fn triangle_area(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+fn triangle_area(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f64 {
+    let [a, b, c] = [a, b, c].map(|p| p.map(f64::from));
     let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
     let cross = [
@@ -147,6 +149,15 @@ mod tests {
         let mesh = unit_cube();
         let authoring = AuthoringMesh::from_render_mesh(mesh).expect("authoring mesh");
         authoring.validate().expect("valid topology");
+    }
+
+    #[test]
+    fn accepts_submillimeter_triangles() {
+        let mut mesh = unit_cube();
+        for position in &mut mesh.positions {
+            *position = position.map(|v| v * 1e-4);
+        }
+        AuthoringMesh::from_render_mesh(mesh).expect("small mesh is valid");
     }
 
     #[test]

@@ -27,6 +27,8 @@ cargo run -p create3d-desktop
 | `urdf-robot-scene/` | urdf-robot-scene | Preview URDF arm hierarchy |
 | `ai-editing-demo/` | ai-editing-demo | Copilot move/rename demo entity |
 
+`recipes/` holds parametric model recipes; see `docs/guides/agent-modeling-guide.md`.
+
 Create a fresh project from any template:
 
 ```bash

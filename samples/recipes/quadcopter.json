@@ -1,0 +1,121 @@
+{
+  "name": "quadcopter",
+  "parameters": {
+    "arm": 0.11,
+    "motor_r": 0.014,
+    "prop_r": "=arm * 0.58",
+    "body_w": 0.075,
+    "body_h": 0.03
+  },
+  "resolution": 160,
+  "parts": [
+    {
+      "name": "frame",
+      "color": [0.05, 0.06, 0.08],
+      "shape": {
+        "op": "difference",
+        "children": [
+          {
+            "op": "union",
+            "smooth": 0.012,
+            "children": [
+              { "op": "box", "size": ["=body_w", "=body_h", "=body_w * 1.35"], "round": 0.01 },
+              {
+                "op": "polar_array", "count": 4,
+                "child": {
+                  "op": "capsule", "radius": 0.006,
+                  "from": [0, 0, 0], "to": ["=arm * cos(45)", 0.004, "=arm * sin(45)"]
+                }
+              },
+              {
+                "op": "polar_array", "count": 4,
+                "child": {
+                  "op": "cylinder", "radius": "=motor_r + 0.003", "height": 0.014, "round": 0.002,
+                  "at": ["=arm * cos(45)", 0.004, "=arm * sin(45)"]
+                }
+              }
+            ]
+          },
+          {
+            "op": "polar_array", "count": 4,
+            "child": {
+              "op": "cylinder", "radius": "=motor_r", "height": 0.02,
+              "at": ["=arm * cos(45)", 0.013, "=arm * sin(45)"]
+            }
+          },
+          { "op": "sphere", "radius": 0.013, "at": [0, 0, "=body_w * 0.675 + 0.004"] },
+          {
+            "op": "linear_array", "count": 5, "step": [0, 0, 0.008],
+            "child": { "op": "box", "size": [0.035, 0.006, 0.0035], "at": [0, "=body_h / 2", -0.03] }
+          }
+        ]
+      }
+    },
+    {
+      "name": "motors",
+      "color": [0.55, 0.57, 0.6],
+      "shape": {
+        "op": "polar_array", "count": 4,
+        "child": {
+          "op": "union", "at": ["=arm * cos(45)", 0.014, "=arm * sin(45)"],
+          "children": [
+            { "op": "cylinder", "radius": "=motor_r - 0.001", "height": 0.021, "round": 0.0015 },
+            { "op": "cylinder", "radius": 0.003, "height": 0.012, "at": [0, 0.014, 0] }
+          ]
+        }
+      }
+    },
+    {
+      "name": "propellers",
+      "color": [0.95, 0.32, 0.05],
+      "resolution": 256,
+      "shape": {
+        "op": "polar_array", "count": 4,
+        "child": {
+          "op": "union", "smooth": 0.004,
+          "at": ["=arm * cos(45)", 0.03, "=arm * sin(45)"],
+          "children": [
+            { "op": "cylinder", "radius": 0.006, "height": 0.007, "round": 0.001 },
+            {
+              "op": "polar_array", "count": 2,
+              "child": {
+                "op": "extrude", "height": 0.0025, "rotate": [-78, 0, 0],
+                "points": [
+                  [0, -0.003], ["=prop_r * 0.35", -0.008], ["=prop_r * 0.8", -0.006], ["=prop_r", -0.001],
+                  ["=prop_r", 0.002], ["=prop_r * 0.7", 0.005], ["=prop_r * 0.3", 0.006], [0, 0.003]
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "camera",
+      "color": [0.02, 0.1, 0.35],
+      "resolution": 96,
+      "shape": {
+        "op": "difference", "at": [0, 0, "=body_w * 0.675"],
+        "children": [
+          { "op": "sphere", "radius": 0.0115 },
+          { "op": "cylinder", "radius": 0.0055, "height": 0.01, "rotate": [90, 0, 0], "at": [0, 0, 0.013] }
+        ]
+      }
+    },
+    {
+      "name": "skids",
+      "color": [0.05, 0.06, 0.08],
+      "shape": {
+        "op": "mirror", "axis": "x",
+        "child": {
+          "op": "union", "smooth": 0.004,
+          "children": [
+            { "op": "capsule", "from": [0.045, -0.045, -0.05], "to": [0.045, -0.045, 0.05], "radius": 0.0032 },
+            { "op": "capsule", "from": [0.028, -0.01, -0.025], "to": [0.045, -0.045, -0.032], "radius": 0.0028 },
+            { "op": "capsule", "from": [0.028, -0.01, 0.025], "to": [0.045, -0.045, 0.032], "radius": 0.0028 }
+          ]
+        }
+      }
+    }
+  ]
+}

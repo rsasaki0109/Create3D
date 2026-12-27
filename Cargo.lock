@@ -943,16 +943,28 @@ dependencies = [
  "c3d-import-ply",
  "c3d-import-stl",
  "c3d-mesh-authoring",
+ "c3d-render-cpu",
  "c3d-robotics-core",
  "c3d-scene-doc",
  "c3d-scene-ops",
  "c3d-scene-schema",
+ "c3d-solid",
  "c3d-urdf",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "toml",
+]
+
+[[package]]
+name = "c3d-render-cpu"
+version = "0.1.10-beta"
+dependencies = [
+ "c3d-asset-mesh",
+ "c3d-core",
+ "image",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -1018,6 +1030,17 @@ dependencies = [
  "c3d-core",
  "glam",
  "serde",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "c3d-solid"
+version = "0.1.10-beta"
+dependencies = [
+ "c3d-asset-mesh",
+ "c3d-core",
+ "serde",
+ "serde_json",
  "thiserror 2.0.18",
 ]
 
@@ -1317,6 +1340,7 @@ dependencies = [
  "c3d-scene-ops",
  "c3d-scene-schema",
  "clap",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
@@ -1352,6 +1376,20 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "winit",
+]
+
+[[package]]
+name = "create3d-mcp"
+version = "0.1.10-beta"
+dependencies = [
+ "base64 0.22.1",
+ "c3d-core",
+ "c3d-project",
+ "c3d-scene-ops",
+ "c3d-scene-schema",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

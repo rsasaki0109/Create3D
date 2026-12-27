@@ -26,6 +26,20 @@ cargo run -p xtask -- samples   # regenerate sample projects
 cargo run -p xtask -- bench     # scene replay benchmark
 ```
 
+## Model with an AI agent
+
+`create3d-mcp` gives AI agents a full modeling loop with no Blender, GPU, or display: write a
+parametric recipe, get measurements and a rendered image back, adjust, export GLB/USD.
+
+```bash
+cargo build --release -p create3d-mcp
+claude mcp add create3d -- "$PWD/target/release/create3d-mcp"
+```
+
+![Quadcopter modeled from a JSON recipe](docs/assets/quadcopter-recipe.png)
+
+See the [agent modeling guide](docs/guides/agent-modeling-guide.md).
+
 ## Desktop editor
 
 ```bash
@@ -148,6 +162,8 @@ project.c3d/
   assets/
     index.c3dassetdb
     blobs/<hash-prefix>/<content-hash>
+  models/
+    <name>.c3dmodel.json    # parametric recipe source
   thumbnails/
     <mesh-asset-id>.png
 ```
@@ -169,6 +185,7 @@ Create3D/
 ├── apps/
 │   ├── create3d-desktop/    # winit + egui editor shell
 │   ├── create3d-cli/        # import and project commands
+│   ├── create3d-mcp/        # MCP server for AI agents (stdio)
 │   ├── create3d-ros2-bridge/ # TCP JSONL sidecar for robotics IPC
 │   └── create3d-sync-server/ # TCP sync server prototype
 ├── asset/
@@ -181,6 +198,7 @@ Create3D/
 │   ├── c3d-asset-gsplat/   # Gaussian splat metadata + chunk payloads + residency
 │   ├── c3d-import-ply/     # ASCII + binary PLY import + spatial chunking
 │   ├── c3d-import-gsplat/  # ASCII 3DGS PLY import + spatial chunking
+│   ├── c3d-solid/          # parametric recipes, SDF booleans, manifold meshing
 │   ├── c3d-mesh-authoring/ # primitives, topology validation, thumbnails
 │   ├── c3d-import-gltf/    # glTF/GLB importer
 │   ├── c3d-import-stl/     # STL mesh importer
@@ -190,6 +208,7 @@ Create3D/
 │   ├── c3d-core/            # IDs, errors, math, logging, versioning
 │   └── c3d-ecs/             # Bevy ECS runtime projection from SceneDB
 ├── renderer/
+│   ├── c3d-render-cpu/      # GPU-free PNG previews
 │   ├── c3d-rhi/             # backend-agnostic GPU traits
 │   └── c3d-rhi-wgpu/        # wgpu backend implementation
 ├── editor/

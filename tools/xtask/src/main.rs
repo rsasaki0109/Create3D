@@ -170,6 +170,7 @@ fn run_package(workspace_root: &Path) -> io::Result<std::process::ExitStatus> {
     let apps = [
         "create3d-desktop",
         "create3d-cli",
+        "create3d-mcp",
         "create3d-sync-server",
         "create3d-ros2-bridge",
     ];

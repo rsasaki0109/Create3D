@@ -1,0 +1,407 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use c3d_asset_material::{MaterialAsset, MaterialAssetData, MaterialGraphData};
+use c3d_asset_mesh::MeshAsset;
+use c3d_core::math::Mat4;
+use c3d_core::{AssetId, EntityId, UlidGenerator};
+use c3d_render_cpu::{render_png, Instance, View};
+use c3d_scene_ops::{apply_operations, SceneOperation};
+use c3d_scene_schema::{MaterialBinding, MeshRef, Name, Transform};
+use c3d_solid::{build_recipe, BuiltPart, PartReport, Recipe};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ProjectError, ProjectResult};
+use crate::Project;
+
+/// Result of building a parametric model.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelBuildReport {
+    /// Model name.
+    pub model: String,
+    /// Entity that groups the parts; move this to move the model.
+    pub root: EntityId,
+    /// Per-part measurements, in part-local coordinates.
+    pub parts: Vec<ModelPartReport>,
+}
+
+/// Result of building one part.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelPartReport {
+    /// Part name.
+    pub name: String,
+    /// Scene entity holding the part.
+    pub entity_id: EntityId,
+    /// Measurements and warnings.
+    #[serde(flatten)]
+    pub report: PartReport,
+}
+
+/// Saved source of a model: the recipe plus the entities it owns.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModelDocument {
+    version: u32,
+    recipe: Recipe,
+    root: EntityId,
+    parts: BTreeMap<String, EntityId>,
+}
+
+impl Project {
+    /// Build a recipe into the scene and save its source under `models/`.
+    ///
+    /// A model with the same name is updated in place: entity ids and any
+    /// transforms set since the last build survive. Nothing changes on error.
+    pub fn build_model(
+        &mut self,
+        ids: &mut UlidGenerator,
+        recipe: &Recipe,
+    ) -> ProjectResult<ModelBuildReport> {
+        let path = self.model_path(&recipe.name)?;
+        let previous = if path.is_file() {
+            Some(self.model_document(&recipe.name)?)
+        } else {
+            None
+        };
+        let built = build_recipe(recipe).map_err(|err| ProjectError::Recipe(err.to_string()))?;
+
+        let mut operations = Vec::new();
+        let root = previous
+            .as_ref()
+            .map(|doc| doc.root)
+            .filter(|id| self.scene().contains(*id))
+            .unwrap_or_else(|| {
+                let id = ids.next_entity_id();
+                operations.push(create(id, None, &recipe.name, None));
+                id
+            });
+        let old_parts = previous.map(|doc| doc.parts).unwrap_or_default();
+        let mut parts = BTreeMap::new();
+        let mut reports = Vec::new();
+        for part in &built {
+            let existing = old_parts
+                .get(&part.name)
+                .copied()
+                .filter(|id| self.scene().contains(*id));
+            let assets = existing.and_then(|id| {
+                let entity = self.scene().get(id)?;
+                Some((
+                    entity.mesh_ref.as_ref()?.asset_id,
+                    entity.material_binding.as_ref()?.material_id,
+                ))
+            });
+            let (mesh_id, material_id) = self.store_part(ids, &recipe.name, part, assets)?;
+            let entity_id = match existing {
+                Some(entity_id) => {
+                    if assets.is_none() {
+                        operations.push(SceneOperation::SetMeshRef {
+                            entity_id,
+                            mesh_ref: MeshRef::new(mesh_id),
+                        });
+                        operations.push(SceneOperation::SetMaterialBinding {
+                            entity_id,
+                            material_binding: MaterialBinding::new(material_id),
+                        });
+                    }
+                    entity_id
+                }
+                None => {
+                    let id = ids.next_entity_id();
+                    let refs = Some((mesh_id, material_id));
+                    operations.push(create(id, Some(root), &part.name, refs));
+                    id
+                }
+            };
+            parts.insert(part.name.clone(), entity_id);
+            reports.push(ModelPartReport {
+                name: part.name.clone(),
+                entity_id,
+                report: part.report.clone(),
+            });
+        }
+        for (name, id) in &old_parts {
+            if !parts.contains_key(name) {
+                operations.extend(self.delete_operations(*id));
+            }
+        }
+        apply_operations(self.scene_mut(), &operations)?;
+
+        let document = ModelDocument {
+            version: 1,
+            recipe: recipe.clone(),
+            root,
+            parts,
+        };
+        let json = serde_json::to_string_pretty(&document)
+            .map_err(|err| ProjectError::Recipe(err.to_string()))?;
+        fs::create_dir_all(self.root().join("models"))?;
+        fs::write(path, json)?;
+        self.save()?;
+        Ok(ModelBuildReport {
+            model: recipe.name.clone(),
+            root,
+            parts: reports,
+        })
+    }
+
+    /// Load the recipe a model was built from.
+    pub fn model_recipe(&self, name: &str) -> ProjectResult<Recipe> {
+        Ok(self.model_document(name)?.recipe)
+    }
+
+    /// Names of the models stored in the project.
+    pub fn model_names(&self) -> ProjectResult<Vec<String>> {
+        let dir = self.root().join("models");
+        let mut names = Vec::new();
+        if dir.is_dir() {
+            for entry in fs::read_dir(dir)? {
+                let file = entry?.file_name().to_string_lossy().into_owned();
+                if let Some(name) = file.strip_suffix(".c3dmodel.json") {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Delete an entity together with everything below it.
+    pub fn delete_entity_tree(&mut self, entity_id: EntityId) -> ProjectResult<usize> {
+        let operations = self.delete_operations(entity_id);
+        if operations.is_empty() {
+            return Err(c3d_scene_doc::SceneError::EntityNotFound(entity_id).into());
+        }
+        apply_operations(self.scene_mut(), &operations)?;
+        Ok(operations.len())
+    }
+
+    /// Render the mesh entities of the scene to a PNG without a GPU.
+    pub fn render_preview(&self, views: &[View], size: u32) -> ProjectResult<Vec<u8>> {
+        let mut instances = Vec::new();
+        for entity in self.scene().entities() {
+            let Some(mesh_ref) = &entity.mesh_ref else {
+                continue;
+            };
+            let color = match &entity.material_binding {
+                Some(binding) => {
+                    let material = self
+                        .material_asset(binding.material_id)?
+                        .resolved()
+                        .map_err(|err| ProjectError::Material(err.to_string()))?;
+                    let [r, g, b, _] = material.base_color;
+                    [r, g, b]
+                }
+                None => [0.7; 3],
+            };
+            instances.push(Instance {
+                mesh: self.mesh_asset(mesh_ref.asset_id)?,
+                transform: self.world_matrix(entity.id),
+                color,
+            });
+        }
+        render_png(&instances, views, size).map_err(|err| ProjectError::Render(err.to_string()))
+    }
+
+    fn world_matrix(&self, entity_id: EntityId) -> Mat4 {
+        let mut matrix = Mat4::IDENTITY;
+        let mut next = Some(entity_id);
+        while let Some(entity) = next.and_then(|id| self.scene().get(id)) {
+            let t = entity.transform;
+            matrix =
+                Mat4::from_scale_rotation_translation(t.scale, t.rotation, t.translation) * matrix;
+            next = entity.parent;
+        }
+        matrix
+    }
+
+    fn store_part(
+        &mut self,
+        ids: &mut UlidGenerator,
+        model: &str,
+        part: &BuiltPart,
+        existing: Option<(AssetId, AssetId)>,
+    ) -> ProjectResult<(AssetId, AssetId)> {
+        let material = MaterialAssetData {
+            version: 1,
+            base_color: part.color,
+            base_color_texture: None,
+            graph: Some(MaterialGraphData::from_base_color(part.color)),
+        };
+        if let Some((mesh_id, material_id)) = existing {
+            let bytes =
+                MeshAsset::encode(&part.mesh).map_err(|err| ProjectError::Mesh(err.to_string()))?;
+            self.assets_mut().replace_blob(mesh_id, &bytes)?;
+            let bytes = MaterialAsset::encode(&material)
+                .map_err(|err| ProjectError::Material(err.to_string()))?;
+            self.assets_mut().replace_blob(material_id, &bytes)?;
+            return Ok((mesh_id, material_id));
+        }
+        let label = format!("{model}/{}", part.name);
+        let mesh_id = self.store_mesh(ids, format!("{label}-mesh"), part.mesh.clone())?;
+        let material_id = self.store_material(ids, format!("{label}-material"), material)?;
+        Ok((mesh_id, material_id))
+    }
+
+    /// Children first, as the scene refuses to orphan entities.
+    fn delete_operations(&self, entity_id: EntityId) -> Vec<SceneOperation> {
+        let Some(entity) = self.scene().get(entity_id) else {
+            return Vec::new();
+        };
+        let mut operations: Vec<_> = entity
+            .children
+            .iter()
+            .flat_map(|child| self.delete_operations(*child))
+            .collect();
+        operations.push(SceneOperation::DeleteEntity {
+            snapshot: entity.snapshot(),
+        });
+        operations
+    }
+
+    fn model_document(&self, name: &str) -> ProjectResult<ModelDocument> {
+        let path = self.model_path(name)?;
+        if !path.is_file() {
+            return Err(ProjectError::Recipe(format!(
+                "no model named `{name}`; models in this project: [{}]",
+                self.model_names()?.join(", ")
+            )));
+        }
+        serde_json::from_str(&fs::read_to_string(&path)?)
+            .map_err(|err| ProjectError::Recipe(format!("{}: {err}", path.display())))
+    }
+
+    /// Model names become file names, so only portable ones are accepted.
+    fn model_path(&self, name: &str) -> ProjectResult<PathBuf> {
+        let valid = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valid {
+            return Err(ProjectError::Recipe(format!(
+                "model name `{name}` must be 1-64 letters, digits, `-` or `_`"
+            )));
+        }
+        Ok(self
+            .root()
+            .join("models")
+            .join(format!("{name}.c3dmodel.json")))
+    }
+}
+
+fn create(
+    entity_id: EntityId,
+    parent: Option<EntityId>,
+    name: &str,
+    assets: Option<(AssetId, AssetId)>,
+) -> SceneOperation {
+    SceneOperation::CreateEntity {
+        entity_id,
+        parent,
+        name: Some(Name::new(name)),
+        transform: Transform::IDENTITY,
+        mesh_ref: assets.map(|(mesh, _)| MeshRef::new(mesh)),
+        material_binding: assets.map(|(_, material)| MaterialBinding::new(material)),
+        point_cloud_ref: None,
+        gaussian_splat_ref: None,
+        robot_root: None,
+        robot_link: None,
+        robot_joint: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use c3d_core::math::Vec3;
+    use serde_json::json;
+
+    fn recipe(width: f64, parts: &[&str]) -> Recipe {
+        let parts: Vec<_> = parts
+            .iter()
+            .map(|name| {
+                json!({ "name": name, "resolution": 16,
+                    "shape": { "op": "box", "size": ["=width", 0.1, 0.1] } })
+            })
+            .collect();
+        Recipe::from_value(json!({
+            "name": "beam", "parameters": { "width": width }, "parts": parts
+        }))
+        .expect("recipe")
+    }
+
+    #[test]
+    fn rebuilding_updates_in_place_and_keeps_edits() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        let first = project
+            .build_model(&mut ids, &recipe(1.0, &["a", "b"]))
+            .expect("build");
+        let (a, b) = (first.parts[0].entity_id, first.parts[1].entity_id);
+        let moved = Transform {
+            translation: Vec3::new(0.0, 3.0, 0.0),
+            ..Transform::IDENTITY
+        };
+        project.scene_mut().set_transform(a, moved).expect("move");
+        project.save().expect("save");
+
+        let mut project = Project::open(temp.path()).expect("reopen");
+        let second = project
+            .build_model(&mut ids, &recipe(2.0, &["a", "c"]))
+            .expect("rebuild");
+        assert_eq!(second.root, first.root);
+        assert_eq!(second.parts[0].entity_id, a);
+        let entity = project.scene().get(a).expect("kept");
+        assert_eq!(entity.transform, moved);
+        assert!(!project.scene().contains(b), "dropped part is removed");
+        assert_eq!(project.scene().entity_count(), 3);
+        let mesh = project
+            .mesh_asset(entity.mesh_ref.as_ref().expect("mesh").asset_id)
+            .expect("mesh");
+        let (min, max) = mesh.local_bounds().expect("bounds");
+        assert!((max[0] - min[0] - 2.0).abs() < 1e-5);
+        assert_eq!(project.model_names().expect("names"), ["beam"]);
+    }
+
+    #[test]
+    fn failed_builds_change_nothing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        project
+            .build_model(&mut ids, &recipe(1.0, &["a"]))
+            .expect("build");
+        let before = project.scene().clone();
+        project
+            .build_model(&mut ids, &recipe(-1.0, &["a", "b"]))
+            .expect_err("negative size");
+        assert_eq!(*project.scene(), before);
+        let saved = project.model_recipe("beam").expect("recipe");
+        assert_eq!(saved, recipe(1.0, &["a"]));
+    }
+
+    #[test]
+    fn model_names_cannot_escape_the_project() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let project = Project::create(temp.path(), "t").expect("project");
+        assert!(project.model_recipe("../manifest").is_err());
+    }
+
+    #[test]
+    fn deleting_a_model_root_removes_its_parts() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        let built = project
+            .build_model(&mut ids, &recipe(1.0, &["a", "b"]))
+            .expect("build");
+        assert_eq!(project.delete_entity_tree(built.root).expect("delete"), 3);
+        assert_eq!(project.scene().entity_count(), 0);
+        // The recipe is still there, so the model can come back.
+        project
+            .build_model(&mut ids, &recipe(1.0, &["a", "b"]))
+            .expect("rebuild");
+        assert_eq!(project.scene().entity_count(), 3);
+    }
+}
