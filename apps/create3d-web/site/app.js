@@ -1,3 +1,5 @@
+import { pack, unpack } from "./link.js";
+
 const SAMPLES = { radio: "Radio", walker: "Walker", stacker: "Stacker", quadcopter: "Quadcopter", arm: "Arm", "bored-cube": "Bored cube" };
 const SIZE = 512;
 const LIGHT_PATHS = 128;
@@ -120,6 +122,8 @@ async function expose(of) {
 // Model ------------------------------------------------------------------------
 
 let wanted = null;
+/** Where in the animation the next model starts, if a link says so. */
+let startTime = null;
 
 /** Build the recipe in the text field. `rough` is quicker, for moving sliders. */
 async function build(rough = false) {
@@ -155,7 +159,12 @@ async function buildOnce(rough) {
   const { answer, files } = await lead.send({ request: { do: "build", recipe }, takeFiles: true });
   $("problem").hidden = true;
   const clip = answer.animations[0] ?? null;
-  if (clip?.name !== state.clip?.name) state.time = 0;
+  if (startTime !== null || clip?.name !== state.clip?.name) {
+    const time = clip ? Math.max(0, Math.min(startTime ?? 0, clip.duration * 0.9999)) : 0;
+    state.time = time;
+    $("time").value = clip ? time / clip.duration : 0;
+    startTime = null;
+  }
   state.clip = clip;
   state.name = recipe.name;
   $("play").hidden = $("time").hidden = !clip;
@@ -226,14 +235,37 @@ function makeSliders() {
   }));
 }
 
-async function openSample(name) {
+function markSample(name) {
   for (const button of $("samples").children) button.ariaPressed = String(button.dataset.name === name);
-  const response = await fetch(`recipes/${name}.json`);
-  if (!response.ok) throw new Error(`The sample could not be loaded (${response.status})`);
-  $("recipe").value = await response.text();
+}
+
+async function openRecipe(text) {
+  $("recipe").value = text;
   $("recipe").scrollTop = 0;
   makeSliders();
   await build();
+}
+
+async function openSample(name) {
+  // The address would otherwise still name another model.
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+  markSample(name);
+  const response = await fetch(`recipes/${name}.json`);
+  if (!response.ok) throw new Error(`The sample could not be loaded (${response.status})`);
+  await openRecipe(await response.text());
+}
+
+/** Open the model in the page's address. Returns false if there is none. */
+async function openLink() {
+  const shared = await unpack(location.hash);
+  if (!shared) return false;
+  markSample(null);
+  state.playing = false;
+  state.azimuth = shared.azimuth % 360;
+  state.elevation = limitElevation(shared.elevation);
+  startTime = shared.time;
+  await openRecipe(shared.recipe);
+  return true;
 }
 
 // Input ------------------------------------------------------------------------
@@ -261,8 +293,12 @@ $("canvas").addEventListener("keydown", (event) => {
 
 function turn(azimuth, elevation) {
   state.azimuth = (state.azimuth + azimuth) % 360;
-  state.elevation = Math.max(-20, Math.min(85, state.elevation + elevation));
+  state.elevation = limitElevation(state.elevation + elevation);
   refresh();
+}
+
+function limitElevation(degrees) {
+  return Math.max(-20, Math.min(85, degrees));
 }
 
 $("play").addEventListener("click", () => {
@@ -317,6 +353,29 @@ for (const format of ["glb", "usda"]) {
   });
 }
 
+let restore = 0;
+$("share").addEventListener("click", async () => {
+  const { azimuth, elevation, time } = state;
+  const round = (value) => Number(value.toFixed(3));
+  const view = { azimuth: round(azimuth), elevation: round(elevation), time: round(time) };
+  try {
+    history.replaceState(null, "", await pack({ recipe: $("recipe").value, ...view }));
+  } catch (error) {
+    fail(error);
+    return;
+  }
+  let told = "Link copied";
+  try {
+    await navigator.clipboard.writeText(location.href);
+  } catch {
+    told = "Copy it from the address bar";
+  }
+  $("share").textContent = told;
+  clearTimeout(restore);
+  restore = setTimeout(() => { $("share").textContent = "Copy link"; }, 2500);
+});
+addEventListener("hashchange", () => openLink().catch(fail));
+
 // Start ------------------------------------------------------------------------
 
 $("samples").append(...Object.entries(SAMPLES).map(([name, title]) => {
@@ -329,7 +388,15 @@ $("samples").append(...Object.entries(SAMPLES).map(([name, title]) => {
 try {
   const module = await WebAssembly.compileStreaming(fetch("create3d.wasm"));
   await Promise.all(helpers.map((helper) => helper.send({ load: module })));
-  await openSample("radio");
+  let opened = false;
+  try {
+    opened = await openLink();
+  } catch (error) {
+    await openSample("radio");
+    fail(error);
+    opened = true;
+  }
+  if (!opened) await openSample("radio");
 } catch (error) {
   fail(error);
   say("Could not start");
