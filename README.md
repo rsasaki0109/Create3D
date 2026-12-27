@@ -44,6 +44,7 @@ See the [agent modeling guide](docs/guides/agent-modeling-guide.md). Pictures ca
 
 [rsasaki0109.github.io/Create3D](https://rsasaki0109.github.io/Create3D/) runs the modeler and renderer
 as WebAssembly: change a recipe, turn the model, play its animation, trace light, save GLB or USD.
+"Copy link" puts the model and the view into the address, so a link is all it takes to share them.
 Nothing is uploaded. To build the page into `target/web`:
 
 ```bash

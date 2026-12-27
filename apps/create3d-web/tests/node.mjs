@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { Create3D } from "../site/create3d.js";
+import { pack, unpack } from "../site/link.js";
 
 const [wasm, recipes] = process.argv.slice(2);
 const module = await WebAssembly.compile(readFileSync(wasm));
@@ -43,4 +44,17 @@ for (const file of readdirSync(recipes)) {
   console.log(`${file}: ${times.join(", ")}, GLB ${glb.length} bytes`);
 }
 assert.throws(() => builder.call({ do: "build", recipe: { name: "x", parts: [] } }));
+
+// Links bring back exactly what was shared, and damaged ones are refused.
+for (const file of readdirSync(recipes)) {
+  const shared = { recipe: readFileSync(`${recipes}/${file}`, "utf8") + "日本語", azimuth: -12.5, elevation: 30, time: 0.25 };
+  const hash = await pack(shared);
+  assert.match(hash, /^#m=[\w-]+$/);
+  assert.deepEqual(await unpack(hash), shared);
+  await assert.rejects(unpack(hash.slice(0, hash.length / 2)), /cut off/);
+}
+assert.equal(await unpack(""), null);
+await assert.rejects(unpack("#m=%%%"), /cut off/);
+const huge = await pack({ recipe: " ".repeat(5_000_000), azimuth: 0, elevation: 0, time: 0 });
+await assert.rejects(unpack(huge), /cannot be read/);
 console.log("ok");
