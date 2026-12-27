@@ -7,10 +7,12 @@
 #![warn(missing_docs)]
 
 mod bake;
+mod hold;
 mod motion;
 mod reach;
 
 pub use bake::{bake, Channel, NodeAnimation, Values};
+pub use hold::{check_holds, Held, Hold};
 pub use motion::{Motion, Wave};
 pub use reach::{solve, Aim, Goal, Link, LinkJoint, Reach, Stride};
 
@@ -42,6 +44,9 @@ pub struct Clip<T = EntityId> {
     pub duration: f64,
     /// At most one track per joint.
     pub tracks: Vec<Track<T>>,
+    /// What is picked up and put down.
+    #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<Hold<T>>,
 }
 
 /// Value of one joint over time.

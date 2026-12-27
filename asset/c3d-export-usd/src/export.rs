@@ -77,7 +77,7 @@ pub fn export_scene_usda(
         channels: animation
             .iter()
             .flat_map(|animation| &animation.channels)
-            .map(|channel| (channel.entity, channel))
+            .map(|channel| ((channel.entity, turns(channel)), channel))
             .collect(),
         texture_paths: &mut texture_paths,
         names: &mut names,
@@ -180,7 +180,7 @@ fn export_entity_tree(
     let (translation, rotation, scale) = transform_to_trs(entity.transform);
 
     let mut block = format!("{pad}def Xform \"{prim_name}\"\n{pad}{{\n");
-    let channel = ctx.channels.get(&entity_id).copied();
+    let channel = |turns: bool| ctx.channels.get(&(entity_id, turns)).copied();
     let samples = |values: Vec<String>, channel: &Channel| time_samples(channel, values, &inner);
     let translate = |v: Vec3| {
         let [x, y, z] = v.to_array().map(|v| fmt_f64(f64::from(v)));
@@ -190,7 +190,7 @@ fn export_entity_tree(
         let [w, x, y, z] = [q.w, q.x, q.y, q.z].map(fmt_f32);
         format!("({w}, {x}, {y}, {z})")
     };
-    block.push_str(&match channel {
+    block.push_str(&match channel(false) {
         Some(
             c @ Channel {
                 values: Values::Translation(values),
@@ -205,7 +205,7 @@ fn export_entity_tree(
             translate(translation)
         ),
     });
-    block.push_str(&match channel {
+    block.push_str(&match channel(true) {
         Some(
             c @ Channel {
                 values: Values::Rotation(values),
@@ -240,6 +240,10 @@ fn export_entity_tree(
     Ok(Some(block))
 }
 
+fn turns(channel: &Channel) -> bool {
+    matches!(channel.values, Values::Rotation(_))
+}
+
 /// USD samples of a channel; steps get an extra sample right before each jump.
 fn time_samples(channel: &Channel, values: Vec<String>, pad: &str) -> String {
     let mut text = String::from("{\n");
@@ -262,7 +266,8 @@ struct ExportContext<'a> {
     material_loader: &'a dyn Fn(AssetId) -> Result<MaterialAssetData, ExportError>,
     texture_loader: &'a dyn Fn(AssetId) -> Result<TextureExportData, ExportError>,
     output: &'a Path,
-    channels: HashMap<EntityId, &'a Channel>,
+    /// By entity, and whether they turn or move it.
+    channels: HashMap<(EntityId, bool), &'a Channel>,
     texture_paths: &'a mut HashMap<AssetId, String>,
     names: &'a mut NameRegistry,
     stats: &'a mut ExportStats,

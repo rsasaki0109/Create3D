@@ -42,7 +42,8 @@ pub enum Values {
     Rotation(Vec<Quat>),
 }
 
-/// Turn joint values into transforms. Tracks for which `joint` knows nothing are skipped.
+/// Turn joint values into transforms. Held things are left out: where they are
+/// depends on the whole scene. Tracks for which `joint` knows nothing are skipped.
 pub fn bake<'a>(clip: &Clip, joint: impl Fn(EntityId) -> Option<&'a RobotJoint>) -> NodeAnimation {
     let channels = clip.tracks.iter().filter_map(|track| {
         let mut joint = joint(track.target)?.clone();
@@ -117,6 +118,7 @@ mod tests {
                 interpolation,
                 keys: keys.to_vec(),
             }],
+            holds: Vec::new(),
         };
         bake(&clip, |_| Some(&joint)).channels.remove(0)
     }

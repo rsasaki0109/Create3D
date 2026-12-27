@@ -47,6 +47,9 @@ pub struct InterferenceReport {
     /// How far each joint can move alone, when no animation was given.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub joint_ranges: Vec<RangeReport>,
+    /// How closely things are held and put down, when an animation does that.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub grips: Vec<GripReport>,
     /// Parts that overlap with every joint at 0. Usual where parts are attached.
     pub overlaps_at_rest: Vec<Overlap>,
     /// Entities left out because their mesh encloses no volume.
@@ -97,6 +100,23 @@ pub struct RangeReport {
     pub checked: [f64; 2],
     /// Part of the checked values around 0 without collision.
     pub free: [f64; 2],
+}
+
+/// Fit of one grip.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GripReport {
+    /// What is held.
+    pub part: String,
+    /// What holds it.
+    pub by: String,
+    /// Start and end in seconds.
+    pub from_to: [f64; 2],
+    /// Distance to the holder, or to what it carries, when taken. Should be about 0.
+    pub gap_when_taken: Option<f64>,
+    /// Distance to the closest other part when let go. If not about 0, it is left
+    /// floating. Absent if held to the end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap_when_left: Option<f64>,
 }
 
 /// Two parts that overlap.
@@ -168,6 +188,7 @@ impl Project {
             note: None,
             collisions: Vec::new(),
             joint_ranges: Vec::new(),
+            grips: Vec::new(),
             overlaps_at_rest: overlaps(&bodies, &pairs, tolerance),
             skipped,
             diagonal,
@@ -183,6 +204,7 @@ impl Project {
                     turn.to_degrees()
                 ));
             }
+            report.grips = self.grips(&bodies, clip)?;
             report.time_step = Some(clip.duration / steps as f64);
             let times: Vec<f64> = (0..=steps)
                 .map(|i| clip.duration * (i as f64 / steps as f64))
@@ -314,6 +336,61 @@ impl Project {
         Ok((bodies, skipped))
     }
 
+    fn grips(&self, bodies: &[Body], clip: &Clip) -> ProjectResult<Vec<GripReport>> {
+        // Whatever sits on or is held by something goes along with it.
+        let carries = |carrier: EntityId, body: &Body, time: f64| {
+            let mut next = Some(body.entity);
+            while let Some(id) = next {
+                if id == carrier {
+                    return true;
+                }
+                let holding = clip
+                    .holds
+                    .iter()
+                    .find(|hold| hold.target == id && (hold.from..=hold.to).contains(&time));
+                next = match holding {
+                    Some(hold) => Some(hold.by),
+                    None => self.scene().get(id).and_then(|entity| entity.parent),
+                };
+            }
+            false
+        };
+        let mut holds: Vec<_> = clip.holds.iter().collect();
+        holds.sort_by(|a, b| a.from.total_cmp(&b.from));
+        let mut grips = Vec::new();
+        for hold in holds {
+            let gap = |time: f64, near: &dyn Fn(&Body) -> bool| -> ProjectResult<Option<f64>> {
+                let motion = motions(bodies, &self.posed_scene(clip, time)?);
+                let mut closest: Option<f64> = None;
+                for (a, held) in bodies.iter().enumerate() {
+                    for (b, other) in bodies.iter().enumerate() {
+                        if carries(hold.target, held, time)
+                            && !carries(hold.target, other, time)
+                            && near(other)
+                        {
+                            let gap = distance(held, other, motion[a], motion[b]);
+                            closest = Some(closest.map_or(gap, |closest| closest.min(gap)));
+                        }
+                    }
+                }
+                Ok(closest)
+            };
+            let left = hold.to < clip.duration - 1e-6;
+            grips.push(GripReport {
+                part: self.label(hold.target),
+                by: self.label(hold.by),
+                from_to: [hold.from, hold.to],
+                gap_when_taken: gap(hold.from, &|body| carries(hold.by, body, hold.from))?,
+                gap_when_left: if left {
+                    gap(hold.to, &|body| !carries(hold.by, body, hold.to))?
+                } else {
+                    None
+                },
+            });
+        }
+        Ok(grips)
+    }
+
     fn describe(
         &self,
         bodies: &[Body],
@@ -328,7 +405,11 @@ impl Project {
                 if entity.id == target {
                     return true;
                 }
-                next = entity.parent;
+                let holding = clip
+                    .holds
+                    .iter()
+                    .find(|hold| hold.target == entity.id && (hold.from..=hold.to).contains(&time));
+                next = holding.map_or(entity.parent, |hold| Some(hold.by));
             }
             false
         };
@@ -356,6 +437,33 @@ impl Project {
     }
 }
 
+/// Motion of each body since the rest pose.
+fn motions(bodies: &[Body], scene: &SceneDoc) -> Vec<DMat4> {
+    let motion = |body: &Body| {
+        let world: Mat4 = world_matrix(scene, body.entity);
+        world.as_dmat4() * body.rest.inverse()
+    };
+    bodies.iter().map(motion).collect()
+}
+
+/// Gap between two bodies, 0 if they touch or overlap.
+fn distance(a: &Body, b: &Body, move_a: DMat4, move_b: DMat4) -> f64 {
+    let one_way = |a: &Body, b: &Body, a_in_b: DMat4| {
+        let points = a.points.iter().map(|p| a_in_b.transform_point3(*p));
+        points
+            .map(|p| {
+                if b.field.contains(p) {
+                    0.0
+                } else {
+                    b.field.unsigned(p)
+                }
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let a_in_b = move_b.inverse() * move_a;
+    one_way(a, b, a_in_b).min(one_way(b, a, a_in_b.inverse()))
+}
+
 /// Hits of every pair at every pose. Pairs that never collide are left out.
 fn collide(
     bodies: &[Body],
@@ -363,19 +471,7 @@ fn collide(
     scenes: &[SceneDoc],
     tolerance: f64,
 ) -> Vec<((usize, usize), Vec<Hit>)> {
-    // Motion of each body since the rest pose.
-    let motions: Vec<Vec<DMat4>> = scenes
-        .iter()
-        .map(|scene| {
-            bodies
-                .iter()
-                .map(|body| {
-                    let world: Mat4 = world_matrix(scene, body.entity);
-                    world.as_dmat4() * body.rest.inverse()
-                })
-                .collect()
-        })
-        .collect();
+    let motions: Vec<Vec<DMat4>> = scenes.iter().map(|scene| motions(bodies, scene)).collect();
     // Work is split finely by moment, as some pairs cost far more than others.
     let per_scene = parallel_map(&motions, |motion| {
         pairs
@@ -545,6 +641,7 @@ fn through(target: EntityId, [low, high]: [f64; 2]) -> Clip {
             interpolation: Interpolation::Linear,
             keys: vec![[0.0, low], [1.0, high]],
         }],
+        holds: Vec::new(),
     }
 }
 
@@ -695,5 +792,101 @@ mod tests {
         assert_eq!(report.collisions.len(), 1);
         assert_eq!(report.collisions[0].parts, ["arm", "post"]);
         assert_eq!(report.note, None);
+    }
+
+    #[test]
+    fn carried_parts_follow_exactly_and_loose_grips_show() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut project = Project::create(temp.path().join("p"), "t").expect("project");
+        let mut build = |cup_at: f64, holds: Value| {
+            let recipe = Recipe::from_value(json!({ "name": "m", "resolution": 16, "parts": [
+                { "name": "arm", "joint": { "type": "revolute", "axis": "z", "at": [0.5, 0, 0] },
+                  "shape": { "op": "box", "size": [1, 0.1, 0.1], "at": [1, 0, 0] } },
+                { "name": "tray", "shape": { "op": "box", "size": [0.4, 0.4, 0.4], "at": [cup_at, 0, 0] } },
+                { "name": "cup", "shape": { "op": "box", "size": [0.2, 0.2, 0.2], "at": [cup_at, 0.3, 0] } }
+              ], "animations": [{ "name": "go", "duration": 4, "tracks": [
+                { "part": "arm", "keys": [[0, 0], [1, 0], [2, 90], [3, 90], [4, 0]], "ease": "linear" },
+                { "part": "tray", "held": holds },
+                { "part": "cup", "held": [{ "by": "tray", "from": 0 }] }] }] }))
+            .expect("recipe");
+            project
+                .build_model(&mut UlidGenerator::new(), &recipe)
+                .expect("build");
+            let clip = project.animations().expect("clips").pop().expect("clip");
+            let report = project
+                .check_interference(Some(&clip), None)
+                .expect("check");
+            let place = |name: &str, time: f64| {
+                let id = project.link_entity(name).expect("part");
+                let scene = project.posed_scene(&clip, time).expect("pose");
+                world_matrix(&scene, id)
+            };
+            let places = [0.5, 1.5, 2.5, 4.0].map(|t| {
+                // Parts without a joint have their origin at the model's.
+                place("cup", t).transform_point3(c3d_core::math::Vec3::new(cup_at as f32, 0.3, 0.0))
+            });
+            // Exported keys must describe the same motion.
+            let baked = project.bake_clip(&clip);
+            let id = project.link_entity("cup").expect("cup");
+            let worst = baked
+                .channels
+                .iter()
+                .filter(|channel| channel.entity == id)
+                .filter_map(|channel| match &channel.values {
+                    c3d_animation::Values::Translation(values) => Some((&channel.times, values)),
+                    _ => None,
+                })
+                .flat_map(|(times, values)| {
+                    (0..=333).map(move |i| {
+                        let t = i as f32 * 4.0 / 333.0;
+                        let next = times.partition_point(|k| *k <= t).clamp(1, times.len() - 1);
+                        let s = (t - times[next - 1]) / (times[next] - times[next - 1]);
+                        (t, values[next - 1].lerp(values[next], s))
+                    })
+                })
+                .map(|(t, value)| {
+                    let origin = place("cup", f64::from(t)).w_axis.truncate();
+                    origin.distance(value)
+                })
+                .fold(0.0, f32::max);
+            assert!(worst < 1e-3, "{worst}");
+            (places, report)
+        };
+        let grip = json!([{ "by": "arm", "from": 1, "to": 2.5 }]);
+        let (places, report) = build(1.7, grip.clone());
+        // The cup on the tray starts 1.2 beside the pivot and 0.3 above it.
+        let expected = [[1.7, 0.3], [0.0, 0.0], [0.2, 1.2], [0.2, 1.2]];
+        for (i, cup) in places.iter().enumerate() {
+            let expected = if i == 1 {
+                // Half-way, turned by 45 degrees.
+                let half = 0.5f32.sqrt();
+                [0.5 + (1.2 - 0.3) * half, (1.2 + 0.3) * half]
+            } else {
+                expected[i]
+            };
+            assert!((cup.x - expected[0]).abs() < 1e-4, "{i} {cup:?}");
+            assert!((cup.y - expected[1]).abs() < 1e-4, "{i} {cup:?}");
+        }
+        assert_eq!(report.collisions, [], "{report:?}");
+        let tray = report
+            .grips
+            .iter()
+            .find(|g| g.part == "tray")
+            .expect("grip");
+        assert!(tray.gap_when_taken.expect("gap") < 0.01);
+
+        // The cup on the tray does not count as something the tray stands on.
+        assert_eq!(tray.gap_when_left, None);
+
+        let (_, report) = build(2.2, grip);
+        let tray = report
+            .grips
+            .iter()
+            .find(|g| g.part == "tray")
+            .expect("grip");
+        assert!(
+            (tray.gap_when_taken.expect("gap") - 0.5).abs() < 0.02,
+            "{tray:?}"
+        );
     }
 }

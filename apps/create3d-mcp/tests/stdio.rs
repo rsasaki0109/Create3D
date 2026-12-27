@@ -357,6 +357,27 @@ fn recipe_and_urdf_animations_render_and_export() {
     };
     let message = reach([0.0, 0.0, 9.0]).expect_err("too far");
     assert!(message.contains("`arm` cannot reach"), "{message}");
+    let cargo = json!({ "project": robot, "size": 64, "recipe": { "name": "cargo", "resolution": 16,
+        "parts": [{ "name": "far", "shape": { "op": "sphere", "radius": 0.1, "at": [5, 0, 0] } },
+            { "name": "crate", "shape": { "op": "box", "size": [0.2, 0.2, 0.2], "at": [0, 3, 0] } }] } });
+    client.call("model_build", cargo).expect("cargo");
+    let mut carry = |by: &str| {
+        client.call(
+            "animation_set",
+            json!({ "project": robot, "name": "carry", "duration": 1, "tracks": [
+                { "joint": "shoulder", "keys": [[0, 0], [1, 45]] },
+                { "link": "crate", "held": [{ "by": by, "from": 0.2, "to": 0.8 }] }] }),
+        )
+    };
+    assert!(carry("crate").expect_err("itself").contains("cannot hold"));
+    carry("arm").expect("carry");
+    let check = json!({ "project": robot, "animation": "carry", "size": 64 });
+    let checked = client.call("check_motion", check).expect("check");
+    let texts = checked.to_string();
+    assert!(
+        texts.contains("bring the holder closer") && texts.contains("will float"),
+        "{texts}"
+    );
     client
         .call(
             "render",

@@ -964,6 +964,8 @@ dependencies = [
  "c3d-solid",
  "c3d-texture",
  "c3d-urdf",
+ "color_quant",
+ "gif 0.14.2",
  "image",
  "serde",
  "serde_json",

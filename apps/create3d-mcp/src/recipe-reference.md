@@ -118,6 +118,8 @@ also repeated goes with the copy of the same number.
   `"from": "shoulder"` leaves everything that carries `shoulder` alone.
 - `ease: "linear"` gives straight lines at constant speed. With `smooth`, x, y, and z ease
   separately, so paths between more than two keys are curved.
+- To cross a wide angle around a turntable, add keys on the way. The straight path passes close to
+  its axis, where joints have to turn fast.
 - `aim` keeps a direction fixed to the part, `axis` with all joints at 0, pointing `toward`
   (default: where it points then). Rotation about it stays free.
 - `stride` walks around `point`: the foot slides back by `step` at constant speed for the share
@@ -127,6 +129,23 @@ also repeated goes with the copy of the same number.
   elbows slightly bent, and use `limits` to allow bending one way only.
 - A build fails if a point is out of reach, saying how close it gets and which joints are at their
   limits, or if joints would have to jump, as when passing right over a turntable's axis.
+
+### Held: pick up, carry, put down
+
+```json
+{ "part": "cup", "held": [ { "by": "hand", "from": 0.7, "to": 2.1 } ] }
+```
+
+- From `from` to `to` (default: the clip's end) the part moves with `by` as if stuck to it, then
+  stays where it was left. List several to pick it up again or pass it on; they must not overlap.
+- The held part must not have a `joint`. Leave it without a `parent`
+  so that it stays put when let go. What is attached to it, or held by it, goes along.
+- The hand is not aimed for you: use `reach` to bring it there before `from`, stop while the
+  fingers close, and close them to the size of the part.
+- `check_motion` returns `grips`: `gap_when_taken` is the distance to the holder, `gap_when_left` to
+  the closest other part. Both should be about 0, or the part jumps along at a distance or floats.
+- When a clip loops, things snap back to where they started, unless you bring them back.
+- See `samples/recipes/stacker.json`.
 
 ## Imported meshes
 

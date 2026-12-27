@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use c3d_animation::{Clip, Track};
+use c3d_animation::{Clip, Hold, Track};
 use c3d_asset_db::AssetKind;
 use c3d_asset_material::{MaterialAsset, MaterialAssetData, MaterialGraphData};
 use c3d_asset_mesh::MeshAsset;
@@ -241,6 +241,16 @@ impl Project {
                         target: ids_by_name[&track.target],
                         interpolation: track.interpolation,
                         keys: track.keys,
+                    })
+                    .collect(),
+                holds: clip
+                    .holds
+                    .into_iter()
+                    .map(|hold| Hold {
+                        target: ids_by_name[&hold.target],
+                        by: ids_by_name[&hold.by],
+                        from: hold.from,
+                        to: hold.to,
                     })
                     .collect(),
             })

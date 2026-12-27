@@ -2,7 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use c3d_animation::{bake, solve, Clip, Goal, Link, LinkJoint, NodeAnimation, Reach, Track};
+use c3d_animation::{
+    bake, check_holds, solve, Clip, Goal, Hold, Link, LinkJoint, NodeAnimation, Reach, Track,
+};
 use c3d_core::math::DVec3;
 use c3d_core::EntityId;
 use c3d_render_cpu::{render_frames, render_sheet, Focus, View};
@@ -10,6 +12,7 @@ use c3d_scene_doc::SceneDoc;
 use c3d_scene_schema::{RobotJoint, RobotJointType};
 use serde::{Deserialize, Serialize};
 
+use crate::carry::Poser;
 use crate::error::{ProjectError, ProjectResult};
 use crate::Project;
 
@@ -28,7 +31,7 @@ struct ClipDocument {
 }
 
 impl Project {
-    /// All playable clips, by name. Tracks of deleted joints are left out.
+    /// All playable clips, by name. Tracks and holds of deleted entities are left out.
     pub fn animations(&self) -> ProjectResult<Vec<Clip>> {
         let mut clips: Vec<_> = self
             .clip_documents()?
@@ -38,8 +41,11 @@ impl Project {
         for clip in &mut clips {
             clip.tracks
                 .retain(|track| moving_joint(self.scene(), track.target).is_some());
+            clip.holds.retain(|hold| {
+                self.scene().get(hold.target).is_some() && self.scene().get(hold.by).is_some()
+            });
         }
-        clips.retain(|clip| !clip.tracks.is_empty());
+        clips.retain(|clip| !clip.tracks.is_empty() || !clip.holds.is_empty());
         Ok(clips)
     }
 
@@ -82,6 +88,19 @@ impl Project {
                 clip.name
             )));
         }
+        let name = |id: &EntityId| self.label(*id);
+        for hold in &clip.holds {
+            if moving_joint(self.scene(), hold.target).is_some() {
+                return Err(ProjectError::Animation(format!(
+                    "`{}` has a joint, which decides where it is, so it cannot be held",
+                    name(&hold.target)
+                )));
+            }
+        }
+        check_holds(&clip.holds, clip.duration, name, |id| {
+            self.scene().get(*id).and_then(|entity| entity.parent)
+        })
+        .map_err(ProjectError::Animation)?;
         self.write_clip(None, clip)
     }
 
@@ -94,16 +113,13 @@ impl Project {
         &self,
         reaches: &[(EntityId, Reach)],
         tracks: &[Track],
+        holds: &[Hold],
         duration: f64,
     ) -> ProjectResult<Vec<Track>> {
         let fail = ProjectError::Animation;
         let rest = self.rest_scene()?;
         let entities: Vec<_> = rest.entities().collect();
         let index_of = |id: EntityId| entities.iter().position(|entity| entity.id == id);
-        let name_of = |id: EntityId| {
-            let name = self.scene().get(id).and_then(|entity| entity.name.as_ref());
-            name.map_or_else(|| id.to_string(), |name| name.value.clone())
-        };
         let links: Vec<Link> = entities
             .iter()
             .map(|entity| {
@@ -126,7 +142,7 @@ impl Project {
                     }
                 });
                 Link {
-                    name: name_of(entity.id),
+                    name: self.label(entity.id),
                     parent: entity.parent.and_then(index_of),
                     joint,
                 }
@@ -136,6 +152,17 @@ impl Project {
         for (entity, reach) in reaches {
             let find = |id| index_of(id).ok_or_else(|| fail(format!("no entity {id}")));
             let link = find(*entity)?;
+            let mut next = Some(*entity);
+            while let Some(id) = next {
+                if holds.iter().any(|hold| hold.target == id) {
+                    return Err(fail(format!(
+                        "`{}` is held in this animation, so `reach` cannot move it; use `reach` \
+                         on what holds it",
+                        links[link].name
+                    )));
+                }
+                next = self.scene().get(id).and_then(|entity| entity.parent);
+            }
             let from = match &reach.from {
                 None => None,
                 Some(name) => Some(find(self.link_entity(name)?)?),
@@ -164,6 +191,12 @@ impl Project {
                 keys: track.keys,
             })
             .collect())
+    }
+
+    /// Name for messages.
+    pub(crate) fn label(&self, id: EntityId) -> String {
+        let name = self.scene().get(id).and_then(|entity| entity.name.as_ref());
+        name.map_or_else(|| id.to_string(), |name| name.value.clone())
     }
 
     /// Find an entity by id, or by a name that only one entity has.
@@ -220,7 +253,12 @@ impl Project {
     }
 
     pub(crate) fn bake_clip(&self, clip: &Clip) -> NodeAnimation {
-        bake(clip, |entity| moving_joint(self.scene(), entity))
+        let mut baked = bake(clip, |entity| moving_joint(self.scene(), entity));
+        let mut poser = Poser::new(self.scene(), clip);
+        for held in poser.held() {
+            baked.channels.extend(poser.channels(held));
+        }
+        baked
     }
 
     /// Render a clip at several times into one PNG.
@@ -247,8 +285,6 @@ impl Project {
         fps: f64,
         focus: Option<Focus>,
     ) -> ProjectResult<Vec<u8>> {
-        use image::codecs::gif::{GifEncoder, Repeat};
-
         let fail = |message: String| ProjectError::Render(message);
         // GIF time is counted in hundredths of a second.
         if !(1.0..=50.0).contains(&fps) {
@@ -266,23 +302,13 @@ impl Project {
             .collect();
         let images = render_frames(&self.posed_frames(clip, &times)?, view, size, focus)
             .map_err(|err| fail(err.to_string()))?;
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = GifEncoder::new_with_speed(&mut bytes, 1);
-            encoder
-                .set_repeat(Repeat::Infinite)
-                .map_err(|err| fail(err.to_string()))?;
-            let tick = |i: usize| (clip.duration * 100.0 * i as f64 / count).round() as u32;
-            for (i, image) in images.into_iter().enumerate() {
-                let delay =
-                    image::Delay::from_numer_denom_ms((tick(i + 1) - tick(i)).max(2) * 10, 1);
-                let image = image::DynamicImage::ImageRgb8(image).to_rgba8();
-                encoder
-                    .encode_frame(image::Frame::from_parts(image, 0, 0, delay))
-                    .map_err(|err| fail(err.to_string()))?;
-            }
-        }
-        Ok(bytes)
+        let tick = |i: usize| (clip.duration * 100.0 * i as f64 / count).round() as u16;
+        let frames: Vec<_> = images
+            .into_iter()
+            .enumerate()
+            .map(|(i, image)| (image, (tick(i + 1) - tick(i)).max(2)))
+            .collect();
+        crate::gif::encode(&frames).map_err(|err| fail(err.to_string()))
     }
 
     fn posed_frames(
@@ -321,6 +347,10 @@ impl Project {
                 joint.position = track.sample(time, clip.duration);
                 scene.set_transform(track.target, joint.motion_transform())?;
             }
+        }
+        let mut poser = Poser::new(self.scene(), clip);
+        for held in poser.held() {
+            scene.set_transform(held, poser.transform(held, time))?;
         }
         Ok(scene)
     }
@@ -572,6 +602,7 @@ mod tests {
                 interpolation: c3d_animation::Interpolation::Smooth,
                 keys: vec![[0.0, 0.0], [1.0, 1.0]],
             }],
+            holds: Vec::new(),
         };
         project.save_animation(clip.clone()).expect("save");
         assert_eq!(project.animation("turn").expect("clip"), clip);
@@ -663,12 +694,15 @@ mod tests {
         }))
         .expect("reach");
         let tool = project.link_entity("tool").expect("tool");
-        let tracks = project.reach(&[(tool, reach)], &[], 1.0).expect("reach");
+        let tracks = project
+            .reach(&[(tool, reach)], &[], &[], 1.0)
+            .expect("reach");
         assert_eq!(tracks.len(), 3);
         let clip = Clip {
             name: "go".into(),
             duration: 1.0,
             tracks,
+            holds: Vec::new(),
         };
         let scene = project.posed_scene(&clip, 0.5).expect("pose");
         let gap = place(&scene, "tool", local).distance(target);

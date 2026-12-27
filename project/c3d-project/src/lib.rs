@@ -4,8 +4,10 @@
 
 mod animation;
 mod authoring;
+mod carry;
 mod error;
 mod export;
+mod gif;
 mod gsplat;
 mod import;
 mod interference;
@@ -19,7 +21,7 @@ mod solid_source;
 mod template;
 
 pub use authoring::PrimitiveCreateReport;
-pub use c3d_animation::{Clip, Motion, Reach, Track};
+pub use c3d_animation::{Clip, Held, Hold, Motion, Reach, Track};
 pub use c3d_export_gltf::GltfExportReport;
 pub use c3d_export_gsplat::GsplatExportReport;
 pub use c3d_export_ply::{PlyExportFormat, PlyExportOptions, PlyExportReport};
@@ -29,7 +31,9 @@ pub use c3d_solid::{MeshReport, Recipe, DEFAULT_RESOLUTION, MAX_RESOLUTION, MIN_
 pub use error::{ProjectError, ProjectResult};
 pub use gsplat::GaussianSplatImportReport;
 pub use import::ImportReport;
-pub use interference::{Collision, InterferenceReport, JointValue, Overlap, RangeReport};
+pub use interference::{
+    Collision, GripReport, InterferenceReport, JointValue, Overlap, RangeReport,
+};
 pub use manifest::ProjectManifest;
 pub use model::{ModelBuildReport, ModelPartReport};
 pub use pointcloud::PointCloudImportReport;

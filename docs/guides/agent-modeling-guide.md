@@ -81,6 +81,10 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
   ordinary clip, within 0.02% of the arm's length at solved times and 0.04% between them.
   `samples/recipes/arm.json` follows a groove with a pen, `walker.json` walks by foot positions.
 
+- `held` lets a part move with another for a while and then stay where it was left. Its place is
+  computed from the grips up to that moment, so renders, exports, and checks agree. GLB and USD get
+  ordinary keyframes. `samples/recipes/stacker.json` stacks three blocks.
+
 ## Limits
 
 - Curves are approximated on a grid; check `max_deviation`. Millimeter detail on a large part
@@ -88,10 +92,9 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
 - One surface look per part: color, metallic, roughness, emissive, and one base color texture.
   Textures are projected from six sides; there is no hand-made UV layout and there are no normal maps.
 - No bevel-by-edge or sculpting.
-- Animation moves rigid parts by joints. No skinning or physics.
+- Animation moves rigid parts by joints and grips. Let go in mid-air, things float; nothing falls or slips. No skinning or physics.
 - `reach` solves positions and one direction, not a full orientation. It does not avoid obstacles;
-  use `check_motion`. A clip cannot hand a part from one parent to another, so arms cannot pick up
-  and put down things yet.
+  use `check_motion`.
 - `check_motion` measures overlap, not clearance. It can miss thin parts passing through each other,
   because their depth stays under the tolerance (pass a smaller one), and it does not try joints in
   combination unless an animation does.

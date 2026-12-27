@@ -200,7 +200,7 @@ def reach(frames):
     duration = arm["animations"][0]["duration"]
     path = ((0, 0, 0.05, 0.255), (0.5, 0, 0.011, 0.255), (1.4, 0.032, 0.011, 0.156), (2.3, -0.052, 0.011, 0.217),
             (3.2, 0.052, 0.011, 0.217), (4.1, -0.032, 0.011, 0.156), (duration, 0, 0, 0))
-    count = 72
+    count = 60
     for i in range(count):
         time = duration * i / count
         code = ['{ "part": "pen", "reach": {', '    "point": [0, 0.14, 0.18],', '    "aim": { "axis": [0, -1, 0] },',
@@ -213,10 +213,30 @@ def reach(frames):
                    ("--animation", "draw", "--times", f"{time:.4f}"))
 
 
+def carry(frames):
+    stacker = recipe("stacker")
+    duration = stacker["animations"][0]["duration"]
+    count = 76
+    for i in range(count):
+        time = duration * i / count
+        turn, now = divmod(time, duration / 3)
+        code = ['{ "part": "block", "repeat": 3 }', '{ "part": "hand", "reach": { ... } }', "",
+                '{ "part": "block", "held": [{', '    "by": "hand",', '    "from": "=cycle * i + 0.7",',
+                '    "to": "=cycle * i + 2.1" }] }', "", "grips, measured:"]
+        for block in range(3):
+            holding = block == turn and 0.7 <= now <= 2.1
+            done = block < turn or (block == turn and now > 2.1)
+            state = "in hand" if holding else "gap 0.0 mm" if done else "..."
+            code.append(("*" if holding else "") + f"  block_{block}  {state}")
+        frames.add(stacker, 20 + 20 * ease(i / count), 24, (0, 0.1, 0.03, 0.24), "Hand it over",
+                   "Take, carry, put down.", lambda _, code=code: code,
+                   ("--animation", "stack", "--times", f"{time:.4f}"))
+
+
 def move(frames):
     walker = recipe("walker")
     period = walker["animations"][0]["duration"]
-    count = 108
+    count = 98
     for i in range(count):
         code = ['{ "name": "shin", "repeat": 4,', '  "parent": "thigh",', '  "joint": { "type": "revolute",',
                 '    "axis": "x", ... } }', "", '"animations": [{ "name": "trot",', '  "tracks": [',
@@ -238,7 +258,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         frames = Frames(Path(temp))
-        for scene in (assemble, stretch, drill, dress, reach, move):
+        for scene in (assemble, stretch, drill, dress, reach, carry, move):
             scene(frames)
         frames.finish()
         source = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", FPS, "-i", f"{temp}/frame-%04d.png"]

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use c3d_animation::{solve, Clip, Goal, Link, LinkJoint, Motion, Reach, Track};
+use c3d_animation::{
+    check_holds, solve, Clip, Goal, Held, Hold, Link, LinkJoint, Motion, Reach, Track,
+};
 use c3d_core::math::DMat4;
 use c3d_texture::Pattern;
 use serde::{Deserialize, Serialize};
@@ -314,6 +316,7 @@ impl Recipe {
                 .ok_or_else(|| fail(".duration", "expected seconds".into()))?;
             let mut tracks: Vec<Track<usize>> = Vec::new();
             let mut goals: Vec<Goal> = Vec::new();
+            let mut holds: Vec<Hold<usize>> = Vec::new();
             let mut reaching: BTreeSet<usize> = BTreeSet::new();
             for (index, mut value) in raw.tracks.into_iter().enumerate() {
                 let path = format!("{path}.tracks[{index}]");
@@ -332,6 +335,38 @@ impl Recipe {
                 }
                 if targets.is_empty() {
                     return Err(fail(format!("there is no part `{name}`")));
+                }
+                let held = value.as_object_mut().and_then(|track| track.remove("held"));
+                if let Some(held) = held {
+                    if value.as_object().is_some_and(|rest| !rest.is_empty()) {
+                        return Err(fail("a track with `held` takes only `part`".into()));
+                    }
+                    for (index, part) in targets {
+                        let fail =
+                            |message: String| fail(format!("part `{}`: {message}", part.name));
+                        if part.joint.is_some() {
+                            return Err(fail(
+                                "only parts without a `joint` can be held; remove it, or split the \
+                                 part"
+                                    .into(),
+                            ));
+                        }
+                        let mut held = held.clone();
+                        let copy = part.copy.as_ref().map(|c| c.1);
+                        substitute_copy(&mut held, &parameters, copy, &format!("{path}.held"))?;
+                        let held: Vec<Held> = serde_json::from_value(held)
+                            .map_err(|err| fail(format!("`held`: {err}")))?;
+                        for held in held {
+                            holds.push(Hold {
+                                target: index,
+                                by: find_part(parts, part, &held.by)
+                                    .map_err(|err| fail(format!("`by`: {err}")))?,
+                                from: held.from,
+                                to: held.to.unwrap_or(duration),
+                            });
+                        }
+                    }
+                    continue;
                 }
                 let reach = value
                     .as_object_mut()
@@ -383,12 +418,29 @@ impl Recipe {
                     });
                 }
             }
+            let links = links(parts);
+            check_holds(
+                &holds,
+                duration,
+                |part| parts[*part].name.clone(),
+                |part| links[*part].parent,
+            )
+            .map_err(|message| fail(".tracks", message))?;
             if !goals.is_empty() {
-                let solved = solve(&links(parts), &tracks, &goals, duration)
+                for goal in &reaching {
+                    let mut next = Some(*goal);
+                    while let Some(part) = next {
+                        if holds.iter().any(|hold| hold.target == part) {
+                            return Err(fail(".tracks", held_reach(&parts[*goal].name)));
+                        }
+                        next = links[part].parent;
+                    }
+                }
+                let solved = solve(&links, &tracks, &goals, duration)
                     .map_err(|message| fail(".tracks", message))?;
                 tracks.extend(solved);
             }
-            if tracks.is_empty() {
+            if tracks.is_empty() && holds.is_empty() {
                 return Err(fail(".tracks", "must not be empty".into()));
             }
             let tracks = tracks
@@ -403,10 +455,34 @@ impl Recipe {
                 name: raw.name,
                 duration,
                 tracks,
+                holds: holds
+                    .into_iter()
+                    .map(|hold| Hold {
+                        target: parts[hold.target].name.clone(),
+                        by: parts[hold.by].name.clone(),
+                        from: hold.from,
+                        to: hold.to,
+                    })
+                    .collect(),
             });
         }
         Ok(clips)
     }
+}
+
+fn held_reach(name: &str) -> String {
+    format!(
+        "`{name}` is held in this animation, so `reach` cannot move it; use `reach` on what holds it"
+    )
+}
+
+/// Find a part by name, or the copy with the same number as `near`.
+fn find_part(parts: &[Part], near: &Part, name: &str) -> Result<usize, String> {
+    let numbered = near.copy.as_ref().map(|(_, i)| format!("{name}_{i}"));
+    let find = |name: &str| parts.iter().position(|p| p.name == name);
+    find(name)
+        .or_else(|| numbered.and_then(|name| find(&name)))
+        .ok_or_else(|| format!("there is no part `{name}`"))
 }
 
 /// Skeleton for inverse kinematics; recipes already describe the pose with every joint at 0.
@@ -434,11 +510,7 @@ fn reach_goal(parts: &[Part], index: usize, reach: Value, duration: f64) -> Resu
     let from = match &reach.from {
         None => None,
         Some(name) => {
-            let copy = parts[index].copy.as_ref();
-            let numbered = copy.map(|(_, i)| format!("{name}_{i}"));
-            let find = |name: &String| parts.iter().position(|p| p.name == *name);
-            let found = find(name).or_else(|| numbered.as_ref().and_then(find));
-            Some(found.ok_or_else(|| format!("`from`: there is no part `{name}`"))?)
+            Some(find_part(parts, &parts[index], name).map_err(|err| format!("`from`: {err}"))?)
         }
     };
     reach.goal(index, from, point, DMat4::IDENTITY, duration)

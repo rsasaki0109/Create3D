@@ -604,6 +604,48 @@ fn copies_reach_their_own_targets() {
 }
 
 #[test]
+fn copies_are_held_one_after_another() {
+    let parts = json!([
+        ball(
+            "hand",
+            json!({ "joint": { "type": "prismatic", "axis": "x" } })
+        ),
+        ball("cup", json!({ "repeat": 2 })),
+        ball("tip", json!({ "parent": "hand" }))
+    ]);
+    let clip = |tracks: Value| json!([{ "name": "c", "duration": 4, "tracks": tracks }]);
+    let held =
+        json!([{ "part": "cup", "held": [{ "by": "tip", "from": "=2 * i", "to": "=2 * i + 1" }] }]);
+    let model = jointed(parts.clone(), clip(held)).expect("build");
+    let holds: Vec<_> = model.animations[0]
+        .holds
+        .iter()
+        .map(|h| (h.target.as_str(), h.by.as_str(), h.from, h.to))
+        .collect();
+    assert_eq!(
+        holds,
+        [("cup_0", "tip", 0.0, 1.0), ("cup_1", "tip", 2.0, 3.0)]
+    );
+
+    let error = |tracks: Value| {
+        jointed(parts.clone(), clip(tracks))
+            .expect_err("must fail")
+            .to_string()
+    };
+    let hold = |part: &str, by: &str| json!({ "part": part, "held": [{ "by": by, "from": 0 }] });
+    assert!(error(json!([hold("hand", "cup_0")])).contains("without a `joint`"));
+    assert!(error(json!([hold("cup_0", "hnd")])).contains("no part `hnd`"));
+    let message = error(json!([
+        hold("cup_0", "hand"),
+        { "part": "cup_0", "reach": { "point": [0, 0, 0], "keys": [[0, [0, 0, 0]]] } }
+    ]));
+    assert!(
+        message.contains("use `reach` on what holds it"),
+        "{message}"
+    );
+}
+
+#[test]
 fn broken_mechanisms_are_explained() {
     let error = |parts: Value, animations: Value| {
         jointed(parts, animations)

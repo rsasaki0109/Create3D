@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use c3d_core::math::{Quat, Vec3};
 use c3d_core::{EntityId, UlidGenerator};
-use c3d_project::{Clip, Focus, ModelBuildReport, Motion, Project, Reach, Recipe, Track, View};
+use c3d_project::{
+    Clip, Focus, Held, Hold, ModelBuildReport, Motion, Project, Reach, Recipe, Track, View,
+};
 use c3d_scene_ops::{apply_operations, SceneOperation};
 use c3d_scene_schema::{RobotJoint, RobotJointType, Transform};
 use serde::de::DeserializeOwned;
@@ -157,7 +159,8 @@ pub fn definitions() -> Value {
                      recipe_reference. Or move a point and have the joints solved: \
                      [{\"link\": entity name or id, \"reach\": {\"point\": [x,y,z] in the link's own \
                      coordinates, \"keys\": [[seconds, [x,y,z] in the world], ...], \"aim\": {\"axis\": \
-                     direction in the link, \"toward\": direction in the world}}}]" }
+                     direction in the link, \"toward\": direction in the world}}}]. Or carry something: \
+                     [{\"link\": entity, \"held\": [{\"by\": entity, \"from\": seconds, \"to\": seconds}]}]" }
             }),
             &["project", "name", "duration", "tracks"]
         ),
@@ -672,6 +675,21 @@ fn check_motion(args: CheckArgs) -> ToolResult {
         _ => format!("{total} colliding pairs, deepest first."),
     })];
     content.push(text(value.to_string()));
+    for grip in &report.grips {
+        let loose = |gap: Option<f64>| gap.filter(|gap| *gap > report.tolerance);
+        if let Some(gap) = loose(grip.gap_when_taken) {
+            content.push(text(format!(
+                "`{}` is taken by `{}` at {} s from {gap:.4} m away; bring the holder closer first.",
+                grip.part, grip.by, grip.from_to[0]
+            )));
+        }
+        if let Some(gap) = loose(grip.gap_when_left) {
+            content.push(text(format!(
+                "`{}` is let go at {} s, {gap:.4} m from the closest part; it will float there.",
+                grip.part, grip.from_to[1]
+            )));
+        }
+    }
     if let (Some((clip, time)), Some(worst)) = (&report.worst, report.collisions.first()) {
         let views = ["iso", "iso_back", "front", "right"];
         let parsed: Vec<_> = views.iter().filter_map(|name| View::parse(name)).collect();
@@ -717,8 +735,34 @@ fn animation_set(args: AnimationArgs) -> ToolResult {
     }
     let mut tracks: Vec<Track> = Vec::new();
     let mut reaches = Vec::new();
+    let mut holds: Vec<Hold> = Vec::new();
     for (index, mut track) in args.tracks.into_iter().enumerate() {
         let fail = |message: String| format!("tracks[{index}]: {message}");
+        if let Some(held) = track.remove("held") {
+            let Some(Value::String(name)) = track.remove("link") else {
+                return Err(fail("`held` needs `link`, an entity name or id".into()));
+            };
+            if let Some(key) = track.keys().next() {
+                return Err(fail(format!("`{key}` does not go with `held`")));
+            }
+            let find = |name: &str| {
+                project
+                    .link_entity(name)
+                    .map_err(|err| fail(err.to_string()))
+            };
+            let target = find(&name)?;
+            let held: Vec<Held> =
+                serde_json::from_value(held).map_err(|err| fail(format!("held: {err}")))?;
+            for held in held {
+                holds.push(Hold {
+                    target,
+                    by: find(&held.by)?,
+                    from: held.from,
+                    to: held.to.unwrap_or(args.duration),
+                });
+            }
+            continue;
+        }
         if let Some(reach) = track.remove("reach") {
             let Some(Value::String(name)) = track.remove("link") else {
                 return Err(fail("`reach` needs `link`, an entity name or id".into()));
@@ -736,7 +780,7 @@ fn animation_set(args: AnimationArgs) -> ToolResult {
         }
         let Some(Value::String(name)) = track.remove("joint") else {
             return Err(fail(
-                "needs `joint`, a joint name or entity id, or `link` with `reach`".into(),
+                "needs `joint`, a joint name or entity id, or `link` with `reach` or `held`".into(),
             ));
         };
         let found: Vec<_> = project
@@ -768,7 +812,7 @@ fn animation_set(args: AnimationArgs) -> ToolResult {
     }
     if !reaches.is_empty() {
         let solved = project
-            .reach(&reaches, &tracks, args.duration)
+            .reach(&reaches, &tracks, &holds, args.duration)
             .map_err(|err| err.to_string())?;
         tracks.extend(solved);
     }
@@ -776,6 +820,7 @@ fn animation_set(args: AnimationArgs) -> ToolResult {
         name: args.name,
         duration: args.duration,
         tracks,
+        holds,
     };
     project
         .save_animation(clip)

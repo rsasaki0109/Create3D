@@ -112,6 +112,8 @@ bytemuck = { version = "1", features = ["derive"] }
 raw-window-handle = "0.6"
 blake3 = "1"
 gltf = { version = "1", features = ["import", "names"] }
+color_quant = "1.1"
+gif = "0.14"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 toml = "0.8"
 roxmltree = "0.20"
