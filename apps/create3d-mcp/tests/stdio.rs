@@ -347,6 +347,16 @@ fn recipe_and_urdf_animations_render_and_export() {
     };
     assert!(animate(90.0).expect_err("limits").contains("57.2958"));
     animate(45.0).expect("animate");
+    // The box is centered on the link, so its end is 0.5 m out.
+    let mut reach = |to: [f64; 3]| {
+        client.call(
+            "animation_set",
+            json!({ "project": robot, "name": "touch", "duration": 1, "tracks": [
+                { "link": "arm", "reach": { "point": [0.5, 0, 0], "keys": [[0, to]] } }] }),
+        )
+    };
+    let message = reach([0.0, 0.0, 9.0]).expect_err("too far");
+    assert!(message.contains("`arm` cannot reach"), "{message}");
     client
         .call(
             "render",

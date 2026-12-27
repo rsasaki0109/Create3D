@@ -195,6 +195,24 @@ def dress(frames):
                        "Textures, metal, gloss, glow.", lambda _, code=code: code)
 
 
+def reach(frames):
+    arm = recipe("arm")
+    duration = arm["animations"][0]["duration"]
+    path = ((0, 0, 0.05, 0.255), (0.5, 0, 0.011, 0.255), (1.4, 0.032, 0.011, 0.156), (2.3, -0.052, 0.011, 0.217),
+            (3.2, 0.052, 0.011, 0.217), (4.1, -0.032, 0.011, 0.156), (duration, 0, 0, 0))
+    count = 72
+    for i in range(count):
+        time = duration * i / count
+        code = ['{ "part": "pen", "reach": {', '    "point": [0, 0.14, 0.18],', '    "aim": { "axis": [0, -1, 0] },',
+                '    "keys": [']
+        for (start, *at), (end, *_) in zip(path, path[1:]):
+            code.append(("*" if start <= time < end else "") + f"      [{start}, {at}],")
+        code.append("      ... ] } }")
+        frames.add(arm, 60 - 25 * ease(i / count), 28, (0, 0.11, 0.1, 0.2), "Point at it",
+                   "Joint angles are solved.", lambda _, code=code: code,
+                   ("--animation", "draw", "--times", f"{time:.4f}"))
+
+
 def move(frames):
     walker = recipe("walker")
     period = walker["animations"][0]["duration"]
@@ -202,9 +220,9 @@ def move(frames):
     for i in range(count):
         code = ['{ "name": "shin", "repeat": 4,', '  "parent": "thigh",', '  "joint": { "type": "revolute",',
                 '    "axis": "x", ... } }', "", '"animations": [{ "name": "trot",', '  "tracks": [',
-                '*    { "part": "thigh", "wave": {', '*      "swing": "=stride",',
-                '*      "phase": "=180 * ..." } },', "    ... four more"]
-        title, subtitle = "Move it", "Joints, limits, keyframes, waves."
+                '*    { "part": "foot", "reach": {', '*      "stride": { "step": [0, 0, 0.09],',
+                '*        "lift": [0, 0.03, 0], ...', "    ... body, head, tail"]
+        title, subtitle = "Move it", "Say how feet step. Knees follow."
         if i >= 56:
             title, subtitle = "Create3D", "3D modeling for AI agents."
             code = ["describe > measure > look > fix", "", "MCP server and CLI", "exports GLB and USD, animated",
@@ -220,7 +238,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         frames = Frames(Path(temp))
-        for scene in (assemble, stretch, drill, dress, move):
+        for scene in (assemble, stretch, drill, dress, reach, move):
             scene(frames)
         frames.finish()
         source = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", FPS, "-i", f"{temp}/frame-%04d.png"]

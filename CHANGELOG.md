@@ -7,12 +7,14 @@ AI agents can model without Blender.
 - **Imported meshes in booleans** — GLB, STL, Collada, or scene entities become recipe shapes; leaky, inverted, and overlapping meshes are handled
 - **Surfaces** — recipe parts take metallic, roughness, emissive, and textures: nine seamless patterns with real-world tile sizes, or imported images
 - **Joints and animation** — recipe parts take a `parent` and a `joint`, `repeat` builds copies that move on their own, and `animations` move them by keyframes or waves. GLB and USD exports play; URDF robots can be animated too
+- **Inverse kinematics** — `reach` in recipe animations and `animation_set` takes a point of a part along a path or through walking steps, can keep a tool pointing one way, respects joint limits, and explains what is in the way when it fails
 - **Interference check** — `check_motion` and `create3d-cli check-motion` find parts that joints push into each other, with depth, place, time, and joint values, and measure the free range of each joint
 - **`c3d-render-cpu`** — multi-view PNG previews without a GPU
 - **CLI** — `build` and `render` commands; `render` takes `orbit:<azimuth>:<elevation>` views and a `--focus` to zoom, and shows animations as contact sheets or GIFs
 - **Fix** — USD exports could not be opened by USD tools; they now pass the official validators, with working textures and smooth surfaces
 - **Fix** — glTF import gave nodes the wrong mesh when a file had meshes with several primitives, and dropped all but one of them
 - **Fix** — GLB export and import, and USD export, keep metallic, roughness, and emissive
+- **Fix** — USD exports rounded numbers to six decimals, which made animated parts wobble slightly between samples
 - **Fix** — sliding URDF joints ignored the rotation of their joint frame and moved in the wrong direction
 - **Fix** — the desktop editor showed textures upside down and did not repeat them
 - **Fix** — the built-in unit cube was inside out, so its normals and GLB exports pointed inward. Projects saved earlier keep the old mesh

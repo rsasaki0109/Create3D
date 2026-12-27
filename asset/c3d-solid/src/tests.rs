@@ -550,6 +550,60 @@ fn repeated_parts_pair_up_and_move_apart() {
 }
 
 #[test]
+fn copies_reach_their_own_targets() {
+    // Two sliders per leg make a machine whose answer is plain to see.
+    let slider = |name: &str, axis: &str, parent: Option<&str>| {
+        let mut part = json!({ "joint": { "type": "prismatic", "axis": axis, "limits": [-1, 1] }, "repeat": 2 });
+        if let Some(parent) = parent {
+            part["parent"] = json!(parent);
+        }
+        ball(name, part)
+    };
+    let parts = json!([
+        slider("side", "x", None),
+        slider("up", "y", Some("side")),
+        ball("foot", json!({ "parent": "up", "repeat": 2 }))
+    ]);
+    let reach = |reach: Value| json!([{ "name": "go", "duration": 1, "tracks": [{ "part": "foot", "reach": reach }] }]);
+    let go = json!({ "point": [0, 0, 0], "keys": [[0, ["=0.5 * i", 0.25, 0]]] });
+    let model = jointed(parts.clone(), reach(go)).expect("build");
+    let value = |name: &str| {
+        let tracks = &model.animations[0].tracks;
+        tracks
+            .iter()
+            .find(|t| t.target == name)
+            .expect("track")
+            .keys[0][1]
+    };
+    for (name, expected) in [
+        ("side_0", 0.0),
+        ("side_1", 0.5),
+        ("up_0", 0.25),
+        ("up_1", 0.25),
+    ] {
+        assert!(
+            (value(name) - expected).abs() < 1e-3,
+            "{name}: {}",
+            value(name)
+        );
+    }
+
+    let error = |value: Value| {
+        jointed(parts.clone(), reach(value))
+            .expect_err("fail")
+            .to_string()
+    };
+    let message = error(json!({ "point": [0, 0, 0], "keys": [[0, [3, 0, 0]]] }));
+    assert!(
+        message.contains("`foot_0` cannot reach") && message.contains("`side_0` (1.0"),
+        "{message}"
+    );
+    assert!(error(json!({ "keys": [[0, [0, 0, 0]]] })).contains("`point`"));
+    let message = error(json!({ "point": [0, 0, 0], "from": "sid", "keys": [[0, [0, 0, 0]]] }));
+    assert!(message.contains("no part `sid`"), "{message}");
+}
+
+#[test]
 fn broken_mechanisms_are_explained() {
     let error = |parts: Value, animations: Value| {
         jointed(parts, animations)

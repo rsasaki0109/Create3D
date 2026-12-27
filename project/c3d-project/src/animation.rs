@@ -2,7 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use c3d_animation::{bake, Clip, NodeAnimation};
+use c3d_animation::{bake, solve, Clip, Goal, Link, LinkJoint, NodeAnimation, Reach, Track};
+use c3d_core::math::DVec3;
+use c3d_core::EntityId;
 use c3d_render_cpu::{render_frames, render_sheet, Focus, View};
 use c3d_scene_doc::SceneDoc;
 use c3d_scene_schema::{RobotJoint, RobotJointType};
@@ -81,6 +83,102 @@ impl Project {
             )));
         }
         self.write_clip(None, clip)
+    }
+
+    /// Tracks for all joints needed to take points of entities along paths.
+    ///
+    /// `reach.point` and `reach.aim.axis` are in the entity's own coordinates,
+    /// positions in the world's. Joints with a track in `tracks` follow it, and
+    /// joints that nothing moves stay at their current position.
+    pub fn reach(
+        &self,
+        reaches: &[(EntityId, Reach)],
+        tracks: &[Track],
+        duration: f64,
+    ) -> ProjectResult<Vec<Track>> {
+        let fail = ProjectError::Animation;
+        let rest = self.rest_scene()?;
+        let entities: Vec<_> = rest.entities().collect();
+        let index_of = |id: EntityId| entities.iter().position(|entity| entity.id == id);
+        let name_of = |id: EntityId| {
+            let name = self.scene().get(id).and_then(|entity| entity.name.as_ref());
+            name.map_or_else(|| id.to_string(), |name| name.value.clone())
+        };
+        let links: Vec<Link> = entities
+            .iter()
+            .map(|entity| {
+                let world = crate::model::world_matrix(&rest, entity.id).as_dmat4();
+                let joint = moving_joint(self.scene(), entity.id).map(|joint| {
+                    // The joint's axis does not move when the joint does.
+                    let axis = DVec3::from(joint.axis).normalize_or_zero();
+                    let axis = world.transform_vector3(axis);
+                    let turns = joint.joint_type != RobotJointType::Prismatic;
+                    LinkJoint {
+                        turns,
+                        at: world.transform_point3(DVec3::ZERO),
+                        axis: if turns {
+                            axis.normalize_or_zero()
+                        } else {
+                            axis
+                        },
+                        limits: joint.limits.map(|l| [l.lower, l.upper]),
+                        position: joint.position,
+                    }
+                });
+                Link {
+                    name: name_of(entity.id),
+                    parent: entity.parent.and_then(index_of),
+                    joint,
+                }
+            })
+            .collect();
+        let mut goals: Vec<Goal> = Vec::new();
+        for (entity, reach) in reaches {
+            let find = |id| index_of(id).ok_or_else(|| fail(format!("no entity {id}")));
+            let link = find(*entity)?;
+            let from = match &reach.from {
+                None => None,
+                Some(name) => Some(find(self.link_entity(name)?)?),
+            };
+            let place = crate::model::world_matrix(&rest, *entity).as_dmat4();
+            let point = reach.point.unwrap_or_default();
+            let goal = reach.goal(link, from, point, place, duration);
+            goals.push(goal.map_err(|err| fail(format!("`{}`: {err}", links[link].name)))?);
+        }
+        let known: Vec<Track<usize>> = tracks
+            .iter()
+            .filter_map(|track| {
+                Some(Track {
+                    target: index_of(track.target)?,
+                    interpolation: track.interpolation,
+                    keys: track.keys.clone(),
+                })
+            })
+            .collect();
+        let solved = solve(&links, &known, &goals, duration).map_err(fail)?;
+        Ok(solved
+            .into_iter()
+            .map(|track| Track {
+                target: entities[track.target].id,
+                interpolation: track.interpolation,
+                keys: track.keys,
+            })
+            .collect())
+    }
+
+    /// Find an entity by id, or by a name that only one entity has.
+    pub fn link_entity(&self, name: &str) -> ProjectResult<EntityId> {
+        let named = |entity: &&c3d_scene_doc::Entity| {
+            entity.id.to_string() == name || entity.name.as_ref().is_some_and(|n| n.value == name)
+        };
+        let mut found = self.scene().entities().filter(named);
+        match (found.next(), found.next()) {
+            (Some(entity), None) => Ok(entity.id),
+            (None, _) => Err(ProjectError::Animation(format!("no entity `{name}`"))),
+            _ => Err(ProjectError::Animation(format!(
+                "several entities are named `{name}`; use the entity id"
+            ))),
+        }
     }
 
     /// Delete a clip saved with [`Project::save_animation`].
@@ -484,5 +582,97 @@ mod tests {
             ..clip
         };
         assert!(project.save_animation(odd).is_err());
+    }
+
+    #[test]
+    fn urdf_links_reach_points_from_any_pose() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let urdf = temp.path().join("robot.urdf");
+        let link = |name: &str| {
+            format!(
+                r#"<link name="{name}"><visual><geometry><box size="0.1 0.1 0.1"/></geometry></visual></link>"#
+            )
+        };
+        let joint = |name: &str, parent: &str, child: &str, kind: &str, origin: &str| {
+            format!(
+                r#"<joint name="{name}" type="{kind}"><parent link="{parent}"/><child link="{child}"/>
+                <origin {origin}/><axis xyz="0 0 2"/>
+                <limit lower="-2" upper="2" effort="1" velocity="1"/></joint>"#
+            )
+        };
+        // Turned joint frames, a fixed link in between, and a slide.
+        let robot = [
+            r#"<robot name="r">"#.into(),
+            link("base"),
+            link("a"),
+            link("b"),
+            link("c"),
+            link("tool"),
+            joint(
+                "j1",
+                "base",
+                "a",
+                "revolute",
+                r#"xyz="0 0 0.2" rpy="0.3 0 0.2""#,
+            ),
+            joint(
+                "j2",
+                "a",
+                "b",
+                "revolute",
+                r#"xyz="0.1 0 0.3" rpy="1.5 0.2 0""#,
+            ),
+            joint(
+                "j3",
+                "b",
+                "c",
+                "prismatic",
+                r#"xyz="0 0.4 0" rpy="0 1.2 0.4""#,
+            ),
+            joint(
+                "tip",
+                "c",
+                "tool",
+                "fixed",
+                r#"xyz="0.2 0 0.1" rpy="0 0 1""#,
+            ),
+            "</robot>".into(),
+        ]
+        .concat();
+        fs::write(&urdf, robot).expect("write");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path().join("p"), "t").expect("project");
+        project.import_urdf(&urdf, &mut ids).expect("import");
+
+        let local = Vec3::new(0.05, 0.0, 0.1);
+        let turn = |scene: &SceneDoc, name: &str, by: f64| {
+            let mut scene = scene.clone();
+            let id = project.link_entity(name).expect("link");
+            let mut joint = moving_joint(&scene, id).expect("joint").clone();
+            joint.position = by;
+            scene
+                .set_transform(id, joint.motion_transform())
+                .expect("pose");
+            scene
+        };
+        // A point the robot is known to reach.
+        let posed = turn(&turn(&turn(project.scene(), "a", 0.5), "b", -0.7), "c", 0.3);
+        let target = place(&posed, "tool", local);
+        let reach: Reach = serde_json::from_value(json!({
+            "point": local.to_array(), "keys": [[0, target.to_array()]]
+        }))
+        .expect("reach");
+        let tool = project.link_entity("tool").expect("tool");
+        let tracks = project.reach(&[(tool, reach)], &[], 1.0).expect("reach");
+        assert_eq!(tracks.len(), 3);
+        let clip = Clip {
+            name: "go".into(),
+            duration: 1.0,
+            tracks,
+        };
+        let scene = project.posed_scene(&clip, 0.5).expect("pose");
+        let gap = place(&scene, "tool", local).distance(target);
+        assert!(gap < 5e-4, "{gap}");
+        assert!(project.link_entity("nobody").is_err());
     }
 }

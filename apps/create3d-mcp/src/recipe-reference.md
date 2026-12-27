@@ -94,12 +94,39 @@ also repeated goes with the copy of the same number.
   beyond the keys), `linear` (constant speed, for spinning), `step` (jumps).
 - `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
   as `center + swing * sin(...)`, with whole `cycles` per clip. It always loops cleanly.
+- `reach` moves a point and works out the joints itself, see below.
 - To loop with `keys`, end in the pose you start in, or on whole turns.
 - Check motion with `render` and `animation`; the image after a build shows the rest pose.
 - Then call `check_motion`, with the animation and without. It lists parts that motion pushes
   into each other, and how far each joint can go; set `limits` to that.
 - Parts may overlap where they turn on each other if one of them is round about the axis there,
   like a pin in a hole. A square peg turning in a block is a collision.
+
+### Reach: say where, not how far each joint turns
+
+```json
+{ "part": "hand", "reach": { "point": [0, 0.14, 0.18], "aim": { "axis": [0, -1, 0] },
+    "ease": "linear", "keys": [[0, [0, 0.05, 0.25]], [1, [0.05, 0.01, 0.2]]] } }
+{ "part": "foot", "reach": { "point": ["=x0", 0, "=z0"],
+    "stride": { "step": [0, 0, 0.09], "lift": [0, 0.03, 0], "phase": "=180 * i" } } }
+```
+
+- `part` needs no joint of its own. `point` is on that part, in model coordinates with all joints
+  at 0. `keys` are the positions it should have, also in model coordinates.
+- All joints from the part up through its parents are free to move, except those with their own
+  track in the same clip: give the body a `wave`, and the feet still stay where they should.
+  `"from": "shoulder"` leaves everything that carries `shoulder` alone.
+- `ease: "linear"` gives straight lines at constant speed. With `smooth`, x, y, and z ease
+  separately, so paths between more than two keys are curved.
+- `aim` keeps a direction fixed to the part, `axis` with all joints at 0, pointing `toward`
+  (default: where it points then). Rotation about it stays free.
+- `stride` walks around `point`: the foot slides back by `step` at constant speed for the share
+  `ground` (default 0.5) of each cycle, then swings forward, `lift` high. The model walks in place,
+  at `step * cycles / (ground * duration)` m/s. Offset legs with `phase`. `cycles` as in `wave`.
+- Of all ways to reach the point, the one closest to the modeled pose is used. Model knees and
+  elbows slightly bent, and use `limits` to allow bending one way only.
+- A build fails if a point is out of reach, saying how close it gets and which joints are at their
+  limits, or if joints would have to jump, as when passing right over a turntable's axis.
 
 ## Imported meshes
 

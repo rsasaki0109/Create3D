@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use c3d_core::math::{Quat, Vec3};
 use c3d_core::{EntityId, UlidGenerator};
-use c3d_project::{Clip, Focus, ModelBuildReport, Motion, Project, Recipe, Track, View};
+use c3d_project::{Clip, Focus, ModelBuildReport, Motion, Project, Reach, Recipe, Track, View};
 use c3d_scene_ops::{apply_operations, SceneOperation};
 use c3d_scene_schema::{RobotJoint, RobotJointType, Transform};
 use serde::de::DeserializeOwned;
@@ -154,7 +154,10 @@ pub fn definitions() -> Value {
                 "tracks": { "type": "array", "items": { "type": "object" }, "description":
                     "[{\"joint\": name or entity id, \"keys\": [[seconds, degrees or meters], ...], \
                      \"ease\": \"smooth\"|\"linear\"|\"step\"}], or \"wave\" instead of \"keys\", see \
-                     recipe_reference" }
+                     recipe_reference. Or move a point and have the joints solved: \
+                     [{\"link\": entity name or id, \"reach\": {\"point\": [x,y,z] in the link's own \
+                     coordinates, \"keys\": [[seconds, [x,y,z] in the world], ...], \"aim\": {\"axis\": \
+                     direction in the link, \"toward\": direction in the world}}}]" }
             }),
             &["project", "name", "duration", "tracks"]
         ),
@@ -713,10 +716,28 @@ fn animation_set(args: AnimationArgs) -> ToolResult {
         return Ok(vec![text("deleted")]);
     }
     let mut tracks: Vec<Track> = Vec::new();
+    let mut reaches = Vec::new();
     for (index, mut track) in args.tracks.into_iter().enumerate() {
         let fail = |message: String| format!("tracks[{index}]: {message}");
+        if let Some(reach) = track.remove("reach") {
+            let Some(Value::String(name)) = track.remove("link") else {
+                return Err(fail("`reach` needs `link`, an entity name or id".into()));
+            };
+            if let Some(key) = track.keys().next() {
+                return Err(fail(format!("`{key}` belongs inside `reach`")));
+            }
+            let entity = project
+                .link_entity(&name)
+                .map_err(|err| fail(err.to_string()))?;
+            let reach: Reach =
+                serde_json::from_value(reach).map_err(|err| fail(format!("reach: {err}")))?;
+            reaches.push((entity, reach));
+            continue;
+        }
         let Some(Value::String(name)) = track.remove("joint") else {
-            return Err(fail("needs `joint`, a joint name or entity id".into()));
+            return Err(fail(
+                "needs `joint`, a joint name or entity id, or `link` with `reach`".into(),
+            ));
         };
         let found: Vec<_> = project
             .scene()
@@ -744,6 +765,12 @@ fn animation_set(args: AnimationArgs) -> ToolResult {
             interpolation,
             keys,
         });
+    }
+    if !reaches.is_empty() {
+        let solved = project
+            .reach(&reaches, &tracks, args.duration)
+            .map_err(|err| err.to_string())?;
+        tracks.extend(solved);
     }
     let clip = Clip {
         name: args.name,

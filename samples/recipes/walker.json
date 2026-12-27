@@ -1,6 +1,6 @@
 {
   "name": "walker",
-  "parameters": { "w": 0.12, "l": 0.3, "thigh": 0.1, "shin": 0.1, "stride": 24 },
+  "parameters": { "w": 0.12, "l": 0.3, "thigh": 0.1, "shin": 0.1, "stride": 0.09 },
   "resolution": 96,
   "parts": [
     {
@@ -77,9 +77,12 @@
       "name": "trot",
       "duration": 0.8,
       "tracks": [
-        { "part": "body", "wave": { "swing": 0.005, "cycles": 2, "phase": 90 } },
-        { "part": "thigh", "wave": { "swing": "=stride", "phase": "=180 * abs(floor(i / 2) - (i - 2 * floor(i / 2)))" } },
-        { "part": "shin", "wave": { "center": -16, "swing": 22, "phase": "=180 * abs(floor(i / 2) - (i - 2 * floor(i / 2))) + 90" } },
+        { "part": "body", "wave": { "center": -0.01, "swing": 0.004, "cycles": 2, "phase": 90 } },
+        { "part": "foot", "reach": {
+          "point": ["=(w / 2 + 0.038) * (1 - 2 * (i - 2 * floor(i / 2)))",
+            "=-0.01 - thigh * cos(25) - shin * cos(20)", "=l * 0.36 * (1 - 2 * floor(i / 2)) + (shin * sin(20) - thigh * sin(25))"],
+          "stride": { "step": [0, 0, "=stride"], "lift": [0, 0.03, 0],
+            "phase": "=180 * abs(floor(i / 2) - (i - 2 * floor(i / 2)))" } } },
         { "part": "head", "wave": { "swing": 7 } },
         { "part": "tail", "wave": { "swing": 28, "cycles": 2 } }
       ]

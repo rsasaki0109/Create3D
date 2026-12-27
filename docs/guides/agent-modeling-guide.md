@@ -76,6 +76,11 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
   their holes. Contacts shallower than 0.5% of the scene's diagonal are ignored by default,
   because round parts are polygons.
 
+- `reach` finds joint angles that take a point along a path (inverse kinematics), for recipe parts
+  and, through `animation_set`, for URDF links. Joint values are solved once and stored as an
+  ordinary clip, within 0.02% of the arm's length at solved times and 0.04% between them.
+  `samples/recipes/arm.json` follows a groove with a pen, `walker.json` walks by foot positions.
+
 ## Limits
 
 - Curves are approximated on a grid; check `max_deviation`. Millimeter detail on a large part
@@ -83,7 +88,10 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
 - One surface look per part: color, metallic, roughness, emissive, and one base color texture.
   Textures are projected from six sides; there is no hand-made UV layout and there are no normal maps.
 - No bevel-by-edge or sculpting.
-- Animation moves rigid parts by joints. No skinning, inverse kinematics, or physics.
+- Animation moves rigid parts by joints. No skinning or physics.
+- `reach` solves positions and one direction, not a full orientation. It does not avoid obstacles;
+  use `check_motion`. A clip cannot hand a part from one parent to another, so arms cannot pick up
+  and put down things yet.
 - `check_motion` measures overlap, not clearance. It can miss thin parts passing through each other,
   because their depth stays under the tolerance (pass a smaller one), and it does not try joints in
   combination unless an animation does.

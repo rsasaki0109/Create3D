@@ -254,7 +254,7 @@ impl Project {
     }
 
     /// The scene with every joint at 0, the pose recipes are modeled in.
-    fn rest_scene(&self) -> ProjectResult<SceneDoc> {
+    pub(crate) fn rest_scene(&self) -> ProjectResult<SceneDoc> {
         let mut scene = self.scene().clone();
         let joints: Vec<_> = scene
             .entities()

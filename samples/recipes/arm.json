@@ -1,0 +1,84 @@
+{
+  "name": "arm",
+  "parameters": { "star": 0.055, "far": 0.2, "top": 0.012, "tip": 0.0105 },
+  "resolution": 96,
+  "parts": [
+    {
+      "name": "base", "color": [0.06, 0.07, 0.09], "roughness": 0.4,
+      "shape": { "op": "cylinder", "radius": 0.055, "height": 0.04, "round": 0.006, "at": [0, 0.02, 0] }
+    },
+    {
+      "name": "board", "color": [0.75, 0.52, 0.3], "roughness": 0.6, "resolution": 192,
+      "shape": { "op": "difference", "children": [
+        { "op": "box", "size": [0.16, "=top", 0.16], "round": 0.003, "at": [0, "=top / 2", "=far"] },
+        { "op": "capsule", "radius": 0.0025, "from": ["=star * sin(0)", "=top", "=far + star * cos(0)"], "to": ["=star * sin(144)", "=top", "=far + star * cos(144)"] },
+        { "op": "capsule", "radius": 0.0025, "from": ["=star * sin(144)", "=top", "=far + star * cos(144)"], "to": ["=star * sin(288)", "=top", "=far + star * cos(288)"] },
+        { "op": "capsule", "radius": 0.0025, "from": ["=star * sin(288)", "=top", "=far + star * cos(288)"], "to": ["=star * sin(72)", "=top", "=far + star * cos(72)"] },
+        { "op": "capsule", "radius": 0.0025, "from": ["=star * sin(72)", "=top", "=far + star * cos(72)"], "to": ["=star * sin(216)", "=top", "=far + star * cos(216)"] },
+        { "op": "capsule", "radius": 0.0025, "from": ["=star * sin(216)", "=top", "=far + star * cos(216)"], "to": ["=star * sin(0)", "=top", "=far + star * cos(0)"] }
+      ] }
+    },
+    {
+      "name": "turret", "parent": "base", "color": [0.9, 0.32, 0.06], "roughness": 0.35,
+      "joint": { "type": "revolute", "axis": "y", "limits": [-170, 170] },
+      "shape": { "op": "union", "smooth": 0.008, "children": [
+        { "op": "cylinder", "radius": 0.045, "height": 0.03, "round": 0.005, "at": [0, 0.055, 0] },
+        { "op": "box", "size": [0.026, 0.06, 0.05], "round": 0.008, "at": [0.03, 0.09, 0] },
+        { "op": "cylinder", "radius": 0.025, "height": 0.026, "round": 0.004, "rotate": [0, 0, 90], "at": [0.03, 0.12, 0] },
+        { "op": "cylinder", "radius": 0.01, "height": 0.05, "rotate": [0, 0, 90], "at": [0.02, 0.12, 0] }
+      ] }
+    },
+    {
+      "name": "upper", "parent": "turret", "color": [0.9, 0.32, 0.06], "roughness": 0.35,
+      "joint": { "type": "revolute", "axis": "x", "at": [0, 0.12, 0], "limits": [-60, 90] },
+      "shape": { "op": "union", "smooth": 0.006, "children": [
+        { "op": "cylinder", "radius": 0.022, "height": 0.026, "round": 0.004, "rotate": [0, 0, 90], "at": [0, 0.12, 0] },
+        { "op": "capsule", "radius": 0.013, "from": [0, 0.12, 0], "to": [0, 0.27, 0.03] },
+        { "op": "cylinder", "radius": 0.02, "height": 0.026, "round": 0.004, "rotate": [0, 0, 90], "at": [0, 0.27, 0.03] }
+      ] }
+    },
+    {
+      "name": "forearm", "parent": "upper", "color": [0.8, 0.82, 0.85], "metallic": 1, "roughness": 0.3,
+      "joint": { "type": "revolute", "axis": "x", "at": [0, 0.27, 0.03], "limits": [-70, 80] },
+      "shape": { "op": "union", "smooth": 0.005, "children": [
+        { "op": "cylinder", "radius": 0.008, "height": 0.04, "rotate": [0, 0, 90], "at": [-0.015, 0.27, 0.03] },
+        { "op": "cylinder", "radius": 0.02, "height": 0.02, "round": 0.004, "rotate": [0, 0, 90], "at": [-0.026, 0.27, 0.03] },
+        { "op": "capsule", "radius": 0.01, "from": [-0.026, 0.27, 0.03], "to": [-0.026, 0.23, 0.18] },
+        { "op": "cylinder", "radius": 0.016, "height": 0.02, "round": 0.004, "rotate": [0, 0, 90], "at": [-0.026, 0.23, 0.18] },
+        { "op": "cylinder", "radius": 0.006, "height": 0.036, "rotate": [0, 0, 90], "at": [-0.012, 0.23, 0.18] }
+      ] }
+    },
+    {
+      "name": "pen", "parent": "forearm", "color": [0.06, 0.07, 0.09], "roughness": 0.4,
+      "joint": { "type": "revolute", "axis": "x", "at": [0, 0.23, 0.18], "limits": [-100, 100] },
+      "shape": { "op": "union", "smooth": 0.004, "children": [
+        { "op": "cylinder", "radius": 0.016, "height": 0.024, "round": 0.004, "rotate": [0, 0, 90], "at": [0, 0.23, 0.18] },
+        { "op": "capsule", "radius": 0.008, "from": [0, 0.23, 0.18], "to": [0, 0.17, 0.18] },
+        { "op": "cone", "radius_bottom": 0.008, "radius_top": 0.001, "height": 0.03, "rotate": [180, 0, 0], "at": [0, 0.155, 0.18] }
+      ] }
+    }
+  ],
+  "animations": [
+    {
+      "name": "draw", "duration": 6,
+      "tracks": [
+        { "part": "pen", "reach": {
+          "point": [0, 0.14, 0.18],
+          "aim": { "axis": [0, -1, 0] },
+          "ease": "linear",
+          "keys": [
+            [0, [0, 0.05, "=far + star"]],
+            [0.5, [0, "=tip", "=far + star"]],
+            [1.4, ["=star * sin(144)", "=tip", "=far + star * cos(144)"]],
+            [2.3, ["=star * sin(288)", "=tip", "=far + star * cos(288)"]],
+            [3.2, ["=star * sin(72)", "=tip", "=far + star * cos(72)"]],
+            [4.1, ["=star * sin(216)", "=tip", "=far + star * cos(216)"]],
+            [5, [0, "=tip", "=far + star"]],
+            [5.5, [0, 0.05, "=far + star"]],
+            [6, [0, 0.05, "=far + star"]]
+          ]
+        } }
+      ]
+    }
+  ]
+}

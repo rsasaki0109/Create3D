@@ -8,9 +8,11 @@
 
 mod bake;
 mod motion;
+mod reach;
 
 pub use bake::{bake, Channel, NodeAnimation, Values};
 pub use motion::{Motion, Wave};
+pub use reach::{solve, Aim, Goal, Link, LinkJoint, Reach, Stride};
 
 use c3d_core::EntityId;
 use serde::{Deserialize, Serialize};

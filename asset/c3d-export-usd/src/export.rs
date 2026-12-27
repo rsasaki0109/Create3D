@@ -546,25 +546,35 @@ fn format_usda_int_array(values: &[u32]) -> String {
     format!("[{}]", entries.join(", "))
 }
 
+/// Shortest text that reads back as the same number. Rounding would show: rotations
+/// between close animation samples depend on the last digits.
 fn fmt_f32(value: f32) -> String {
-    if value.fract() == 0.0 && value.abs() < 1_000_000.0 {
-        format!("{value:.1}")
+    let text = value.to_string();
+    if text.contains('.') {
+        text
     } else {
-        format!("{value:.6}")
+        text + ".0"
     }
 }
 
+/// Like [`fmt_f32`]; scene values are single precision to begin with.
 fn fmt_f64(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1_000_000.0 {
-        format!("{value:.1}")
-    } else {
-        format!("{value:.6}")
-    }
+    fmt_f32(value as f32)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_read_back_exactly() {
+        for value in [0.0, -1.0, 0.999_997_2, 1.0e-7, 0.1, 123_456.79, 2.0e9] {
+            let text = fmt_f32(value);
+            assert_eq!(text.parse::<f32>().expect("number"), value);
+            assert!(text.contains('.') && !text.contains('e'), "{text}");
+        }
+        assert_eq!(fmt_f64(f64::from(0.1f32)), "0.1");
+    }
     use c3d_project::Project;
     use c3d_scene_doc::Entity;
     use c3d_scene_schema::{MaterialBinding, MeshRef};
