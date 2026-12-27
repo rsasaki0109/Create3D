@@ -8,3 +8,4 @@
 *.swo
 project.c3d/
 *.c3dpkg
+__pycache__/
