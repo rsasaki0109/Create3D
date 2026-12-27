@@ -16,7 +16,7 @@ pub const INSTRUCTIONS: &str = "\
 Create3D models 3D objects from JSON recipes. Work in a loop: call `recipe_reference` once, \
 `model_build` a recipe, look at the returned image and measurements, then correct it with \
 `model_set_parameters` or another `model_build` under the same name. `render` shows other \
-angles; `export` writes GLB or USD. `project` is a directory path, created on first build.";
+angles; `mesh_import` brings in existing meshes to modify; `export` writes GLB or USD. `project` is a directory path, created on first build.";
 
 type Content = Vec<Value>;
 type ToolResult = Result<Content, String>;
@@ -96,7 +96,7 @@ pub fn definitions() -> Value {
         ),
         tool(
             "scene_list",
-            "List models and all entities with ids, parents, and transforms.",
+            "List models, imported meshes, and all entities with ids, parents, and transforms.",
             true,
             json!({ "project": project }),
             &["project"]
@@ -129,8 +129,24 @@ pub fn definitions() -> Value {
             &["project"]
         ),
         tool(
+            "mesh_import",
+            "Make an existing mesh usable in recipes as {\"op\": \"mesh\", \"name\": ...}, so it can \
+             be cut, joined, and hollowed. Give either `path` (.glb, .gltf, .stl, .dae) or \
+             `entity` (with everything below it, in world coordinates). Returns its size; \
+             the scene is unchanged. Creates the project if missing.",
+            false,
+            json!({
+                "project": project,
+                "name": { "type": "string", "description": "Name for recipes; replaces an earlier import" },
+                "path": { "type": "string" },
+                "entity": { "type": "string", "description": "Entity id" }
+            }),
+            &["project", "name"]
+        ),
+        tool(
             "import_gltf",
-            "Import a .glb or .gltf file into a project (created if missing).",
+            "Place a .glb or .gltf file in the scene as is, with its materials. To modify the \
+             geometry use mesh_import. Creates the project if missing.",
             false,
             json!({ "project": project, "path": { "type": "string" } }),
             &["project", "path"]
@@ -156,6 +172,7 @@ pub fn call(name: &str, arguments: Value) -> Option<ToolResult> {
         "entity_transform" => parse(arguments).and_then(entity_transform),
         "entity_delete" => parse(arguments).and_then(entity_delete),
         "render" => parse(arguments).and_then(render),
+        "mesh_import" => parse(arguments).and_then(mesh_import),
         "import_gltf" => parse(arguments).and_then(import_gltf),
         "export" => parse(arguments).and_then(export),
         _ => return None,
@@ -244,8 +261,9 @@ struct BuildArgs {
 
 fn model_build(args: BuildArgs) -> ToolResult {
     let recipe = Recipe::from_value(args.recipe).map_err(|err| err.to_string())?;
-    // Check the recipe before creating a directory for it.
-    recipe.parts().map_err(|err| err.to_string())?;
+    if !args.project.join("manifest.c3d.toml").is_file() {
+        Project::check_first_recipe(&recipe).map_err(|err| err.to_string())?;
+    }
     let camera = Camera::new(args.views, args.size);
     camera.views()?;
     build(&mut open_or_create(&args.project)?, &recipe, &camera)
@@ -358,7 +376,8 @@ fn scene_list(args: ProjectArgs) -> ToolResult {
         })
         .collect();
     let models = project.model_names().map_err(|err| err.to_string())?;
-    let mut value = json!({ "models": models, "entities": entities });
+    let mut value =
+        json!({ "models": models, "meshes": project.solid_names(), "entities": entities });
     round(&mut value);
     Ok(vec![text(value.to_string())])
 }
@@ -453,6 +472,50 @@ fn render(args: RenderArgs) -> ToolResult {
 struct FileArgs {
     project: PathBuf,
     path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeshImportArgs {
+    project: PathBuf,
+    name: String,
+    path: Option<PathBuf>,
+    entity: Option<String>,
+}
+
+fn mesh_import(args: MeshImportArgs) -> ToolResult {
+    let mut ids = UlidGenerator::new();
+    let report = match (&args.path, &args.entity) {
+        (Some(path), None) => {
+            if !path.is_file() {
+                return Err(format!("no file at `{}`", path.display()));
+            }
+            open_or_create(&args.project)?.import_solid(&mut ids, &args.name, path)
+        }
+        (None, Some(id)) => {
+            let mut project = open(&args.project)?;
+            let id = entity(&project, id)?;
+            project.solid_from_entity(&mut ids, &args.name, id)
+        }
+        _ => return Err("give either `path` or `entity`".into()),
+    }
+    .map_err(|err| err.to_string())?;
+    let mut value = serde_json::to_value(&report).map_err(|err| err.to_string())?;
+    round(&mut value);
+    let mut content = vec![text(value.to_string())];
+    if !report.watertight {
+        content.push(text(
+            "The mesh is not watertight. Holes will be capped and open sheets without \
+             thickness will vanish; check the first build carefully.",
+        ));
+    }
+    if report.size.iter().any(|s| *s > 50.0) {
+        content.push(text(
+            "The mesh is over 50 m across. If the file is in millimeters, use \
+             \"scale\": 0.001 on the mesh shape.",
+        ));
+    }
+    Ok(content)
 }
 
 fn import_gltf(args: FileArgs) -> ToolResult {

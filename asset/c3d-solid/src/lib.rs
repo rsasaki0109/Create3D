@@ -11,6 +11,7 @@
 mod analyze;
 mod decimate;
 mod expr;
+mod field;
 mod mesher;
 mod recipe;
 mod shading;
@@ -21,8 +22,9 @@ use serde::Serialize;
 use thiserror::Error;
 
 pub use analyze::{analyze_mesh, MeshReport};
+pub use field::MeshField;
 pub use recipe::{Part, Recipe, DEFAULT_RESOLUTION, MAX_RESOLUTION, MIN_RESOLUTION};
-pub use shape::Shape;
+pub use shape::{MeshSource, Shape};
 
 /// Failure to parse or build a recipe. Messages carry the JSON path of the fault.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -66,14 +68,23 @@ pub struct PartReport {
     pub cell_size: f64,
     /// Largest sampled distance between the mesh and the exact shape, in meters.
     pub max_deviation: f64,
+    /// Farthest sampled vertex of an imported mesh from the built surface, in meters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_detail_loss: Option<f64>,
     /// Problems worth fixing, such as features too small for the resolution.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
-/// Build every part of a recipe.
-pub fn build_recipe(recipe: &Recipe) -> Result<Vec<BuiltPart>, SolidError> {
-    recipe.parts()?.iter().map(build_part).collect()
+/// Build every part of a recipe, taking `mesh` shapes from `meshes`.
+pub fn build_recipe(
+    recipe: &Recipe,
+    meshes: &MeshSource<'_>,
+) -> Result<Vec<BuiltPart>, SolidError> {
+    let parts = recipe.parts(meshes)?;
+    mesher::parallel_map(&parts, build_part)
+        .into_iter()
+        .collect()
 }
 
 fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
@@ -114,6 +125,14 @@ fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
             report.shells
         ));
     }
+    // Compare the other way round too: imported detail finer than the grid is
+    // missing from the result, which `max_deviation` cannot see.
+    let kept: Vec<Vec3> = part
+        .shape
+        .mesh_points(4000)
+        .into_iter()
+        .filter(|p| part.shape.distance(*p).abs() < cell_size * 1e-3)
+        .collect();
     let mesh = shading::render_mesh(&indexed, &part.shape, cell_size);
     if report.watertight && !analyze_mesh(&mesh).watertight {
         warnings.push(
@@ -121,6 +140,18 @@ fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
              engines may reject. Overlap the pieces slightly or leave a gap."
                 .into(),
         );
+    }
+    let max_detail_loss = if kept.is_empty() {
+        None
+    } else {
+        let built = MeshField::new(&mesh).map_err(|err| SolidError::new(&part.path, err))?;
+        Some(kept.iter().map(|p| built.unsigned(*p)).fold(0.0, f64::max))
+    };
+    if let Some(loss) = max_detail_loss.filter(|loss| *loss > cell_size) {
+        warnings.push(format!(
+            "imported detail up to {loss:.6} m from the built surface was lost; raise \
+             `resolution` (max {MAX_RESOLUTION}) or cut the mesh into several parts."
+        ));
     }
     Ok(BuiltPart {
         name: part.name.clone(),
@@ -130,6 +161,7 @@ fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
             mesh: report,
             cell_size,
             max_deviation,
+            max_detail_loss,
             warnings,
         },
     })

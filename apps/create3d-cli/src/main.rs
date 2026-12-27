@@ -53,6 +53,21 @@ enum Command {
         #[arg(long, default_value = "create3d-project")]
         name: String,
     },
+    /// Import a mesh file for use in recipes as `{ "op": "mesh", "name": ... }`.
+    ImportMesh {
+        /// glTF/GLB, STL or Collada source file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Project output directory.
+        #[arg(long)]
+        output: PathBuf,
+        /// Mesh name used in recipes.
+        #[arg(long)]
+        mesh: String,
+        /// Project name when creating a new project.
+        #[arg(long, default_value = "create3d-project")]
+        name: String,
+    },
     /// Render a project's meshes to a PNG on the CPU.
     Render {
         /// Existing project directory.
@@ -184,6 +199,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             output,
             name,
         } => build_model(recipe, output, name),
+        Command::ImportMesh {
+            input,
+            output,
+            mesh,
+            name,
+        } => import_mesh(input, output, mesh, name),
         Command::Render {
             project,
             output,
@@ -259,13 +280,29 @@ fn build_model(
     name: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let recipe = Recipe::from_value(serde_json::from_str(&std::fs::read_to_string(recipe)?)?)?;
-    recipe.parts()?;
+    let mut project = if output.join("manifest.c3d.toml").is_file() {
+        Project::open(&output)?
+    } else {
+        Project::check_first_recipe(&recipe)?;
+        Project::create(&output, name)?
+    };
+    let report = project.build_model(&mut UlidGenerator::new(), &recipe)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn import_mesh(
+    input: PathBuf,
+    output: PathBuf,
+    mesh: String,
+    name: String,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut project = if output.join("manifest.c3d.toml").is_file() {
         Project::open(&output)?
     } else {
         Project::create(&output, name)?
     };
-    let report = project.build_model(&mut UlidGenerator::new(), &recipe)?;
+    let report = project.import_solid(&mut UlidGenerator::new(), &mesh, &input)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

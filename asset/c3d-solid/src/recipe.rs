@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{expr, Shape, SolidError};
+use crate::{expr, MeshSource, Shape, SolidError};
 
 /// Grid cells along the longest axis when a recipe does not say.
 pub const DEFAULT_RESOLUTION: u32 = 96;
@@ -66,7 +66,7 @@ impl Recipe {
     }
 
     /// Evaluate expressions and validate every part.
-    pub fn parts(&self) -> Result<Vec<Part>, SolidError> {
+    pub fn parts(&self, meshes: &MeshSource<'_>) -> Result<Vec<Part>, SolidError> {
         if self.name.trim().is_empty() {
             return Err(SolidError::new("name", "must not be empty"));
         }
@@ -125,7 +125,7 @@ impl Recipe {
                 name: raw.name,
                 color,
                 resolution,
-                shape: Shape::parse(raw.shape, &format!("{path}.shape"))?,
+                shape: Shape::parse(raw.shape, &format!("{path}.shape"), meshes)?,
                 path,
             });
         }

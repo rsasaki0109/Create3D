@@ -13,6 +13,7 @@ use c3d_solid::{build_recipe, BuiltPart, PartReport, Recipe};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProjectError, ProjectResult};
+use crate::solid_source::matrix as local_matrix;
 use crate::Project;
 
 /// Result of building a parametric model.
@@ -63,7 +64,8 @@ impl Project {
         } else {
             None
         };
-        let built = build_recipe(recipe).map_err(|err| ProjectError::Recipe(err.to_string()))?;
+        let built = build_recipe(recipe, &self.solid_source())
+            .map_err(|err| ProjectError::Recipe(err.to_string()))?;
 
         let mut operations = Vec::new();
         let root = previous
@@ -144,6 +146,19 @@ impl Project {
         })
     }
 
+    /// Check a recipe that is about to start a new project, before creating it.
+    pub fn check_first_recipe(recipe: &Recipe) -> ProjectResult<()> {
+        recipe
+            .parts(&|name| {
+                Err(format!(
+                    "no imported mesh named `{name}`; the project does not exist yet, \
+                     so import the mesh first"
+                ))
+            })
+            .map(|_| ())
+            .map_err(|err| ProjectError::Recipe(err.to_string()))
+    }
+
     /// Load the recipe a model was built from.
     pub fn model_recipe(&self, name: &str) -> ProjectResult<Recipe> {
         Ok(self.model_document(name)?.recipe)
@@ -202,13 +217,11 @@ impl Project {
         render_png(&instances, views, size).map_err(|err| ProjectError::Render(err.to_string()))
     }
 
-    fn world_matrix(&self, entity_id: EntityId) -> Mat4 {
+    pub(crate) fn world_matrix(&self, entity_id: EntityId) -> Mat4 {
         let mut matrix = Mat4::IDENTITY;
         let mut next = Some(entity_id);
         while let Some(entity) = next.and_then(|id| self.scene().get(id)) {
-            let t = entity.transform;
-            matrix =
-                Mat4::from_scale_rotation_translation(t.scale, t.rotation, t.translation) * matrix;
+            matrix = local_matrix(entity.transform) * matrix;
             next = entity.parent;
         }
         matrix

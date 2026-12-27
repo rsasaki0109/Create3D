@@ -29,7 +29,8 @@ paths the agent passes, with your user's permissions, and makes no network conne
 | `model_get` | Read a model's recipe back |
 | `scene_list`, `entity_transform`, `entity_delete` | Arrange the scene |
 | `render` | Look from other angles |
-| `import_gltf`, `export` | GLB/glTF in, GLB or USDA out |
+| `mesh_import` | Bring in GLB/glTF, STL, or Collada (or a scene entity) to cut, join, or hollow in recipes |
+| `import_gltf`, `export` | Place a GLB/glTF unchanged; write GLB or USDA |
 
 The recipe format is documented in
 [`recipe-reference.md`](../../apps/create3d-mcp/src/recipe-reference.md), the same text the agent sees.
@@ -39,6 +40,8 @@ The recipe format is documented in
 ```bash
 cargo run --release -p create3d-cli -- build \
   --recipe samples/recipes/quadcopter.json --output /tmp/drone.c3d
+cargo run --release -p create3d-cli -- import-mesh \
+  --input part.stl --output /tmp/drone.c3d --mesh part   # then use { "op": "mesh", "name": "part" }
 cargo run --release -p create3d-cli -- render --project /tmp/drone.c3d --output /tmp/drone.png
 ```
 
@@ -55,7 +58,8 @@ cargo run --release -p create3d-cli -- render --project /tmp/drone.c3d --output 
 - Curves are approximated on a grid; check `max_deviation`. Millimeter detail on a large part
   needs a higher `resolution` or its own part.
 - One color per part. No UVs, textures, bevel-by-edge, sculpting, rigging, or animation.
-- Imported meshes can be placed and rendered but not used in booleans.
+- Meshes used in recipes are resampled on the grid and lose materials and UVs; check
+  `max_detail_loss`. Holes are capped, and open sheets without thickness disappear.
 - Previews show meshes only, not point clouds or splats, and ignore textures.
 - MCP edits have no undo; go back by building the earlier recipe.
 - Do not edit a project from the desktop editor and an agent at the same time; the last save wins.

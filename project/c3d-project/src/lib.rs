@@ -13,6 +13,7 @@ mod pointcloud;
 mod project;
 mod recovery;
 mod robot;
+mod solid_source;
 mod template;
 
 pub use authoring::PrimitiveCreateReport;
@@ -21,7 +22,7 @@ pub use c3d_export_gsplat::GsplatExportReport;
 pub use c3d_export_ply::{PlyExportFormat, PlyExportOptions, PlyExportReport};
 pub use c3d_export_usd::UsdExportReport;
 pub use c3d_render_cpu::View;
-pub use c3d_solid::{Recipe, DEFAULT_RESOLUTION, MAX_RESOLUTION, MIN_RESOLUTION};
+pub use c3d_solid::{MeshReport, Recipe, DEFAULT_RESOLUTION, MAX_RESOLUTION, MIN_RESOLUTION};
 pub use error::{ProjectError, ProjectResult};
 pub use gsplat::GaussianSplatImportReport;
 pub use import::ImportReport;

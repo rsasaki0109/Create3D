@@ -1,8 +1,13 @@
+use std::sync::Arc;
+
 use c3d_core::math::{DQuat, DVec2};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{SolidError, Vec3};
+use crate::{MeshField, SolidError, Vec3};
+
+/// Finds an imported mesh by name; the error explains what is available.
+pub type MeshSource<'a> = dyn Fn(&str) -> Result<Arc<MeshField>, String> + 'a;
 
 const MAX_DEPTH: usize = 64;
 const MAX_COPIES: u32 = 1024;
@@ -23,18 +28,59 @@ pub struct Shape {
 
 #[derive(Debug, Clone)]
 enum Op {
-    Box { half: Vec3, round: f64 },
-    Sphere { radius: f64 },
-    Cylinder { radius: f64, half: f64, round: f64 },
-    Torus { radius: f64, tube: f64 },
-    Capsule { from: Vec3, to: Vec3, radius: f64 },
-    Extrude { points: Vec<DVec2>, half: f64 },
-    Revolve { points: Vec<DVec2> },
-    Union { children: Vec<Shape>, smooth: f64 },
-    Difference { children: Vec<Shape>, smooth: f64 },
-    Intersect { children: Vec<Shape>, smooth: f64 },
-    Shell { child: Box<Shape>, thickness: f64 },
-    Offset { child: Box<Shape>, distance: f64 },
+    Box {
+        half: Vec3,
+        round: f64,
+    },
+    Sphere {
+        radius: f64,
+    },
+    Cylinder {
+        radius: f64,
+        half: f64,
+        round: f64,
+    },
+    Torus {
+        radius: f64,
+        tube: f64,
+    },
+    Capsule {
+        from: Vec3,
+        to: Vec3,
+        radius: f64,
+    },
+    Extrude {
+        points: Vec<DVec2>,
+        half: f64,
+    },
+    Revolve {
+        points: Vec<DVec2>,
+    },
+    Union {
+        children: Vec<Shape>,
+        smooth: f64,
+    },
+    Difference {
+        children: Vec<Shape>,
+        smooth: f64,
+    },
+    Intersect {
+        children: Vec<Shape>,
+        smooth: f64,
+    },
+    Shell {
+        child: Box<Shape>,
+        thickness: f64,
+    },
+    Offset {
+        child: Box<Shape>,
+        distance: f64,
+    },
+    /// `flip` is -1 on mirrored axes.
+    Mesh {
+        field: Arc<MeshField>,
+        flip: Vec3,
+    },
 }
 
 /// JSON form of an operation, after `at`, `rotate` and `scale` are taken off.
@@ -100,6 +146,9 @@ enum RawOp {
         child: Value,
         distance: f64,
     },
+    Mesh {
+        name: String,
+    },
     Mirror {
         child: Value,
         axis: Axis,
@@ -144,9 +193,12 @@ impl Axis {
 
 impl Shape {
     /// Parse and validate a shape; `path` prefixes error locations.
-    pub fn parse(value: Value, path: &str) -> Result<Self, SolidError> {
-        let mut budget = MAX_NODES;
-        parse(value, path, 0, &mut budget)
+    pub fn parse(value: Value, path: &str, meshes: &MeshSource<'_>) -> Result<Self, SolidError> {
+        let mut context = Context {
+            budget: MAX_NODES,
+            meshes,
+        };
+        parse(value, path, 0, &mut context)
     }
 
     /// Lower bound on the signed distance to the surface; negative inside.
@@ -155,10 +207,18 @@ impl Shape {
         self.op.distance(p) * self.scale
     }
 
-    /// Outward unit normal estimated with central differences.
+    /// Outward unit normal from differences at the corners of a small tetrahedron.
     pub(crate) fn normal(&self, p: Vec3, step: f64) -> Vec3 {
-        let axis = |d: Vec3| self.distance(p + d * step) - self.distance(p - d * step);
-        Vec3::new(axis(Vec3::X), axis(Vec3::Y), axis(Vec3::Z)).normalize_or_zero()
+        [
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(1.0, -1.0, -1.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(-1.0, -1.0, 1.0),
+        ]
+        .into_iter()
+        .map(|d| d * self.distance(p + d * step))
+        .sum::<Vec3>()
+        .normalize_or_zero()
     }
 
     /// Box guaranteed to contain the solid.
@@ -191,7 +251,8 @@ impl Shape {
             Op::Torus { tube, .. } => tube * 2.0,
             Op::Capsule { radius, .. } => radius * 2.0,
             Op::Extrude { half, .. } => half * 2.0,
-            Op::Revolve { .. } => f64::INFINITY,
+            // Lost mesh detail is measured after the build instead.
+            Op::Revolve { .. } | Op::Mesh { .. } => f64::INFINITY,
             Op::Union { children, .. }
             | Op::Difference { children, .. }
             | Op::Intersect { children, .. } => children
@@ -202,6 +263,25 @@ impl Shape {
             Op::Offset { child, distance } => child.smallest_feature() + distance.max(0.0) * 2.0,
         };
         local * self.scale
+    }
+
+    /// Vertices of the imported meshes inside this shape, placed in its parent's space.
+    pub(crate) fn mesh_points(&self, limit: usize) -> Vec<Vec3> {
+        let points = match &self.op {
+            Op::Mesh { field, flip } => field.sample(limit).map(|p| p * *flip).collect(),
+            Op::Union { children, .. }
+            | Op::Difference { children, .. }
+            | Op::Intersect { children, .. } => children
+                .iter()
+                .flat_map(|c| c.mesh_points(limit.div_ceil(children.len())))
+                .collect(),
+            Op::Shell { child, .. } | Op::Offset { child, .. } => child.mesh_points(limit),
+            _ => Vec::new(),
+        };
+        points
+            .into_iter()
+            .map(|p| self.rotation * (p * self.scale) + self.at)
+            .collect()
     }
 
     fn placed(op: Op) -> Self {
@@ -273,6 +353,10 @@ impl Shape {
             Op::Offset { child, distance } => Op::Offset {
                 child: Box::new(child.mirrored(axis)),
                 distance: *distance,
+            },
+            Op::Mesh { field, flip: old } => Op::Mesh {
+                field: field.clone(),
+                flip: flip(*old),
             },
             symmetric @ (Op::Box { .. }
             | Op::Sphere { .. }
@@ -346,6 +430,7 @@ impl Op {
                 d.max(-(d + thickness))
             }
             Op::Offset { child, distance } => child.distance(p) - distance,
+            Op::Mesh { field, flip } => field.distance(p * *flip),
         }
     }
 
@@ -397,6 +482,10 @@ impl Op {
                 .fold((Vec3::NEG_INFINITY, Vec3::INFINITY), |(lo, hi), (a, b)| {
                     (lo.max(a), hi.min(b))
                 }),
+            Op::Mesh { field, flip } => {
+                let (a, b) = field.bounds();
+                ((a * *flip).min(b * *flip), (a * *flip).max(b * *flip))
+            }
             Op::Shell { child, .. } => child.bounds(),
             Op::Offset { child, distance } => {
                 let (lo, hi) = child.bounds();
@@ -445,17 +534,23 @@ fn polygon_distance(points: &[DVec2], p: DVec2, revolved: bool) -> f64 {
     }
 }
 
+struct Context<'a> {
+    /// Shapes left before the part counts as too complex.
+    budget: usize,
+    meshes: &'a MeshSource<'a>,
+}
+
 fn parse(
     mut value: Value,
     path: &str,
     depth: usize,
-    budget: &mut usize,
+    context: &mut Context<'_>,
 ) -> Result<Shape, SolidError> {
     let fail = |message: String| SolidError::new(path, message);
     if depth > MAX_DEPTH {
         return Err(fail(format!("shapes are nested deeper than {MAX_DEPTH}")));
     }
-    spend(budget, 1, path)?;
+    spend(context, 1, path)?;
     let Some(object) = value.as_object_mut() else {
         return Err(fail("expected a shape object with an `op` field".into()));
     };
@@ -514,7 +609,7 @@ fn parse(
         children
             .into_iter()
             .enumerate()
-            .map(|(i, c)| parse(c, &format!("{path}.children[{i}]"), depth + 1, budget))
+            .map(|(i, c)| parse(c, &format!("{path}.children[{i}]"), depth + 1, context))
             .collect()
     };
 
@@ -588,7 +683,7 @@ fn parse(
         RawOp::Extrude { points, height } => {
             positive(&[("height", height)])?;
             Op::Extrude {
-                points: outline(points, path, budget)?,
+                points: outline(points, path, context)?,
                 half: height * 0.5,
             }
         }
@@ -599,7 +694,7 @@ fn parse(
                 ));
             }
             Op::Revolve {
-                points: outline(points, path, budget)?,
+                points: outline(points, path, context)?,
             }
         }
         RawOp::Union { children, smooth } => {
@@ -626,25 +721,29 @@ fn parse(
         RawOp::Shell { child, thickness } => {
             positive(&[("thickness", thickness)])?;
             Op::Shell {
-                child: Box::new(parse(child, &format!("{path}.child"), depth + 1, budget)?),
+                child: Box::new(parse(child, &format!("{path}.child"), depth + 1, context)?),
                 thickness,
             }
         }
         RawOp::Offset { child, distance } => Op::Offset {
-            child: Box::new(parse(child, &format!("{path}.child"), depth + 1, budget)?),
+            child: Box::new(parse(child, &format!("{path}.child"), depth + 1, context)?),
             distance,
         },
+        RawOp::Mesh { name } => Op::Mesh {
+            field: (context.meshes)(&name).map_err(fail)?,
+            flip: Vec3::ONE,
+        },
         RawOp::Mirror { child, axis } => {
-            let before = *budget;
-            let child = parse(child, &format!("{path}.child"), depth + 1, budget)?;
-            spend(budget, before - *budget, path)?;
+            let before = context.budget;
+            let child = parse(child, &format!("{path}.child"), depth + 1, context)?;
+            spend(context, before - context.budget, path)?;
             Op::Union {
                 children: vec![child.mirrored(axis), child],
                 smooth: 0.0,
             }
         }
         RawOp::LinearArray { child, count, step } => {
-            copies(child, count, path, depth, budget, |i| Shape {
+            copies(child, count, path, depth, context, |i| Shape {
                 at: Vec3::from(step) * f64::from(i),
                 ..Shape::placed(Op::Sphere { radius: 1.0 })
             })?
@@ -662,7 +761,7 @@ fn parse(
                 count.saturating_sub(1).max(1)
             };
             let step = angle.to_radians() / f64::from(gaps.max(1));
-            copies(child, count, path, depth, budget, |i| {
+            copies(child, count, path, depth, context, |i| {
                 Shape::placed(Op::Sphere { radius: 1.0 })
                     .with_rotation(DQuat::from_axis_angle(axis.unit(), step * f64::from(i)))
             })?
@@ -685,7 +784,7 @@ fn copies(
     count: u32,
     path: &str,
     depth: usize,
-    budget: &mut usize,
+    context: &mut Context<'_>,
     place: impl Fn(u32) -> Shape,
 ) -> Result<Op, SolidError> {
     if !(1..=MAX_COPIES).contains(&count) {
@@ -694,9 +793,13 @@ fn copies(
             format!("`count` must be 1 to {MAX_COPIES}, got {count}"),
         ));
     }
-    let before = *budget;
-    let child = parse(child, &format!("{path}.child"), depth + 1, budget)?;
-    spend(budget, (before - *budget) * (count as usize - 1), path)?;
+    let before = context.budget;
+    let child = parse(child, &format!("{path}.child"), depth + 1, context)?;
+    spend(
+        context,
+        (before - context.budget) * (count as usize - 1),
+        path,
+    )?;
     Ok(Op::Union {
         children: (0..count)
             .map(|i| {
@@ -712,8 +815,8 @@ fn copies(
     })
 }
 
-fn spend(budget: &mut usize, amount: usize, path: &str) -> Result<(), SolidError> {
-    *budget = budget.checked_sub(amount).ok_or_else(|| {
+fn spend(context: &mut Context<'_>, amount: usize, path: &str) -> Result<(), SolidError> {
+    context.budget = context.budget.checked_sub(amount).ok_or_else(|| {
         SolidError::new(
             path,
             format!("part expands to more than {MAX_NODES} shapes; split it into several parts"),
@@ -725,9 +828,9 @@ fn spend(budget: &mut usize, amount: usize, path: &str) -> Result<(), SolidError
 fn outline(
     points: Vec<[f64; 2]>,
     path: &str,
-    budget: &mut usize,
+    context: &mut Context<'_>,
 ) -> Result<Vec<DVec2>, SolidError> {
-    spend(budget, points.len(), path)?;
+    spend(context, points.len(), path)?;
     let mut points: Vec<DVec2> = points.into_iter().map(DVec2::from).collect();
     points.dedup();
     if points.len() > 1 && points.first() == points.last() {

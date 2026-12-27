@@ -2,6 +2,10 @@ use serde_json::{json, Value};
 
 use super::*;
 
+fn no_meshes(name: &str) -> Result<std::sync::Arc<MeshField>, String> {
+    Err(format!("no mesh `{name}`"))
+}
+
 fn build(shape: Value) -> BuiltPart {
     build_at(shape, 48)
 }
@@ -12,7 +16,7 @@ fn build_at(shape: Value, resolution: u32) -> BuiltPart {
         "parts": [{ "name": "part", "shape": shape }]
     }))
     .expect("recipe");
-    let part = build_recipe(&recipe).expect("build").remove(0);
+    let part = build_recipe(&recipe, &no_meshes).expect("build").remove(0);
     assert!(part.report.mesh.watertight, "{:?}", part.report);
     part.mesh.validate().expect("valid asset");
     // The stored f32 render mesh must stay closed too, unless flagged.
@@ -29,7 +33,7 @@ fn build_at(shape: Value, resolution: u32) -> BuiltPart {
 
 fn error(recipe: Value) -> String {
     Recipe::from_value(recipe)
-        .and_then(|r| build_recipe(&r))
+        .and_then(|r| build_recipe(&r, &no_meshes))
         .expect_err("must fail")
         .to_string()
 }
@@ -157,8 +161,12 @@ fn drilled_plate_has_expected_volume() {
 fn mirror_reflects_rotated_children() {
     let arm =
         json!({ "op": "box", "size": [1, 0.2, 0.3], "at": [1, 0.4, 0], "rotate": [10, 20, 30] });
-    let shape =
-        Shape::parse(json!({ "op": "mirror", "axis": "x", "child": arm }), "s").expect("ok");
+    let shape = Shape::parse(
+        json!({ "op": "mirror", "axis": "x", "child": arm }),
+        "s",
+        &no_meshes,
+    )
+    .expect("ok");
     for p in [[0.9, 0.5, 0.1], [1.4, 0.7, -0.2], [0.3, 0.1, 0.2]] {
         let p = Vec3::from(p);
         let q = Vec3::new(-p.x, p.y, p.z);
@@ -197,7 +205,7 @@ fn parameters_drive_geometry() {
               "child": { "op": "box", "size": ["=width", "=half", "=max(half, 0.1) + 2 * 0.1"] } } }]
     }))
     .expect("recipe");
-    let report = &build_recipe(&recipe).expect("build")[0].report;
+    let report = &build_recipe(&recipe, &no_meshes).expect("build")[0].report;
     assert_eq!(report.mesh.shells, 3);
     close(report.mesh.volume, 3.0 * 0.4 * 0.2 * 0.4, 1e-5);
 }
@@ -220,7 +228,7 @@ fn undersampled_details_are_reported() {
         ]}}
     ]}))
     .expect("recipe");
-    let part = build_recipe(&recipe).expect("build").remove(0);
+    let part = build_recipe(&recipe, &no_meshes).expect("build").remove(0);
     assert!(part.report.warnings[0].contains("smallest feature"));
 }
 
@@ -278,9 +286,148 @@ fn normals_follow_the_exact_surface() {
 fn sample_recipe_builds() {
     let text = include_str!("../../../samples/recipes/quadcopter.json");
     let recipe = Recipe::from_value(serde_json::from_str(text).expect("json")).expect("recipe");
-    for part in build_recipe(&recipe).expect("build") {
+    for part in build_recipe(&recipe, &no_meshes).expect("build") {
         assert!(part.report.mesh.watertight, "{}", part.name);
         assert!(part.report.mesh.triangles < 15_000, "{}", part.name);
         assert!(part.report.max_deviation < part.report.cell_size * 0.5);
     }
+}
+
+/// Build a shape that refers to `source` as the mesh "src".
+fn build_with(source: &MeshAssetData, shape: Value, resolution: u32) -> BuiltPart {
+    let field = std::sync::Arc::new(MeshField::new(source).expect("field"));
+    let recipe = Recipe::from_value(json!({ "name": "t", "resolution": resolution,
+        "parts": [{ "name": "a", "shape": shape }] }))
+    .expect("recipe");
+    let part = build_recipe(&recipe, &|_| Ok(field.clone()))
+        .expect("build")
+        .remove(0);
+    assert!(part.report.mesh.watertight, "{:?}", part.report);
+    part
+}
+
+fn l_block() -> MeshAssetData {
+    let l = json!([[0, 0], [2, 0], [2, 1], [1, 1], [1, 2], [0, 2]]);
+    build(json!({ "op": "extrude", "points": l, "height": 1 })).mesh
+}
+
+#[test]
+fn imported_meshes_take_part_in_booleans() {
+    let source = l_block();
+    let same = build_with(&source, json!({ "op": "mesh", "name": "src" }), 64);
+    close(same.report.mesh.volume, 3.0, 1e-5);
+    assert!(same.report.max_detail_loss.expect("measured") < 1e-5);
+    // Remove the short leg with a flush cutter, leaving a plain box.
+    let cut = build_with(
+        &source,
+        json!({ "op": "difference", "children": [
+            { "op": "mesh", "name": "src", "rotate": [0, 90, 0], "scale": 0.5 },
+            { "op": "box", "size": [1, 1, 1], "at": [0, 1, 0] }
+        ]}),
+        64,
+    );
+    close(cut.report.mesh.volume, 0.25, 1e-5);
+}
+
+#[test]
+fn mirrored_meshes_reflect() {
+    let field = std::sync::Arc::new(MeshField::new(&l_block()).expect("field"));
+    let raw = json!({ "op": "mirror", "axis": "x", "child":
+        { "op": "mesh", "name": "s", "at": [3, 0, 0], "rotate": [0, 40, 15] } });
+    let shape = Shape::parse(raw, "s", &|_| Ok(field.clone())).expect("ok");
+    for p in [[3.5, 0.6, 0.1], [4.4, 1.0, -0.8], [2.5, 0.1, 0.2]] {
+        let p = Vec3::from(p);
+        let q = Vec3::new(-p.x, p.y, p.z);
+        assert!((shape.distance(p) - shape.distance(q)).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn messy_meshes_still_have_an_inside() {
+    let cube = build(json!({ "op": "box", "size": [1, 1, 1] })).mesh;
+    let mut inverted = cube.clone();
+    inverted
+        .indices
+        .chunks_exact_mut(3)
+        .for_each(|t| t.swap(0, 1));
+    let solid = json!({ "op": "mesh", "name": "src" });
+    close(
+        build_with(&inverted, solid.clone(), 32).report.mesh.volume,
+        1.0,
+        1e-5,
+    );
+
+    // Two overlapping cubes in one mesh become a single solid.
+    let mut doubled = cube.clone();
+    let offset = cube.positions.len() as u32;
+    doubled
+        .positions
+        .extend(cube.positions.iter().map(|p| [p[0] + 0.5, p[1], p[2]]));
+    doubled
+        .indices
+        .extend(cube.indices.iter().map(|i| i + offset));
+    doubled.normals.clear();
+    let merged = build_with(&doubled, solid.clone(), 48);
+    close(merged.report.mesh.volume, 1.5, 1e-5);
+    assert_eq!(merged.report.mesh.shells, 1);
+
+    // A missing side is capped with a bulge or dent instead of failing.
+    let mut open = cube;
+    let drop = |t: &[u32]| t.iter().all(|i| open.positions[*i as usize][1] > 0.49);
+    open.indices = open
+        .indices
+        .chunks_exact(3)
+        .filter(|t| !drop(t))
+        .flatten()
+        .copied()
+        .collect();
+    assert!(!analyze_mesh(&open).watertight);
+    let capped = build_with(&open, solid, 48).report.mesh;
+    assert!((0.6..1.3).contains(&capped.volume), "{capped:?}");
+    assert_eq!(capped.shells, 1);
+}
+
+#[test]
+fn winding_and_distance_match_brute_force() {
+    let shape = json!({ "op": "union", "children": [
+        { "op": "torus", "radius": 1, "tube": 0.3 }, { "op": "box", "size": [0.5, 2, 0.5] } ]});
+    let part = build(shape.clone());
+    let field = MeshField::new(&part.mesh).expect("field");
+    let exact = Shape::parse(shape, "s", &no_meshes).expect("shape");
+    let mut leaky = part.mesh.clone();
+    leaky.indices.truncate(leaky.indices.len() - 3);
+    let leaky = MeshField::new(&leaky).expect("field");
+    assert!(field.report().watertight && !leaky.report().watertight);
+    for i in 0..4000 {
+        let f = |k: f64| (f64::from(i) * k).fract() * 3.0 - 1.5;
+        let p = Vec3::new(f(0.618), f(0.414), f(0.732));
+        let (a, b) = (field.distance(p), exact.distance(p));
+        // Ray crossings and solid angles must agree away from the missing triangle.
+        if b.abs() > 0.05 {
+            assert_eq!(a < 0.0, leaky.distance(p) < 0.0, "{p}");
+        }
+        // Outside, both are true distances; inside, the union only gives a bound.
+        if b > 0.02 {
+            assert!((a - b).abs() < 0.02, "{p}: {a} {b}");
+        } else if b < -0.02 {
+            assert!(a < b + 0.02, "{p}: {a} {b}");
+        }
+    }
+}
+
+#[test]
+fn lost_import_detail_is_reported() {
+    let source = build_at(
+        json!({ "op": "union", "children": [
+            { "op": "box", "size": [1, 1, 1] },
+            { "op": "box", "size": [0.02, 0.4, 0.02], "at": [0, 0.6, 0] }
+        ]}),
+        200,
+    );
+    let coarse = build_with(&source.mesh, json!({ "op": "mesh", "name": "src" }), 12);
+    assert!(
+        coarse.report.warnings.iter().any(|w| w.contains("detail")),
+        "{:?}",
+        coarse.report
+    );
 }

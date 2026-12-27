@@ -4,6 +4,7 @@ AI agents can model without Blender.
 
 - **`create3d-mcp`** — MCP server: build parametric recipes, see and measure the result, adjust, export
 - **`c3d-solid`** — JSON recipes with expressions, primitives, booleans, blends, shells, arrays; closed manifold meshes with sharp edges
+- **Imported meshes in booleans** — GLB, STL, Collada, or scene entities become recipe shapes; leaky, inverted, and overlapping meshes are handled
 - **`c3d-render-cpu`** — multi-view PNG previews without a GPU
 - **CLI** — `build` and `render` commands
 - **Fix** — the built-in unit cube was inside out, so its normals and GLB exports pointed inward. Projects saved earlier keep the old mesh

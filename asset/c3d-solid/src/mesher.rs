@@ -249,12 +249,28 @@ impl Grid<'_> {
         if !self.inside[self.index(n)] {
             std::mem::swap(&mut a, &mut b);
         }
-        for _ in 0..26 {
-            let mid = (a + b) * 0.5;
-            if self.shape.distance(mid) < 0.0 {
-                a = mid;
+        // The field is close to linear here, so interpolating beats bisection. A root
+        // only counts once the sign flips right around it: seams inside a union also
+        // reach zero without being surface.
+        let (mut da, mut db) = (self.shape.distance(a), self.shape.distance(b));
+        for round in 0..40 {
+            let length = a.distance(b);
+            if length <= self.cell * 1e-7 {
+                break;
+            }
+            let t = if round % 3 == 2 {
+                0.5
             } else {
-                b = mid;
+                // Aim slightly past the root on alternating sides to pull in both ends.
+                let nudge = self.cell * 2e-8 / length * if round % 3 == 0 { 1.0 } else { -1.0 };
+                (da / (da - db) + nudge).clamp(0.0, 1.0)
+            };
+            let mid = a + (b - a) * t;
+            let d = self.shape.distance(mid);
+            if d < 0.0 {
+                (a, da) = (mid, d);
+            } else {
+                (b, db) = (mid, d);
             }
         }
         let point = (a + b) * 0.5;

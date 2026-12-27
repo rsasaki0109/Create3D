@@ -41,6 +41,17 @@ shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
 | `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
 | `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
 
+## Imported meshes
+
+`{ "op": "mesh", "name": "engine" }` uses a mesh brought in with `mesh_import`. It works
+anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `rotate`, `scale`.
+
+- STL files are often in millimeters with Z up: `"scale": 0.001, "rotate": [-90, 0, 0]`.
+- The mesh is resampled on the grid. `max_detail_loss` tells how far its original vertices are
+  from the result; start at `resolution` 160 or more for detailed meshes.
+- Materials, colors and UVs are not carried over. Leaky meshes work, but holes get capped.
+- To modify only one area, `intersect` and `difference` with boxes to split the mesh into parts.
+
 ## Combining
 
 | op | fields |
@@ -62,5 +73,6 @@ shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
 - `watertight`, `bad_edges`: closed manifold surface.
 - `shells`: connected surfaces. More than expected means floating pieces or sealed cavities.
 - `size`, `min`, `max`, `volume`, `area`: check them against what you intended.
+- `max_detail_loss`: only with imported meshes, see above.
 - `max_deviation`: sampled distance between mesh and exact shape.
 - In renders, magenta means you are looking at the inside of a surface.

@@ -181,6 +181,28 @@ fn model_measure_adjust_export() {
         assert!((angle - expected).abs() < 1e-3);
     }
 
+    // An entity can be turned into a solid and cut in another recipe.
+    client
+        .call(
+            "mesh_import",
+            json!({ "project": project, "name": "placed", "entity": root }),
+        )
+        .expect("mesh import");
+    let cut = client
+        .call(
+            "model_build",
+            json!({ "project": project, "size": 64, "recipe": {
+                "name": "cut", "resolution": 48, "parts": [{ "name": "a", "shape":
+                    { "op": "difference", "children": [
+                        { "op": "mesh", "name": "placed" },
+                        { "op": "box", "size": [1, 1, 1], "at": [0.5, 1, 0] }
+                    ]} }]
+            }}),
+        )
+        .expect("cut");
+    assert_eq!(body(&cut)["parts"][0]["watertight"], true);
+    assert!(body(&cut)["parts"][0]["max"][0].as_f64().expect("x").abs() < 1e-4);
+
     // The exported file must survive a round trip through the importer.
     let glb = temp.path().join("plate.glb");
     client

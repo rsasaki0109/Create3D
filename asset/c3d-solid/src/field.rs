@@ -1,0 +1,310 @@
+//! Signed distance to an arbitrary triangle mesh.
+//!
+//! The sign comes from the generalized winding number, so inverted, overlapping
+//! and leaky meshes, which are common in downloaded assets, still have an inside.
+
+use std::f64::consts::PI;
+
+use c3d_asset_mesh::MeshAssetData;
+use c3d_core::math::DQuat;
+
+use crate::{analyze_mesh, MeshReport, Vec3};
+
+const LEAF: usize = 4;
+/// Nodes farther than this many radii are treated as one oriented point.
+const FAR: f64 = 2.5;
+
+/// Triangle mesh prepared for use as a solid in recipes.
+#[derive(Debug, Clone)]
+pub struct MeshField {
+    /// Turned by `turn`, so that rays along +Z do not graze axis-aligned geometry.
+    triangles: Vec<[Vec3; 3]>,
+    turn: DQuat,
+    bounds: (Vec3, Vec3),
+    nodes: Vec<Node>,
+    report: MeshReport,
+}
+
+#[derive(Debug, Clone)]
+struct Node {
+    min: Vec3,
+    max: Vec3,
+    /// Area-weighted center, and radius around it containing all triangles.
+    center: Vec3,
+    radius: f64,
+    /// Sum of area vectors.
+    dipole: Vec3,
+    first: u32,
+    count: u32,
+    /// Second child; the first one directly follows its parent. Zero for leaves.
+    right: u32,
+}
+
+impl MeshField {
+    /// Index a mesh. Fails when no triangle has an area.
+    pub fn new(mesh: &MeshAssetData) -> Result<Self, String> {
+        mesh.validate().map_err(|err| err.to_string())?;
+        if mesh.positions.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("the mesh has non-finite positions".into());
+        }
+        let point = |i: u32| Vec3::from(mesh.positions[i as usize].map(f64::from));
+        let turn = DQuat::from_xyzw(0.2718, 0.3141, 0.1618, 0.8944).normalize();
+        let mut triangles: Vec<[Vec3; 3]> = mesh
+            .indices
+            .chunks_exact(3)
+            .map(|t| [point(t[0]), point(t[1]), point(t[2])])
+            .filter(|[a, b, c]| (*b - *a).cross(*c - *a) != Vec3::ZERO)
+            .collect();
+        if triangles.is_empty() {
+            return Err("the mesh has no triangles".into());
+        }
+        let bounds = triangles
+            .iter()
+            .flatten()
+            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(*p), hi.max(*p))
+            });
+        for p in triangles.iter_mut().flatten() {
+            *p = turn * *p;
+        }
+        let mut nodes = Vec::with_capacity(triangles.len());
+        split(&mut triangles, 0, &mut nodes);
+        Ok(Self {
+            triangles,
+            turn,
+            bounds,
+            nodes,
+            report: analyze_mesh(mesh),
+        })
+    }
+
+    /// Size and topology of the source mesh.
+    pub fn report(&self) -> &MeshReport {
+        &self.report
+    }
+
+    pub(crate) fn bounds(&self) -> (Vec3, Vec3) {
+        self.bounds
+    }
+
+    /// Up to `limit` evenly spread surface vertices.
+    pub(crate) fn sample(&self, limit: usize) -> impl Iterator<Item = Vec3> + '_ {
+        let step = self.triangles.len().div_ceil(limit);
+        self.triangles
+            .iter()
+            .step_by(step)
+            .map(|t| self.turn.conjugate() * t[0])
+    }
+
+    /// Lower bound on the distance to the solid's surface; negative inside.
+    pub(crate) fn distance(&self, p: Vec3) -> f64 {
+        let p = self.turn * p;
+        let distance = self.closest_distance(p);
+        // For closed meshes one ray gives the same number exactly, and much faster.
+        let winding = if self.report.watertight {
+            f64::from(self.crossings(0, p).abs())
+        } else {
+            self.winding(0, p).abs()
+        };
+        // Across a hole the winding number passes 1/2 away from any triangle.
+        // Shrinking the value there keeps the field continuous, so holes are
+        // capped smoothly. The factor is 1 everywhere around closed meshes.
+        let certainty = ((winding - 0.5).abs() * 4.0).min(1.0);
+        if winding > 0.5 {
+            -distance * certainty
+        } else {
+            distance * certainty
+        }
+    }
+
+    /// Distance to the closest triangle.
+    pub(crate) fn unsigned(&self, p: Vec3) -> f64 {
+        self.closest_distance(self.turn * p)
+    }
+
+    fn closest_distance(&self, p: Vec3) -> f64 {
+        let mut best = f64::INFINITY;
+        self.closest(0, p, &mut best);
+        best.sqrt()
+    }
+
+    fn closest(&self, index: usize, p: Vec3, best: &mut f64) {
+        let node = &self.nodes[index];
+        if node.right == 0 {
+            for triangle in self.leaf(node) {
+                *best = best.min(triangle_distance_squared(triangle, p));
+            }
+            return;
+        }
+        let gap = |child: usize| {
+            let node = &self.nodes[child];
+            p.distance_squared(p.clamp(node.min, node.max))
+        };
+        let (mut near, mut far) = (index + 1, node.right as usize);
+        let (mut near_gap, mut far_gap) = (gap(near), gap(far));
+        if far_gap < near_gap {
+            std::mem::swap(&mut near, &mut far);
+            std::mem::swap(&mut near_gap, &mut far_gap);
+        }
+        if near_gap < *best {
+            self.closest(near, p, best);
+        }
+        if far_gap < *best {
+            self.closest(far, p, best);
+        }
+    }
+
+    /// Signed count of surface crossings on the ray from `p` along +Z.
+    fn crossings(&self, index: usize, p: Vec3) -> i32 {
+        let node = &self.nodes[index];
+        if p.z > node.max.z
+            || p.x < node.min.x
+            || p.x > node.max.x
+            || p.y < node.min.y
+            || p.y > node.max.y
+        {
+            return 0;
+        }
+        if node.right == 0 {
+            return self.leaf(node).iter().map(|t| crossing(t, p)).sum();
+        }
+        self.crossings(index + 1, p) + self.crossings(node.right as usize, p)
+    }
+
+    /// How many times the surface wraps around `p`: 1 inside a closed mesh, 0 outside.
+    fn winding(&self, index: usize, p: Vec3) -> f64 {
+        let node = &self.nodes[index];
+        let offset = node.center - p;
+        let distance = offset.length();
+        if distance > node.radius * FAR {
+            return node.dipole.dot(offset) / (4.0 * PI * distance.powi(3));
+        }
+        if node.right == 0 {
+            return self
+                .leaf(node)
+                .iter()
+                .map(|t| solid_angle(t, p))
+                .sum::<f64>()
+                / (4.0 * PI);
+        }
+        self.winding(index + 1, p) + self.winding(node.right as usize, p)
+    }
+
+    fn leaf(&self, node: &Node) -> &[[Vec3; 3]] {
+        &self.triangles[node.first as usize..(node.first + node.count) as usize]
+    }
+}
+
+fn split(triangles: &mut [[Vec3; 3]], first: usize, nodes: &mut Vec<Node>) {
+    let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    let (mut center, mut dipole, mut total) = (Vec3::ZERO, Vec3::ZERO, 0.0);
+    for [a, b, c] in triangles.iter() {
+        min = min.min(*a).min(*b).min(*c);
+        max = max.max(*a).max(*b).max(*c);
+        let area = (*b - *a).cross(*c - *a) * 0.5;
+        dipole += area;
+        center += (*a + *b + *c) / 3.0 * area.length();
+        total += area.length();
+    }
+    let center = center / total;
+    let radius = triangles
+        .iter()
+        .flatten()
+        .map(|p| p.distance(center))
+        .fold(0.0, f64::max);
+    let index = nodes.len();
+    nodes.push(Node {
+        min,
+        max,
+        center,
+        radius,
+        dipole,
+        first: first as u32,
+        count: triangles.len() as u32,
+        right: 0,
+    });
+    if triangles.len() <= LEAF {
+        return;
+    }
+    let size = max - min;
+    let axis = (0..3)
+        .max_by(|a, b| size[*a].total_cmp(&size[*b]))
+        .unwrap_or(0);
+    let middle = triangles.len() / 2;
+    let key = |t: &[Vec3; 3]| t[0][axis] + t[1][axis] + t[2][axis];
+    triangles.select_nth_unstable_by(middle, |a, b| key(a).total_cmp(&key(b)));
+    let (low, high) = triangles.split_at_mut(middle);
+    split(low, first, nodes);
+    nodes[index].right = nodes.len() as u32;
+    split(high, first + middle, nodes);
+}
+
+/// 1 when the ray from `p` along +Z leaves through the triangle, -1 when it enters.
+fn crossing(t: &[Vec3; 3], p: Vec3) -> i32 {
+    let [a, b, c] = t.map(|v| v - p);
+    // Swapping the arguments negates the result exactly, zero counts as positive
+    // on one side only, so triangles sharing an edge never both miss or both hit.
+    let side = |a: Vec3, b: Vec3| {
+        let forward = (a.x, a.y) < (b.x, b.y);
+        let value = a.x * b.y - a.y * b.x;
+        (value, value > 0.0 || (value == 0.0 && forward))
+    };
+    let ((ab, sab), (bc, sbc), (ca, sca)) = (side(a, b), side(b, c), side(c, a));
+    let area = ab + bc + ca;
+    if sab != sbc || sbc != sca || area == 0.0 {
+        return 0;
+    }
+    let height = (bc * a.z + ca * b.z + ab * c.z) / area;
+    if height <= 0.0 {
+        0
+    } else if sab {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Signed solid angle of a triangle seen from `p` (Van Oosterom and Strackee).
+fn solid_angle(t: &[Vec3; 3], p: Vec3) -> f64 {
+    let [a, b, c] = t.map(|v| v - p);
+    let (la, lb, lc) = (a.length(), b.length(), c.length());
+    let numerator = a.dot(b.cross(c));
+    let denominator = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
+    2.0 * numerator.atan2(denominator)
+}
+
+/// Closest point on a triangle by Voronoi region (Ericson).
+fn triangle_distance_squared([a, b, c]: &[Vec3; 3], p: Vec3) -> f64 {
+    let (ab, ac, ap) = (*b - *a, *c - *a, p - *a);
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+    let closest = 'found: {
+        if d1 <= 0.0 && d2 <= 0.0 {
+            break 'found *a;
+        }
+        let bp = p - *b;
+        let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+        if d3 >= 0.0 && d4 <= d3 {
+            break 'found *b;
+        }
+        let vc = d1 * d4 - d3 * d2;
+        if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+            break 'found *a + ab * (d1 / (d1 - d3));
+        }
+        let cp = p - *c;
+        let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+        if d6 >= 0.0 && d5 <= d6 {
+            break 'found *c;
+        }
+        let vb = d5 * d2 - d1 * d6;
+        if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+            break 'found *a + ac * (d2 / (d2 - d6));
+        }
+        let va = d3 * d6 - d5 * d4;
+        if va <= 0.0 && d4 >= d3 && d5 >= d6 {
+            break 'found *b + (*c - *b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+        }
+        let sum = va + vb + vc;
+        *a + ab * (vb / sum) + ac * (vc / sum)
+    };
+    p.distance_squared(closest)
+}

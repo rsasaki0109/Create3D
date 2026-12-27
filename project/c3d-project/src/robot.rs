@@ -255,7 +255,7 @@ impl Project {
     }
 }
 
-fn load_urdf_mesh_file(path: &Path) -> ProjectResult<MeshAssetData> {
+pub(crate) fn load_urdf_mesh_file(path: &Path) -> ProjectResult<MeshAssetData> {
     let extension = path
         .extension()
         .and_then(|value| value.to_str())
