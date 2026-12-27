@@ -47,12 +47,32 @@ label { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; }
 #sliders label { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 4px 0; }
 #sliders input { grid-column: 1 / -1; width: 100%; height: 28px; margin: 0; }
 output { color: var(--dim); font-variant-numeric: tabular-nums; }
-textarea {
-  display: block; width: 100%; height: 44vh; min-height: 220px; resize: vertical; padding: 12px;
-  border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: inherit;
-  font: 14px/1.5 "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; white-space: pre; tab-size: 2;
+textarea, input[type=password] {
+  display: block; width: 100%; resize: vertical; padding: 10px 12px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--panel); color: inherit; font: inherit;
+}
+#recipe {
+  height: 44vh; min-height: 220px; font: 14px/1.5 "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; white-space: pre; tab-size: 2;
 }
 #actions { margin: 12px 0; }
+[inert] { opacity: .5; }
+#claude { margin-bottom: 16px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.row input { flex: 1 1 200px; width: auto; min-height: 40px; }
+#send { background: var(--accent); border-color: var(--accent); color: #1c1503; font-weight: 600; }
+#used, #key-note { color: var(--dim); font-size: 14px; }
+#key-form { margin-top: 12px; padding: 4px 14px 2px; border: 1px solid var(--line); border-radius: 8px; }
+#key-problem { margin: 8px 0 0; color: var(--accent); }
+#key-problem:empty { display: none; }
+#log { max-height: 38vh; overflow-y: auto; }
+#log:empty { display: none; }
+#log p { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#log .wish { margin-top: 12px; padding: 8px 12px; border-radius: 8px; background: var(--panel); }
+#log .progress, #log .step, #log .wait { color: var(--dim); font-size: 14px; }
+#log .step::before { content: "– "; }
+#log .note { color: var(--accent); }
+#log .wait::after { content: ""; animation: dots 1.6s steps(1) infinite; }
+@keyframes dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
 #problem { margin: 12px 0; padding: 10px 14px; border-radius: 8px; background: #4a1d1f; overflow-wrap: anywhere; }
 .scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
@@ -65,5 +85,5 @@ th:first-child, td:first-child { text-align: left; }
   main { grid-template-columns: minmax(0, 1fr); }
   #view { position: static; }
   #frame { max-width: none; }
-  textarea { font-size: 16px; }
+  textarea, #recipe { font-size: 16px; }
 }

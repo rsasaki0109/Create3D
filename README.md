@@ -45,7 +45,16 @@ See the [agent modeling guide](docs/guides/agent-modeling-guide.md). Pictures ca
 [rsasaki0109.github.io/Create3D](https://rsasaki0109.github.io/Create3D/) runs the modeler and renderer
 as WebAssembly: change a recipe, turn the model, play its animation, trace light, save GLB or USD.
 "Copy link" puts the model and the view into the address, so a link is all it takes to share them.
-Nothing is uploaded. To build the page into `target/web`:
+Nothing is uploaded, unless you ask Claude.
+
+"Ask Claude" changes the model, or makes a new one, from a description: Claude edits the recipe, builds it
+in the page, looks at the pictures and measurements, and corrects itself. This needs your own
+[Claude API](https://platform.claude.com/) key and is billed to it. The page has no server: the request, the
+recipe, and pictures of the model go straight from your browser to Anthropic's API. The key stays in memory
+until you reload or close the page; it is never stored or put in links. Best use one made for this, with a low
+spending limit.
+
+To build the page into `target/web` (needs Node.js):
 
 ```bash
 rustup target add wasm32-wasip1

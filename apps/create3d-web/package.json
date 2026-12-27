@@ -1,1 +1,9 @@
-{"type":"module"}
+{
+  "name": "create3d-web",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@anthropic-ai/sdk": "1.25.0",
+    "esbuild": "0.28.2"
+  }
+}

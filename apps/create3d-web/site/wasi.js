@@ -195,6 +195,19 @@ export class Wasi {
       this.files.set(path, null);
       return 0;
     },
+    path_rename: (folder, at, length, newFolder, newAt, newLength) => {
+      const from = this.#path(folder, at, length), to = this.#path(newFolder, newAt, newLength);
+      if (!this.files.has(from)) return NOENT;
+      if (this.files.has(to)) return EXIST; // Replacing is not needed here.
+      if (this.files.get(to.slice(0, to.lastIndexOf("/")) || "/") !== null) return NOENT;
+      if (from === "/" || to.startsWith(from + "/")) return INVAL;
+      for (const path of [...this.files.keys()]) {
+        if (path !== from && !path.startsWith(from + "/")) continue;
+        this.files.set(to + path.slice(from.length), this.files.get(path));
+        this.files.delete(path);
+      }
+      return 0;
+    },
     path_unlink_file: (folder, at, length) => {
       const path = this.#path(folder, at, length);
       if (!this.files.has(path)) return NOENT;

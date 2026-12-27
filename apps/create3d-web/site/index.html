@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://api.anthropic.com; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
 <title>Create3D in the browser</title>
 <meta name="description" content="Change a 3D model written as a JSON recipe, animate it, and render it with soft shadows and reflections, all in this page.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M16 3 28 10v13L16 30 4 23V10z' fill='%23f2b632'/><path d='M16 16v14L4 23V10z' fill='%23b9820f'/><path d='m16 16 12-6v13l-12 7z' fill='%23d99d1c'/></svg>">
@@ -11,7 +13,7 @@
 <body>
 <header>
   <h1>Create3D</h1>
-  <p>A Rust modeler and path tracer, running in this page. Nothing is uploaded.</p>
+  <p>A Rust modeler and path tracer, running in this page. Your model stays here unless you share it or ask Claude about it.</p>
   <a href="https://github.com/rsasaki0109/Create3D">Source on GitHub</a>
 </header>
 <main>
@@ -36,6 +38,32 @@
   </section>
   <section id="model" aria-label="Model">
     <nav id="samples" aria-label="Samples"></nav>
+    <section id="claude" aria-label="Ask Claude">
+      <div id="log" role="log" tabindex="0" aria-label="Conversation"></div>
+      <form id="ask">
+        <label for="wish">Ask Claude to change the model, or to make a new one</label>
+        <textarea id="wish" rows="2" placeholder="Make the antenna longer and the body dark green"></textarea>
+        <div class="row">
+          <button id="send" type="submit">Ask Claude</button>
+          <button id="stop" type="button" hidden>Stop</button>
+          <button id="undo" type="button" hidden>Undo</button>
+          <button id="forget" type="button" hidden>Forget key</button>
+          <span id="used"></span>
+        </div>
+      </form>
+      <form id="key-form" hidden>
+        <label for="key">Your Claude API key</label>
+        <div class="row">
+          <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-…" aria-describedby="key-problem key-note">
+          <button type="submit">Use key</button>
+        </div>
+        <p id="key-problem" role="alert"></p>
+        <p id="key-note">Your words, the recipe, and pictures of the model go straight from this page to Anthropic's
+          API, which bills your key. The key is kept in memory until you reload or close this page, and is
+          never saved or put in links. Best use one made for this, with a low spending limit:
+          <a href="https://platform.claude.com/" target="_blank" rel="noopener">Claude Console</a>.</p>
+      </form>
+    </section>
     <div id="sliders"></div>
     <label for="recipe">Recipe</label>
     <textarea id="recipe" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
