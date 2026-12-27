@@ -28,7 +28,9 @@ jobs:
       - name: Build
         run: apps/create3d-web/build.sh target/web
       - name: Test without a browser
-        run: node apps/create3d-web/tests/node.mjs target/web/create3d.wasm samples/recipes
+        run: |
+          node apps/create3d-web/tests/node.mjs target/web/create3d.wasm samples/recipes
+          node apps/create3d-web/tests/ask.mjs target/web/anthropic.js
       - uses: actions/upload-pages-artifact@v3
         with:
           path: target/web

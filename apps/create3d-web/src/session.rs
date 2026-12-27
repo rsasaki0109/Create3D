@@ -9,12 +9,16 @@ use serde_json::{json, Value};
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    /// Build a recipe into an empty project. Answers with measurements.
+    /// Build a recipe into an empty project. Answers with measurements. If it fails, the
+    /// last model stays.
     Build { recipe: Recipe },
     /// Load the project for looking at it.
     Open { animation: Option<String> },
     /// Draw a draft. Outputs RGBA pixels.
     Draft { shot: Shot },
+    /// Find parts that joints push into each other. Without `animation`, moves each joint
+    /// alone.
+    CheckMotion { animation: Option<String> },
     /// Set up a studio picture.
     Stage { shot: Shot, floor: bool },
     /// Collect light for some samples of it. Outputs film values.
@@ -66,6 +70,9 @@ pub struct Session {
     picture: Option<Picture>,
 }
 
+/// Collisions listed in full; the rest are only counted.
+const LISTED: usize = 12;
+
 type Answer = (Value, Vec<u8>);
 
 fn text(err: impl std::fmt::Display) -> String {
@@ -97,6 +104,18 @@ impl Session {
                     .viewer()?
                     .image(shot.view(), shot.time, shot.size, Look::Draft);
                 Ok((Value::Null, rgba(image.map_err(text)?.as_raw())))
+            }
+            Request::CheckMotion { animation } => {
+                let project = Project::open(&self.folder).map_err(text)?;
+                let clip = animation.map(|name| project.animation(&name)).transpose();
+                let clip = clip.map_err(text)?;
+                let mut report = project
+                    .check_interference(clip.as_ref(), None)
+                    .map_err(text)?;
+                let total = report.collisions.len();
+                report.collisions.truncate(LISTED);
+                let answer = json!({ "colliding_pairs": total, "report": report });
+                Ok((answer, Vec::new()))
             }
             Request::Stage { shot, floor } => {
                 let stage = self
@@ -144,12 +163,10 @@ impl Session {
     }
 
     fn build(&mut self, recipe: &Recipe) -> Result<Answer, String> {
-        (self.viewer, self.picture) = (None, None);
         Project::check_first_recipe(recipe).map_err(text)?;
-        if self.folder.exists() {
-            std::fs::remove_dir_all(&self.folder).map_err(text)?;
-        }
-        let mut project = Project::create(&self.folder, &recipe.name).map_err(text)?;
+        let next = self.folder.with_extension("next");
+        remove(&next)?;
+        let mut project = Project::create(&next, &recipe.name).map_err(text)?;
         let report = project
             .build_model(&mut UlidGenerator::new(), recipe)
             .map_err(text)?;
@@ -158,6 +175,10 @@ impl Session {
             .iter()
             .map(|clip| json!({ "name": clip.name, "duration": clip.duration }))
             .collect();
+        drop(project);
+        (self.viewer, self.picture) = (None, None);
+        remove(&self.folder)?;
+        std::fs::rename(&next, &self.folder).map_err(text)?;
         Ok((
             json!({ "parts": report.parts, "animations": clips }),
             Vec::new(),
@@ -176,6 +197,13 @@ impl Session {
         std::fs::remove_file(&path).map_err(text)?;
         Ok((Value::Null, bytes))
     }
+}
+
+fn remove(folder: &Path) -> Result<(), String> {
+    if folder.exists() {
+        std::fs::remove_dir_all(folder).map_err(text)?;
+    }
+    Ok(())
 }
 
 fn rgba(rgb: &[u8]) -> Vec<u8> {
@@ -217,6 +245,13 @@ mod tests {
             assert_eq!(answer["animations"][0]["name"], "fan.spin");
         }
 
+        let (motion, _) = call(
+            &mut builder,
+            json!({ "do": "check_motion", "animation": "fan.spin" }),
+        )
+        .expect("check");
+        assert_eq!(motion["colliding_pairs"], 0);
+
         // Another worker, given the same files, shares the work.
         let mut helper = Session::new(folder.path().join("p"));
         for session in [&mut builder, &mut helper] {
@@ -257,5 +292,26 @@ mod tests {
         let recipe = json!({ "name": "x", "parts": [{ "name": "a", "shape": { "op": "bax" } }] });
         let message = call(&mut session, json!({ "do": "build", "recipe": recipe }));
         assert!(message.expect_err("mistake").contains("bax"));
+    }
+
+    #[test]
+    fn the_last_model_survives_a_failed_build() {
+        let folder = tempfile::tempdir().expect("tempdir");
+        let mut session = Session::new(folder.path().join("p"));
+        let recipe = |size: f64| {
+            json!({ "do": "build", "recipe": { "name": "x", "parts": [
+                { "name": "a", "shape": { "op": "difference", "children": [
+                    { "op": "box", "size": [1, 1, 1] },
+                    { "op": "box", "size": [size, size, size] }
+                ] } }
+            ] } })
+        };
+        let shot = json!({ "azimuth": 0, "elevation": 0, "time": 0, "size": 16 });
+        call(&mut session, recipe(0.5)).expect("build");
+        call(&mut session, json!({ "do": "open" })).expect("open");
+        call(&mut session, recipe(2.0)).expect_err("nothing is left");
+        call(&mut session, json!({ "do": "draft", "shot": shot })).expect("draft");
+        call(&mut session, json!({ "do": "export", "format": "glb" })).expect("glb");
+        call(&mut session, recipe(0.4)).expect("build again");
     }
 }

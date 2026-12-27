@@ -1,3 +1,4 @@
+import { setUpChat } from "./chat.js";
 import { pack, unpack } from "./link.js";
 
 const SAMPLES = { radio: "Radio", walker: "Walker", stacker: "Stacker", quadcopter: "Quadcopter", arm: "Arm", "bored-cube": "Bored cube" };
@@ -48,6 +49,10 @@ const state = { azimuth: 35, elevation: 24, time: 0, clip: null, playing: false,
 /** Goes up when what is shown is out of date. */
 let version = 0;
 let building = false;
+/** Whether there is a model to look at. */
+let built = false;
+/** Goes up when another model is opened. */
+let opened = 0;
 
 const say = (text) => { $("status").textContent = text; };
 
@@ -67,7 +72,7 @@ let drafting = false;
 /** Draw a draft now, and a studio picture once things are still. */
 async function refresh() {
   version++;
-  if (drafting || building) return;
+  if (drafting || building || !built) return;
   drafting = true;
   let drawn;
   try {
@@ -125,38 +130,67 @@ let wanted = null;
 /** Where in the animation the next model starts, if a link says so. */
 let startTime = null;
 
-/** Build the recipe in the text field. `rough` is quicker, for moving sliders. */
-async function build(rough = false) {
-  wanted = { rough };
+let lastJob = Promise.resolve();
+
+/** Run `job` once earlier ones are done, and then show the model. */
+function inTurn(job) {
   version++;
-  if (building) return;
-  building = true;
-  try {
-    while (wanted) {
-      const { rough } = wanted;
-      wanted = null;
-      if (!rough) say("Building");
-      await buildOnce(rough);
+  const run = async () => {
+    building = true;
+    try {
+      return await job();
+    } finally {
+      building = false;
+      refresh();
     }
-  } catch (error) {
-    fail(error);
-    say("Not built; this is the last model that worked");
-    return;
-  } finally {
-    building = false;
-  }
-  refresh();
+  };
+  const done = lastJob.then(run);
+  lastJob = done.catch(() => {});
+  return done;
 }
 
-async function buildOnce(rough) {
+/** Build the recipe in the text field. `rough` is quicker, for moving sliders. */
+function build(rough = false) {
+  wanted = { rough };
+  return inTurn(async () => {
+    // Only the newest state matters; an earlier turn may have built it already.
+    if (!wanted) return;
+    ({ rough } = wanted);
+    wanted = null;
+    if (!rough) say("Building");
+    try {
+      await buildOnce($("recipe").value, rough);
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
+/** Build `text` and put it in the text field if that works. Throws if not. */
+function tryRecipe(text) {
+  const current = opened;
+  return inTurn(async () => {
+    say("Building");
+    const answer = await buildOnce(text, false);
+    if (current === opened) {
+      $("recipe").value = text;
+      makeSliders();
+      markSample(null);
+    }
+    return answer;
+  });
+}
+
+async function buildOnce(text, rough) {
   let recipe;
   try {
-    recipe = JSON.parse($("recipe").value);
+    recipe = JSON.parse(text);
   } catch (error) {
     throw new Error(`This is not valid JSON: ${error.message}`);
   }
   if (rough) recipe.resolution = Math.min(ROUGH, recipe.resolution ?? ROUGH);
   const { answer, files } = await lead.send({ request: { do: "build", recipe }, takeFiles: true });
+  built = true;
   $("problem").hidden = true;
   const clip = answer.animations[0] ?? null;
   if (startTime !== null || clip?.name !== state.clip?.name) {
@@ -172,6 +206,7 @@ async function buildOnce(rough) {
   const open = { do: "open", animation: clip?.name ?? null };
   await Promise.all([lead.ask(open), ...tracers.map((helper) => helper.send({ files, request: open }))]);
   if (!rough) report(answer.parts);
+  return answer;
 }
 
 function fail(error) {
@@ -240,6 +275,12 @@ function markSample(name) {
 }
 
 async function openRecipe(text) {
+  opened++;
+  chat.reset();
+  await showRecipe(text);
+}
+
+async function showRecipe(text) {
   $("recipe").value = text;
   $("recipe").scrollTop = 0;
   makeSliders();
@@ -267,6 +308,56 @@ async function openLink() {
   await openRecipe(shared.recipe);
   return true;
 }
+
+// Claude -----------------------------------------------------------------------
+
+/** A canvas as base64 text of a PNG. */
+async function png(canvas) {
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  const reader = new FileReader();
+  await new Promise((resolve, reject) => {
+    reader.onload = resolve;
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+  return reader.result.slice(reader.result.indexOf(",") + 1);
+}
+
+/** Drafts from several sides in one picture. */
+async function look(views) {
+  const size = views.length > 4 ? 320 : 400;
+  const columns = Math.ceil(Math.sqrt(views.length));
+  const sheet = Object.assign(document.createElement("canvas"),
+    { width: columns * size, height: Math.ceil(views.length / columns) * size });
+  for (const [i, { azimuth, elevation, time = 0 }] of views.entries()) {
+    const shot = {
+      azimuth: azimuth % 360,
+      elevation: Math.max(-89, Math.min(89, elevation)),
+      time: Math.max(0, Math.min(time, (state.clip?.duration ?? 0) * 0.9999)),
+      size,
+    };
+    const { output } = await lead.ask({ do: "draft", shot });
+    const picture = new ImageData(new Uint8ClampedArray(output.buffer), size, size);
+    sheet.getContext("2d").putImageData(picture, (i % columns) * size, Math.floor(i / columns) * size);
+  }
+  return png(sheet);
+}
+
+const chat = setUpChat({
+  recipe: () => $("recipe").value,
+  picture: () => png($("canvas")),
+  build: tryRecipe,
+  look,
+  checkMotion: async (animated) => {
+    const animation = animated ? state.clip?.name ?? null : null;
+    return (await lead.ask({ do: "check_motion", animation })).answer;
+  },
+  restore: showRecipe,
+  /** Keep the model from being changed by two at once. */
+  lock: (on) => {
+    for (const id of ["samples", "sliders", "recipe", "build"]) $(id).inert = on;
+  },
+});
 
 // Input ------------------------------------------------------------------------
 

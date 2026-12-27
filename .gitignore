@@ -9,3 +9,4 @@
 project.c3d/
 *.c3dpkg
 __pycache__/
+node_modules/
