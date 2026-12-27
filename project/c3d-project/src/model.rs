@@ -9,7 +9,7 @@ use c3d_asset_material::{MaterialAsset, MaterialAssetData, MaterialGraphData};
 use c3d_asset_mesh::MeshAsset;
 use c3d_core::math::{Mat4, Vec3};
 use c3d_core::{AssetId, EntityId, UlidGenerator};
-use c3d_render_cpu::{render_png, Focus, Instance, Surface, TextureImage, View};
+use c3d_render_cpu::{render_png, Focus, Instance, Look, Surface, TextureImage, View};
 use c3d_scene_doc::{EntitySnapshot, SceneDoc};
 use c3d_scene_ops::{apply_operations, SceneOperation};
 use c3d_scene_schema::{
@@ -353,13 +353,14 @@ impl Project {
         views: &[View],
         size: u32,
         focus: Option<Focus>,
+        look: Look,
     ) -> ProjectResult<Vec<u8>> {
         let instances: Vec<_> = self
             .preview_instances()?
             .into_iter()
             .map(|(_, instance)| instance)
             .collect();
-        render_png(&instances, views, size, focus)
+        render_png(&instances, views, size, focus, look)
             .map_err(|err| ProjectError::Render(err.to_string()))
     }
 

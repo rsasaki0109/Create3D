@@ -70,7 +70,7 @@ impl TextureImage {
         Self { levels }
     }
 
-    fn sample(&self, uv: Vec2, uv_area_per_pixel: f32) -> Vec3 {
+    pub(crate) fn sample(&self, uv: Vec2, uv_area_per_pixel: f32) -> Vec3 {
         let base = &self.levels[0];
         let texels = uv_area_per_pixel * (base.width * base.height) as f32;
         let level = (texels.max(1.0).log2() * 0.5).round() as usize;

@@ -36,8 +36,21 @@ cargo build --release -p create3d-mcp
 claude mcp add create3d -- "$PWD/target/release/create3d-mcp"
 ```
 
-See the [agent modeling guide](docs/guides/agent-modeling-guide.md). The montage above is real output;
+See the [agent modeling guide](docs/guides/agent-modeling-guide.md). Pictures can be drafts or
+[path traced](docs/render-comparison.md). The montage above is real output;
 `python3 tools/montage/montage.py` rebuilds it.
+
+## In the browser
+
+[rsasaki0109.github.io/Create3D](https://rsasaki0109.github.io/Create3D/) runs the modeler and renderer
+as WebAssembly: change a recipe, turn the model, play its animation, trace light, save GLB or USD.
+Nothing is uploaded. To build the page into `target/web`:
+
+```bash
+rustup target add wasm32-wasip1
+apps/create3d-web/build.sh
+python3 -m http.server -d target/web
+```
 
 ## Desktop editor
 

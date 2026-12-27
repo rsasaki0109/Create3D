@@ -182,4 +182,5 @@ anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `r
 - `size`, `min`, `max`, `volume`, `area`: check them against what you intended.
 - `max_detail_loss`: only with imported meshes, see above.
 - `max_deviation`: sampled distance between mesh and exact shape.
-- In renders, magenta means you are looking at the inside of a surface.
+- `render` with `look: "studio"` shows materials with shadows and reflections; use drafts for checking shapes.
+- In drafts, magenta means you are looking at the inside of a surface.

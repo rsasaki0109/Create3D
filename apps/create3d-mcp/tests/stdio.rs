@@ -224,6 +224,13 @@ fn model_measure_adjust_export() {
             json!({ "project": copy, "views": ["iso"], "size": 64 }),
         )
         .expect("render");
+    let studio = |samples: u32| json!({ "project": copy, "views": ["iso"], "size": 32, "look": "studio", "samples": samples });
+    client.call("render", studio(2)).expect("studio");
+    let message = client.call("render", studio(0)).expect_err("no light");
+    assert!(message.contains("samples"), "{message}");
+    client
+        .call("render", json!({ "project": copy, "floor": true }))
+        .expect_err("floor needs the studio");
 }
 
 #[test]

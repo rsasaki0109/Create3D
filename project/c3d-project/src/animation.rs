@@ -7,7 +7,7 @@ use c3d_animation::{
 };
 use c3d_core::math::DVec3;
 use c3d_core::EntityId;
-use c3d_render_cpu::{render_frames, render_sheet, Focus, View};
+use c3d_render_cpu::{render_frames, render_sheet, Focus, Instance, Look, View};
 use c3d_scene_doc::SceneDoc;
 use c3d_scene_schema::{RobotJoint, RobotJointType};
 use serde::{Deserialize, Serialize};
@@ -271,8 +271,9 @@ impl Project {
         views: &[View],
         size: u32,
         focus: Option<Focus>,
+        look: Look,
     ) -> ProjectResult<Vec<u8>> {
-        render_sheet(&self.posed_frames(clip, times)?, views, size, focus)
+        render_sheet(&self.posed_frames(clip, times)?, views, size, focus, look)
             .map_err(|err| ProjectError::Render(err.to_string()))
     }
 
@@ -284,6 +285,7 @@ impl Project {
         size: u32,
         fps: f64,
         focus: Option<Focus>,
+        look: Look,
     ) -> ProjectResult<Vec<u8>> {
         let fail = |message: String| ProjectError::Render(message);
         // GIF time is counted in hundredths of a second.
@@ -300,7 +302,7 @@ impl Project {
         let times: Vec<_> = (0..count as usize)
             .map(|i| clip.duration * i as f64 / count)
             .collect();
-        let images = render_frames(&self.posed_frames(clip, &times)?, view, size, focus)
+        let images = render_frames(&self.posed_frames(clip, &times)?, view, size, focus, look)
             .map_err(|err| fail(err.to_string()))?;
         let tick = |i: usize| (clip.duration * 100.0 * i as f64 / count).round() as u16;
         let frames: Vec<_> = images
@@ -311,31 +313,32 @@ impl Project {
         crate::gif::encode(&frames).map_err(|err| fail(err.to_string()))
     }
 
-    fn posed_frames(
-        &self,
-        clip: &Clip,
-        times: &[f64],
-    ) -> ProjectResult<Vec<Vec<c3d_render_cpu::Instance>>> {
+    fn posed_frames(&self, clip: &Clip, times: &[f64]) -> ProjectResult<Vec<Vec<Instance>>> {
         let base = self.preview_instances()?;
-        let mut frames = Vec::with_capacity(times.len());
-        for time in times {
-            if !(0.0..=clip.duration).contains(time) {
-                return Err(ProjectError::Animation(format!(
-                    "time {time} is outside `{}`, which lasts {} s",
-                    clip.name, clip.duration
-                )));
-            }
-            let scene = self.posed_scene(clip, *time)?;
-            let frame = base
-                .iter()
-                .map(|(entity, instance)| c3d_render_cpu::Instance {
-                    mesh: Arc::clone(&instance.mesh),
-                    surface: Arc::clone(&instance.surface),
-                    transform: crate::model::world_matrix(&scene, *entity),
-                });
-            frames.push(frame.collect());
+        let pose = |time: &f64| self.posed(&base, clip, *time);
+        times.iter().map(pose).collect()
+    }
+
+    /// Instances as they stand at a time of a clip.
+    pub(crate) fn posed(
+        &self,
+        base: &[(EntityId, Instance)],
+        clip: &Clip,
+        time: f64,
+    ) -> ProjectResult<Vec<Instance>> {
+        if !(0.0..=clip.duration).contains(&time) {
+            return Err(ProjectError::Animation(format!(
+                "time {time} is outside `{}`, which lasts {} s",
+                clip.name, clip.duration
+            )));
         }
-        Ok(frames)
+        let scene = self.posed_scene(clip, time)?;
+        let frame = base.iter().map(|(entity, instance)| Instance {
+            mesh: Arc::clone(&instance.mesh),
+            surface: Arc::clone(&instance.surface),
+            transform: crate::model::world_matrix(&scene, *entity),
+        });
+        Ok(frame.collect())
     }
 
     /// Copy of the scene as it stands at a time of a clip.
@@ -503,7 +506,14 @@ mod tests {
         assert_eq!(channel["target"]["path"], "rotation");
 
         let gif = project
-            .render_animation_gif(&clip, View::parse("front").expect("view"), 32, 10.0, None)
+            .render_animation_gif(
+                &clip,
+                View::parse("front").expect("view"),
+                32,
+                10.0,
+                None,
+                Look::Draft,
+            )
             .expect("gif");
         assert!(gif.starts_with(b"GIF89a"));
     }

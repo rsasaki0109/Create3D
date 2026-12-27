@@ -33,6 +33,7 @@ members = [
     "apps/create3d-desktop",
     "apps/create3d-cli",
     "apps/create3d-mcp",
+    "apps/create3d-web",
     "apps/create3d-ros2-bridge",
     "tools/xtask",
     "tools/readme-preview",

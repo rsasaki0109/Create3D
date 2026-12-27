@@ -195,6 +195,20 @@ def dress(frames):
                        "Textures, metal, gloss, glow.", lambda _, code=code: code)
 
 
+def light(frames):
+    count = 36
+    for i in range(count):
+        studio = i >= 8
+        code = ["render", f'  "look": "{"studio" if studio else "draft"}"']
+        look = ()
+        if studio:
+            code[1] = "*" + code[1]
+            code += ["", "soft shadows", "reflections", "light bouncing between parts", "", "traced on the CPU"]
+            look = ("--look", "studio", "--samples", "64")
+        frames.add(recipe("radio"), -38 + 80 * ease(i / count), 18, (0.01, 0.092, 0, 0.24), "Light it",
+                   "Check in drafts. Finish in the studio.", lambda _, code=code: code, look)
+
+
 def reach(frames):
     arm = recipe("arm")
     duration = arm["animations"][0]["duration"]
@@ -258,7 +272,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         frames = Frames(Path(temp))
-        for scene in (assemble, stretch, drill, dress, reach, carry, move):
+        for scene in (assemble, stretch, drill, dress, light, reach, carry, move):
             scene(frames)
         frames.finish()
         source = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", FPS, "-i", f"{temp}/frame-%04d.png"]

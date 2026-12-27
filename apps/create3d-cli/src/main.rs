@@ -6,7 +6,7 @@ use std::time::Instant;
 use c3d_core::math::Vec3;
 use c3d_core::{init_logging, LoggingConfig, UlidGenerator};
 use c3d_project::{
-    Focus, PlyExportFormat, PlyExportOptions, Project, ProjectTemplate, Recipe, View,
+    Focus, Look, PlyExportFormat, PlyExportOptions, Project, ProjectTemplate, Recipe, View,
 };
 use c3d_scene_ops::{SceneOperation, Transaction, TransactionManager};
 use c3d_scene_schema::TransformOp;
@@ -98,6 +98,15 @@ enum Command {
         /// Frames per second of a .gif.
         #[arg(long, default_value_t = 20.0)]
         fps: f64,
+        /// draft (instant, outlined) or studio (soft shadows, reflections, bounced light).
+        #[arg(long, default_value = "draft")]
+        look: String,
+        /// Light paths per pixel of the studio look.
+        #[arg(long, default_value_t = 64)]
+        samples: u32,
+        /// Leave out the floor of the studio look.
+        #[arg(long)]
+        no_floor: bool,
     },
     /// Find parts that run into each other when joints move; fails if there are any.
     CheckMotion {
@@ -242,6 +251,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             animation,
             times,
             fps,
+            look,
+            samples,
+            no_floor,
         } => render(
             &Project::open(&project)?,
             output,
@@ -251,6 +263,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             animation,
             times,
             fps,
+            match look.as_str() {
+                "draft" => Look::Draft,
+                "studio" => Look::Studio {
+                    samples,
+                    floor: !no_floor,
+                },
+                _ => return Err(format!("unknown look `{look}`; use draft or studio").into()),
+            },
         ),
         Command::CheckMotion {
             project,
@@ -372,6 +392,7 @@ fn render(
     animation: Option<String>,
     times: Option<Vec<f64>>,
     fps: f64,
+    look: Look,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let views = views
         .iter()
@@ -405,8 +426,10 @@ fn render(
         None => None,
     };
     let bytes = match (clip, gif) {
-        (None, _) => project.render_preview(&views, size, focus)?,
-        (Some(clip), true) => project.render_animation_gif(&clip, views[0], size, fps, focus)?,
+        (None, _) => project.render_preview(&views, size, focus, look)?,
+        (Some(clip), true) => {
+            project.render_animation_gif(&clip, views[0], size, fps, focus, look)?
+        }
         (Some(clip), false) => {
             let times = times
                 .unwrap_or_else(|| (0..8).map(|i| clip.duration * f64::from(i) / 8.0).collect());
@@ -416,7 +439,7 @@ fn render(
             } else {
                 &views[..]
             };
-            project.render_animation(&clip, &times, views, size, focus)?
+            project.render_animation(&clip, &times, views, size, focus, look)?
         }
     };
     std::fs::write(&output, bytes)?;

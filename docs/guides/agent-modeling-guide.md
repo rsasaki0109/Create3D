@@ -49,6 +49,14 @@ cargo run --release -p create3d-cli -- import-mesh \
 cargo run --release -p create3d-cli -- render --project /tmp/drone.c3d --output /tmp/drone.png
 ```
 
+Drafts are instant and outlined, for checking shapes. For judging materials and for final pictures,
+`--look studio` traces light instead, which takes some seconds; `render` in `create3d-mcp` has the same
+`look`:
+
+```bash
+cargo run --release -p create3d-cli -- render --project /tmp/drone.c3d --look studio --samples 64 --views iso --output /tmp/drone.png
+```
+
 Animations render to a contact sheet or a GIF:
 
 ```bash
@@ -63,7 +71,9 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
 
 - `c3d-solid` evaluates the recipe as a signed distance field, so coplanar faces and touching
   pieces do not break booleans, then meshes it into closed surfaces with sharp edges.
-- `c3d-render-cpu` draws previews in software.
+- `c3d-render-cpu` draws previews in software, and traces light for the studio look. It leaves out
+  glass, depth of field, and motion blur, and its lamps are fixed. See the
+  [comparison with Cycles](../render-comparison.md).
 - `Project::build_model` stores the recipe in `models/<name>.c3dmodel.json`. Rebuilding keeps
   entity ids and transforms; a failed build changes nothing. Jointed parts go where their joints put them.
 

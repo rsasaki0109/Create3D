@@ -4,7 +4,7 @@ use base64::Engine;
 use c3d_core::math::{Quat, Vec3};
 use c3d_core::{EntityId, UlidGenerator};
 use c3d_project::{
-    Clip, Focus, Held, Hold, ModelBuildReport, Motion, Project, Reach, Recipe, Track, View,
+    Clip, Focus, Held, Hold, Look, ModelBuildReport, Motion, Project, Reach, Recipe, Track, View,
 };
 use c3d_scene_ops::{apply_operations, SceneOperation};
 use c3d_scene_schema::{RobotJoint, RobotJointType, Transform};
@@ -140,7 +140,14 @@ pub fn definitions() -> Value {
             "times": {
                 "type": "array", "items": { "type": "number" }, "minItems": 1, "maxItems": 16,
                 "description": "Seconds. Default: 8 even steps, or 4 with several views. At most 16 images in all"
-            } }),
+            },
+            "look": { "type": "string", "enum": ["draft", "studio"], "description":
+                "draft (default): instant, outlined, back faces in magenta; best for checking shapes. \
+                 studio: soft shadows, reflections, and bounced light, some seconds per image; for \
+                 judging materials and for final pictures" },
+            "samples": { "type": "integer", "description": "Light paths per pixel in studio. Default 32" },
+            "floor": { "type": "boolean", "description":
+                "Stand the scene on a floor that takes its shadow in studio. Default true" } }),
             &["project"]
         ),
         tool(
@@ -295,6 +302,7 @@ struct Camera {
     views: Vec<String>,
     size: u32,
     focus: Option<Focus>,
+    look: Look,
 }
 
 impl Camera {
@@ -304,6 +312,7 @@ impl Camera {
                 .unwrap_or_else(|| ["iso", "front", "right", "top"].map(String::from).into()),
             size: size.unwrap_or(384),
             focus: None,
+            look: Look::Draft,
         }
     }
 
@@ -313,7 +322,7 @@ impl Camera {
 
     fn shoot(&self, project: &Project) -> ToolResult {
         let png = project
-            .render_preview(&self.views()?, self.size, self.focus)
+            .render_preview(&self.views()?, self.size, self.focus, self.look)
             .map_err(|err| err.to_string())?;
         Ok(vec![
             text(format!("Views: {}", self.views.join(", "))),
@@ -329,7 +338,14 @@ impl Camera {
             (0..count).map(step).collect()
         });
         let png = project
-            .render_animation(&clip, &times, &self.views()?, self.size, self.focus)
+            .render_animation(
+                &clip,
+                &times,
+                &self.views()?,
+                self.size,
+                self.focus,
+                self.look,
+            )
             .map_err(|err| err.to_string())?;
         let times: Vec<_> = times.iter().map(|t| format!("{t:.3}")).collect();
         let layout = if self.views.len() > 1 {
@@ -623,6 +639,16 @@ struct RenderArgs {
     focus: Option<[f32; 4]>,
     animation: Option<String>,
     times: Option<Vec<f64>>,
+    look: Option<LookName>,
+    samples: Option<u32>,
+    floor: Option<bool>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum LookName {
+    Draft,
+    Studio,
 }
 
 fn render(args: RenderArgs) -> ToolResult {
@@ -632,6 +658,14 @@ fn render(args: RenderArgs) -> ToolResult {
         None => args.views,
     };
     let mut camera = Camera::new(views, args.size);
+    if args.look == Some(LookName::Studio) {
+        camera.look = Look::Studio {
+            samples: args.samples.unwrap_or(32),
+            floor: args.floor.unwrap_or(true),
+        };
+    } else if args.samples.is_some() || args.floor.is_some() {
+        return Err("`samples` and `floor` need `look`: \"studio\"".into());
+    }
     camera.focus = args.focus.map(|[x, y, z, radius]| Focus {
         center: Vec3::new(x, y, z),
         radius,
@@ -700,7 +734,7 @@ fn check_motion(args: CheckArgs) -> ToolResult {
             radius,
         };
         let size = args.size.unwrap_or(384);
-        match project.render_animation(clip, &[*time], &parsed, size, Some(focus)) {
+        match project.render_animation(clip, &[*time], &parsed, size, Some(focus), Look::Draft) {
             Ok(png) => {
                 content.push(text(format!(
                     "Close-up of `{}` and `{}` at the deepest moment, centered on the spot. Views: {}",
@@ -962,7 +996,7 @@ fn export(args: ExportArgs) -> ToolResult {
             let clip = clip.ok_or("the project has no animation to show")?;
             let view = parse_view(args.view.as_deref().unwrap_or("iso"))?;
             let gif = project
-                .render_animation_gif(&clip, view, 480, 20.0, None)
+                .render_animation_gif(&clip, view, 480, 20.0, None, Look::Draft)
                 .map_err(|err| err.to_string())?;
             std::fs::write(&args.path, gif).map_err(|err| err.to_string())?;
             Ok(named.unwrap_or_default())

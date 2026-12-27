@@ -1,10 +1,14 @@
-//! Software preview renderer.
+//! Software renderer.
 //!
-//! Produces shaded PNG previews without a GPU, window, or display server, so
+//! Produces PNG images without a GPU, window, or display server, so
 //! agents and CI can look at a scene anywhere the process runs.
 
 #![warn(missing_docs)]
 
+mod bvh;
+mod denoise;
+mod sampler;
+mod studio;
 mod surface;
 
 use std::sync::Arc;
@@ -15,15 +19,20 @@ use c3d_texture::linear_to_srgb;
 use image::{Rgb, RgbImage};
 use thiserror::Error;
 
+pub use studio::{Film, Stage};
 use surface::{shade, Lights};
 pub use surface::{Surface, TextureImage};
 
 /// Largest accepted size of one view, in pixels.
 pub const MAX_VIEW_SIZE: u32 = 2048;
+/// Most samples per pixel.
+pub const MAX_SAMPLES: u32 = 4096;
 const SAMPLES: u32 = 2;
 const BACKGROUND_TOP: Vec3 = Vec3::new(0.93, 0.94, 0.96);
 const BACKGROUND_BOTTOM: Vec3 = Vec3::new(0.78, 0.80, 0.84);
 const GAP: u32 = 4;
+/// In degrees, across the whole picture.
+const FIELD_OF_VIEW: f32 = 30.0;
 
 /// Rendering failure.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -116,6 +125,23 @@ pub struct Focus {
     pub radius: f32,
 }
 
+/// How a picture is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Look {
+    /// Instant and matter-of-fact: outlines, no shadows, and back faces in magenta,
+    /// which reveal holes and inside-out meshes.
+    #[default]
+    Draft,
+    /// Photographic: soft shadows, reflections, and light bouncing between surfaces.
+    Studio {
+        /// Light paths per pixel. More take longer and leave less for the denoiser
+        /// to guess.
+        samples: u32,
+        /// Stand the scene on a floor that takes its shadow.
+        floor: bool,
+    },
+}
+
 struct Triangle {
     points: [Vec3; 3],
     normals: [Vec3; 3],
@@ -134,8 +160,9 @@ pub fn render_png(
     views: &[View],
     size: u32,
     focus: Option<Focus>,
+    look: Look,
 ) -> Result<Vec<u8>, RenderError> {
-    render_sheet(&[instances], views, size, focus)
+    render_sheet(&[instances], views, size, focus, look)
 }
 
 /// Render several states of a scene into one PNG, all framed alike.
@@ -146,6 +173,7 @@ pub fn render_sheet<S: AsRef<[Instance]> + Sync>(
     views: &[View],
     size: u32,
     focus: Option<Focus>,
+    look: Look,
 ) -> Result<Vec<u8>, RenderError> {
     let count = states.len() * views.len();
     if count == 0 || count > MAX_TILES {
@@ -170,9 +198,11 @@ pub fn render_sheet<S: AsRef<[Instance]> + Sync>(
         ));
     }
     let framing = Framing::new(states, focus)?;
-    let by_state = in_parallel(states, |state| {
-        let triangles = world_triangles(state.as_ref());
-        in_parallel(views, |view| render_view(&triangles, *view, &framing, size))
+    check_look(look)?;
+    let by_state = each(states, look, |state| {
+        each(views, look, |view| {
+            render_view(world_triangles(state.as_ref()), *view, &framing, size, look)
+        })
     });
 
     let mut image = RgbImage::from_pixel(width, height, Rgb([90, 94, 102]));
@@ -201,12 +231,51 @@ pub fn render_frames<S: AsRef<[Instance]> + Sync>(
     view: View,
     size: u32,
     focus: Option<Focus>,
+    look: Look,
 ) -> Result<Vec<RgbImage>, RenderError> {
     check_size(size)?;
+    check_look(look)?;
     let framing = Framing::new(states, focus)?;
-    Ok(in_parallel(states, |state| {
-        render_view(&world_triangles(state.as_ref()), view, &framing, size)
+    Ok(each(states, look, |state| {
+        render_view(world_triangles(state.as_ref()), view, &framing, size, look)
     }))
+}
+
+/// Render one image with a framing worked out before.
+pub fn render_image(
+    instances: &[Instance],
+    view: View,
+    framing: &Framing,
+    size: u32,
+    look: Look,
+) -> Result<RgbImage, RenderError> {
+    check_size(size)?;
+    check_look(look)?;
+    Ok(render_view(
+        world_triangles(instances),
+        view,
+        framing,
+        size,
+        look,
+    ))
+}
+
+fn check_look(look: Look) -> Result<(), RenderError> {
+    match look {
+        Look::Studio { samples, .. } if !(1..=MAX_SAMPLES).contains(&samples) => Err(
+            RenderError::Invalid(format!("samples must be 1 to {MAX_SAMPLES}, got {samples}")),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Map in order. Drafts run side by side; a studio picture keeps all processors busy
+/// by itself, and needs much more memory.
+fn each<T: Sync, R: Send>(items: &[T], look: Look, run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    match look {
+        Look::Draft => in_parallel(items, run),
+        Look::Studio { .. } => items.iter().map(run).collect(),
+    }
 }
 
 fn check_size(size: u32) -> Result<(), RenderError> {
@@ -221,6 +290,10 @@ fn check_size(size: u32) -> Result<(), RenderError> {
 /// Map in order on as many threads as there are processors.
 fn in_parallel<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    // Browsers have no threads of this kind.
+    if threads == 1 || items.len() < 2 || cfg!(target_family = "wasm") {
+        return items.iter().map(run).collect();
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = || {
         let mut done = Vec::new();
@@ -246,13 +319,20 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> V
 }
 
 /// What the camera looks at, and how far the scene reaches from there.
-struct Framing {
+#[derive(Debug, Clone, Copy)]
+pub struct Framing {
     focus: Focus,
     extent: f32,
+    /// Height of the lowest point.
+    lowest: f32,
 }
 
 impl Framing {
-    fn new<S: AsRef<[Instance]>>(states: &[S], focus: Option<Focus>) -> Result<Self, RenderError> {
+    /// Frame everything in all of the states, or a `focus`.
+    pub fn new<S: AsRef<[Instance]>>(
+        states: &[S],
+        focus: Option<Focus>,
+    ) -> Result<Self, RenderError> {
         let points = || {
             states.iter().flat_map(|s| s.as_ref()).flat_map(|instance| {
                 let mesh = &instance.mesh;
@@ -280,6 +360,7 @@ impl Framing {
         Ok(Self {
             focus,
             extent: radius + center.distance(focus.center),
+            lowest: min.y,
         })
     }
 }
@@ -329,42 +410,98 @@ fn world_triangles(instances: &[Instance]) -> Vec<Triangle> {
     out
 }
 
-fn render_view(triangles: &[Triangle], view: View, framing: &Framing, size: u32) -> RgbImage {
+fn background(down: f32) -> Vec3 {
+    BACKGROUND_TOP.lerp(BACKGROUND_BOTTOM, down)
+}
+
+/// Where a view is seen from.
+struct Camera {
+    eye: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    /// Half the width of the picture: per unit of distance, or in meters if parallel.
+    half: f32,
+    parallel: bool,
+}
+
+impl Camera {
+    fn new(view: View, framing: &Framing) -> Self {
+        let Focus { center, radius } = framing.focus;
+        let (from, distance, up, half, parallel) = match view {
+            View::Orbit { azimuth, elevation } => {
+                let (a, e) = (
+                    azimuth.to_radians(),
+                    elevation.clamp(-89.0, 89.0).to_radians(),
+                );
+                let from = Vec3::new(a.sin() * e.cos(), e.sin(), a.cos() * e.cos());
+                let half = FIELD_OF_VIEW.to_radians() * 0.5;
+                (from, radius * 1.04 / half.sin(), Vec3::Y, half.tan(), false)
+            }
+            View::Axis { from, up } => (from, framing.extent * 2.0, up, radius * 1.04, true),
+        };
+        let forward = -from;
+        let right = forward.cross(up).normalize();
+        Self {
+            eye: center + from * distance,
+            forward,
+            right,
+            up: right.cross(forward),
+            half,
+            parallel,
+        }
+    }
+
+    /// Ray through a point of the picture, from 0 to 1 rightward and downward.
+    fn ray(&self, x: f32, y: f32) -> bvh::Ray {
+        let aside = (self.right * (2.0 * x - 1.0) + self.up * (1.0 - 2.0 * y)) * self.half;
+        if self.parallel {
+            bvh::Ray {
+                origin: self.eye + aside,
+                direction: self.forward,
+            }
+        } else {
+            bvh::Ray {
+                origin: self.eye,
+                direction: (self.forward + aside).normalize(),
+            }
+        }
+    }
+}
+
+fn render_view(
+    triangles: Vec<Triangle>,
+    view: View,
+    framing: &Framing,
+    size: u32,
+    look: Look,
+) -> RgbImage {
+    let camera = Camera::new(view, framing);
+    match look {
+        Look::Draft => render_draft(&triangles, &camera, framing, size),
+        Look::Studio { samples, floor } => {
+            let stage = Stage::with_camera(triangles, camera, framing, floor, size);
+            stage.develop(&stage.expose(0..samples))
+        }
+    }
+}
+
+fn render_draft(triangles: &[Triangle], camera: &Camera, framing: &Framing, size: u32) -> RgbImage {
     let Focus { center, radius } = framing.focus;
     let extent = framing.extent;
     let side = size * SAMPLES;
-    let (eye, up, projection, near, far) = match view {
-        View::Orbit { azimuth, elevation } => {
-            let (a, e) = (
-                azimuth.to_radians(),
-                elevation.clamp(-89.0, 89.0).to_radians(),
-            );
-            let from = Vec3::new(a.sin() * e.cos(), e.sin(), a.cos() * e.cos());
-            let fov = 30f32.to_radians();
-            let distance = radius * 1.04 / (fov * 0.5).sin();
-            let near = (distance - extent * 1.06).max(distance * 0.05);
-            let far = distance + extent * 1.06;
-            (
-                from * distance,
-                Vec3::Y,
-                Mat4::perspective_rh(fov, 1.0, near, far),
-                near,
-                far,
-            )
-        }
-        View::Axis { from, up } => {
-            let r = radius * 1.04;
-            let (near, far) = (extent * 0.9, extent * 3.1);
-            (
-                from * extent * 2.0,
-                up,
-                Mat4::orthographic_rh(-r, r, -r, r, near, far),
-                near,
-                far,
-            )
-        }
+    let (projection, near, far) = if camera.parallel {
+        let r = camera.half;
+        let (near, far) = (extent * 0.9, extent * 3.1);
+        (Mat4::orthographic_rh(-r, r, -r, r, near, far), near, far)
+    } else {
+        let distance = camera.eye.distance(center);
+        let near = (distance - extent * 1.06).max(distance * 0.05);
+        let far = distance + extent * 1.06;
+        let fov = FIELD_OF_VIEW.to_radians();
+        (Mat4::perspective_rh(fov, 1.0, near, far), near, far)
     };
-    let world_to_view = Mat4::look_at_rh(center + eye, center, up);
+    let world_to_view = Mat4::look_to_rh(camera.eye, camera.forward, camera.up);
     let clip = projection * world_to_view;
     // Lights follow the camera so no view is ever unlit.
     let to_world = world_to_view.inverse();
@@ -376,15 +513,11 @@ fn render_view(triangles: &[Triangle], view: View, framing: &Framing, size: u32)
         .normalize();
 
     let lights = Lights { key, fill };
-    let camera = center + eye;
-    let toward_camera = match view {
-        View::Orbit { .. } => None,
-        View::Axis { from, .. } => Some(from),
-    };
+    let toward_camera = camera.parallel.then_some(-camera.forward);
 
     let mut depth = vec![f32::INFINITY; (side * side) as usize];
     let mut color: Vec<Vec3> = (0..side * side)
-        .map(|i| BACKGROUND_TOP.lerp(BACKGROUND_BOTTOM, (i / side) as f32 / side as f32))
+        .map(|i| background((i / side) as f32 / side as f32))
         .collect();
 
     for triangle in triangles {
@@ -452,7 +585,7 @@ fn render_view(triangles: &[Triangle], view: View, framing: &Framing, size: u32)
                     let point = blend(triangle.points);
                     let uv = blend(triangle.uvs.map(|uv| uv.extend(0.0))).truncate();
                     let to_eye =
-                        toward_camera.unwrap_or_else(|| (camera - point).normalize_or(Vec3::Y));
+                        toward_camera.unwrap_or_else(|| (camera.eye - point).normalize_or(Vec3::Y));
                     let linear =
                         shade(&triangle.surface, normal, to_eye, uv, uv_per_pixel, &lights);
                     Vec3::from(linear.to_array().map(linear_to_srgb))
@@ -462,9 +595,10 @@ fn render_view(triangles: &[Triangle], view: View, framing: &Framing, size: u32)
     }
     // Back to distance from the camera, so depth steps mean the same everywhere.
     for d in depth.iter_mut().filter(|d| d.is_finite()) {
-        *d = match view {
-            View::Orbit { .. } => near * far / (far - *d * (far - near)),
-            View::Axis { .. } => near + *d * (far - near),
+        *d = if camera.parallel {
+            near + *d * (far - near)
+        } else {
+            near * far / (far - *d * (far - near))
         };
     }
     outline(&depth, &mut color, side, radius * 0.008);
@@ -539,7 +673,7 @@ mod tests {
 
     fn center_pixel(instances: &[Instance], view: &str) -> [u8; 3] {
         let view = View::parse(view).expect("view");
-        let png = render_png(instances, &[view], 64, None).expect("png");
+        let png = render_png(instances, &[view], 64, None, Look::Draft).expect("png");
         image::load_from_memory(&png)
             .expect("decode")
             .to_rgb8()
@@ -575,7 +709,7 @@ mod tests {
             Vec3::Z * 0.1,
         );
         let view = View::parse("front").expect("view");
-        let png = render_png(&[quad(false), step], &[view], 256, None).expect("png");
+        let png = render_png(&[quad(false), step], &[view], 256, None, Look::Draft).expect("png");
         let image = image::load_from_memory(&png).expect("decode").to_rgb8();
         let row: Vec<u8> = (40..128).map(|x| image.get_pixel(x, 128)[1]).collect();
         let (low, high) = (row.iter().min(), row.iter().max());
@@ -585,7 +719,7 @@ mod tests {
     #[test]
     fn views_tile_into_a_sheet() {
         let views = ["front", "top", "right", "iso"].map(|v| View::parse(v).expect("view"));
-        let png = render_png(&[quad(false)], &views, 32, None).expect("png");
+        let png = render_png(&[quad(false)], &views, 32, None, Look::Draft).expect("png");
         let image = image::load_from_memory(&png).expect("decode");
         assert_eq!((image.width(), image.height()), (68, 68));
     }
@@ -604,7 +738,7 @@ mod tests {
             ..Surface::default()
         });
         let view = View::parse("front").expect("view");
-        let png = render_png(&[quad], &[view], 64, None).expect("png");
+        let png = render_png(&[quad], &[view], 64, None, Look::Draft).expect("png");
         let image = image::load_from_memory(&png).expect("decode").to_rgb8();
         let (top, bottom) = (image.get_pixel(32, 20), image.get_pixel(32, 44));
         assert!(top[0] > 150 && top[2] < 100, "{top:?}");
@@ -639,7 +773,7 @@ mod tests {
                 radius,
             };
             let view = View::parse(view).expect("view");
-            render_png(&scene, &[view], 64, Some(focus))
+            render_png(&scene, &[view], 64, Some(focus), Look::Draft)
         };
         for view in ["front", "orbit:0:0", "orbit:80:0"] {
             let png = shoot(view, 0.15).expect("png");
@@ -657,7 +791,7 @@ mod tests {
         moved.transform = Mat4::from_translation(Vec3::X * 4.0);
         let states = [vec![quad(false)], vec![moved]];
         let views = ["front", "back"].map(|v| View::parse(v).expect("view"));
-        let png = render_sheet(&states, &views, 64, None).expect("png");
+        let png = render_sheet(&states, &views, 64, None, Look::Draft).expect("png");
         let image = image::load_from_memory(&png).expect("decode").to_rgb8();
         assert_eq!(image.dimensions(), (64 * 2 + GAP, 64 * 2 + GAP));
         // Shared framing: the first state sits left, the second right.
@@ -668,7 +802,7 @@ mod tests {
         // The second row looks from behind, at magenta back faces, mirrored.
         let [r, g, b] = image.get_pixel(50, 64 + GAP + 32).0;
         assert!(r > g + 60 && b > g + 60);
-        let frames = render_frames(&states, views[0], 64, None).expect("frames");
+        let frames = render_frames(&states, views[0], 64, None, Look::Draft).expect("frames");
         assert_eq!(frames.len(), 2);
         assert_eq!(
             frames[1].get_pixel(50, 32),
@@ -679,6 +813,9 @@ mod tests {
     #[test]
     fn empty_scenes_are_an_error() {
         let view = View::parse("iso").expect("view");
-        assert_eq!(render_png(&[], &[view], 64, None), Err(RenderError::Empty));
+        assert_eq!(
+            render_png(&[], &[view], 64, None, Look::Draft),
+            Err(RenderError::Empty)
+        );
     }
 }
