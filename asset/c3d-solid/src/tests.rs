@@ -431,3 +431,63 @@ fn lost_import_detail_is_reported() {
         coarse.report
     );
 }
+
+fn textured(texture: Value) -> BuiltPart {
+    let recipe = Recipe::from_value(json!({ "name": "t", "parts": [{ "name": "a",
+        "resolution": 24, "texture": texture, "shape": { "op": "box", "size": [2, 1, 1] } }] }))
+    .expect("recipe");
+    build_recipe(&recipe, &no_meshes).expect("build").remove(0)
+}
+
+/// UV of the corner of a side, found by its position and normal.
+fn uv_at(part: &BuiltPart, position: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+    let near = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+    let mesh = &part.mesh;
+    let index = (0..mesh.positions.len())
+        .find(|i| near(&mesh.positions[*i], &position) && near(&mesh.normals[*i], &normal))
+        .expect("corner");
+    mesh.uvs[index].map(|v| (v * 1000.0).round() / 1000.0)
+}
+
+#[test]
+fn textures_read_upright_on_every_side() {
+    let part = textured(json!({ "image": "label" }));
+    part.mesh.validate().expect("valid");
+    // Top left of the image, as seen when facing each side.
+    assert_eq!(uv_at(&part, [-1.0, 0.5, 0.5], [0.0, 0.0, 1.0]), [0.0, 0.0]);
+    assert_eq!(uv_at(&part, [1.0, 0.5, -0.5], [0.0, 0.0, -1.0]), [0.0, 0.0]);
+    assert_eq!(uv_at(&part, [1.0, 0.5, 0.5], [1.0, 0.0, 0.0]), [0.0, 0.0]);
+    assert_eq!(
+        uv_at(&part, [-1.0, 0.5, -0.5], [-1.0, 0.0, 0.0]),
+        [0.0, 0.0]
+    );
+    assert_eq!(uv_at(&part, [-1.0, 0.5, -0.5], [0.0, 1.0, 0.0]), [0.0, 0.0]);
+    assert_eq!(
+        uv_at(&part, [-1.0, -0.5, 0.5], [0.0, -1.0, 0.0]),
+        [0.0, 0.0]
+    );
+    assert_eq!(uv_at(&part, [1.0, -0.5, 0.5], [0.0, 0.0, 1.0]), [1.0, 1.0]);
+}
+
+#[test]
+fn tiles_have_real_world_size() {
+    let part = textured(json!({ "pattern": "checker", "size": 0.5 }));
+    assert_eq!(uv_at(&part, [1.0, -0.5, 0.5], [0.0, 0.0, 1.0]), [4.0, 2.0]);
+    assert!(build(json!({ "op": "sphere", "radius": 1 }))
+        .mesh
+        .uvs
+        .is_empty());
+}
+
+#[test]
+fn bad_surfaces_are_explained() {
+    let with = |key: &str, value: Value| {
+        let mut part = json!({ "name": "a", "shape": { "op": "sphere", "radius": 1 } });
+        part[key] = value;
+        error(json!({ "name": "t", "parts": [part] }))
+    };
+    assert!(with("roughness", json!(2)).contains("parts[0].roughness"));
+    assert!(with("texture", json!({ "pattern": "plaid" })).contains("checker"));
+    assert!(with("texture", json!({})).contains("either"));
+    assert!(with("texture", json!({ "pattern": "wood", "size": 0 })).contains("size"));
+}

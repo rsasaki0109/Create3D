@@ -12,6 +12,7 @@ members = [
     "asset/c3d-import-gsplat",
     "asset/c3d-mesh-authoring",
     "asset/c3d-solid",
+    "asset/c3d-texture",
     "asset/c3d-import-gltf",
     "asset/c3d-import-stl",
     "asset/c3d-import-collada",
@@ -65,6 +66,7 @@ c3d-asset-gsplat = { path = "asset/c3d-asset-gsplat" }
 c3d-import-ply = { path = "asset/c3d-import-ply" }
 c3d-import-gsplat = { path = "asset/c3d-import-gsplat" }
 c3d-mesh-authoring = { path = "asset/c3d-mesh-authoring" }
+c3d-texture = { path = "asset/c3d-texture" }
 c3d-solid = { path = "asset/c3d-solid" }
 c3d-import-gltf = { path = "asset/c3d-import-gltf" }
 c3d-import-stl = { path = "asset/c3d-import-stl" }
@@ -124,6 +126,10 @@ all = { level = "warn", priority = -1 }
 # Number crunching is unusably slow without optimization, even in tests.
 [profile.dev.package]
 c3d-solid.opt-level = 2
+c3d-texture.opt-level = 2
+png.opt-level = 2
+fdeflate.opt-level = 2
+miniz_oxide.opt-level = 2
 c3d-render-cpu.opt-level = 2
 glam.opt-level = 2
 libm.opt-level = 2

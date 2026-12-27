@@ -1,15 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use c3d_asset_db::AssetKind;
 use c3d_asset_material::{MaterialAsset, MaterialAssetData, MaterialGraphData};
 use c3d_asset_mesh::MeshAsset;
 use c3d_core::math::Mat4;
 use c3d_core::{AssetId, EntityId, UlidGenerator};
-use c3d_render_cpu::{render_png, Instance, View};
+use c3d_render_cpu::{render_png, Focus, Instance, Surface, TextureImage, View};
 use c3d_scene_ops::{apply_operations, SceneOperation};
 use c3d_scene_schema::{MaterialBinding, MeshRef, Name, Transform};
-use c3d_solid::{build_recipe, BuiltPart, PartReport, Recipe};
+use c3d_solid::{build_recipe, BuiltPart, PartReport, Recipe, TextureSource};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProjectError, ProjectResult};
@@ -66,6 +68,14 @@ impl Project {
         };
         let built = build_recipe(recipe, &self.solid_source())
             .map_err(|err| ProjectError::Recipe(err.to_string()))?;
+
+        for part in &built {
+            if let Some(TextureSource::Image(name)) =
+                part.surface.texture.as_ref().map(|t| &t.source)
+            {
+                self.source_image(name)?;
+            }
+        }
 
         let mut operations = Vec::new();
         let root = previous
@@ -155,8 +165,19 @@ impl Project {
                      so import the mesh first"
                 ))
             })
-            .map(|_| ())
-            .map_err(|err| ProjectError::Recipe(err.to_string()))
+            .map_err(|err| ProjectError::Recipe(err.to_string()))?
+            .iter()
+            .filter_map(|part| part.surface.texture.as_ref())
+            .find_map(|texture| match &texture.source {
+                TextureSource::Image(name) => Some(name),
+                TextureSource::Pattern(..) => None,
+            })
+            .map_or(Ok(()), |name| {
+                Err(ProjectError::Recipe(format!(
+                    "no imported image named `{name}`; the project does not exist yet, \
+                     so import the image first"
+                )))
+            })
     }
 
     /// Load the recipe a model was built from.
@@ -191,30 +212,63 @@ impl Project {
     }
 
     /// Render the mesh entities of the scene to a PNG without a GPU.
-    pub fn render_preview(&self, views: &[View], size: u32) -> ProjectResult<Vec<u8>> {
+    ///
+    /// Without a `focus`, the whole scene is framed.
+    pub fn render_preview(
+        &self,
+        views: &[View],
+        size: u32,
+        focus: Option<Focus>,
+    ) -> ProjectResult<Vec<u8>> {
+        let mut surfaces: HashMap<AssetId, Arc<Surface>> = HashMap::new();
+        let plain = Arc::new(Surface::default());
         let mut instances = Vec::new();
         for entity in self.scene().entities() {
             let Some(mesh_ref) = &entity.mesh_ref else {
                 continue;
             };
-            let color = match &entity.material_binding {
-                Some(binding) => {
-                    let material = self
-                        .material_asset(binding.material_id)?
-                        .resolved()
-                        .map_err(|err| ProjectError::Material(err.to_string()))?;
-                    let [r, g, b, _] = material.base_color;
-                    [r, g, b]
-                }
-                None => [0.7; 3],
+            let surface = match &entity.material_binding {
+                None => plain.clone(),
+                Some(binding) => match surfaces.get(&binding.material_id) {
+                    Some(surface) => surface.clone(),
+                    None => {
+                        let surface = Arc::new(self.preview_surface(binding.material_id)?);
+                        surfaces.insert(binding.material_id, surface.clone());
+                        surface
+                    }
+                },
             };
             instances.push(Instance {
                 mesh: self.mesh_asset(mesh_ref.asset_id)?,
                 transform: self.world_matrix(entity.id),
-                color,
+                surface,
             });
         }
-        render_png(&instances, views, size).map_err(|err| ProjectError::Render(err.to_string()))
+        render_png(&instances, views, size, focus)
+            .map_err(|err| ProjectError::Render(err.to_string()))
+    }
+
+    fn preview_surface(&self, material_id: AssetId) -> ProjectResult<Surface> {
+        let material = self
+            .material_asset(material_id)?
+            .resolved()
+            .map_err(|err| ProjectError::Material(err.to_string()))?;
+        let texture = match material.base_color_texture {
+            None => None,
+            Some(id) => {
+                let image = image::load_from_memory(&self.texture_bytes(id)?)
+                    .map_err(|err| ProjectError::Render(err.to_string()))?;
+                Some(Arc::new(TextureImage::new(&image.to_rgb8())))
+            }
+        };
+        let [r, g, b, _] = material.base_color;
+        Ok(Surface {
+            color: [r, g, b],
+            metallic: material.metallic,
+            roughness: material.roughness,
+            emissive: material.emissive,
+            texture,
+        })
     }
 
     pub(crate) fn world_matrix(&self, entity_id: EntityId) -> Mat4 {
@@ -234,11 +288,15 @@ impl Project {
         part: &BuiltPart,
         existing: Option<(AssetId, AssetId)>,
     ) -> ProjectResult<(AssetId, AssetId)> {
+        let surface = &part.surface;
         let material = MaterialAssetData {
             version: 1,
-            base_color: part.color,
-            base_color_texture: None,
-            graph: Some(MaterialGraphData::from_base_color(part.color)),
+            base_color: surface.color,
+            base_color_texture: self.part_texture(ids, model, part)?,
+            metallic: surface.metallic,
+            roughness: surface.roughness,
+            emissive: surface.emissive,
+            graph: Some(MaterialGraphData::from_base_color(surface.color)),
         };
         if let Some((mesh_id, material_id)) = existing {
             let bytes =
@@ -253,6 +311,48 @@ impl Project {
         let mesh_id = self.store_mesh(ids, format!("{label}-mesh"), part.mesh.clone())?;
         let material_id = self.store_material(ids, format!("{label}-material"), material)?;
         Ok((mesh_id, material_id))
+    }
+
+    /// Texture asset for a part: an imported image, or its baked pattern.
+    fn part_texture(
+        &mut self,
+        ids: &mut UlidGenerator,
+        model: &str,
+        part: &BuiltPart,
+    ) -> ProjectResult<Option<AssetId>> {
+        let Some(texture) = &part.surface.texture else {
+            return Ok(None);
+        };
+        let (pattern, colors) = match &texture.source {
+            TextureSource::Image(name) => return self.source_image(name).map(Some),
+            TextureSource::Pattern(pattern, colors) => (pattern, *colors),
+        };
+        let mut png = std::io::Cursor::new(Vec::new());
+        pattern
+            .bake(colors)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .map_err(|err| ProjectError::Material(err.to_string()))?;
+        let label = format!("{model}/{}-texture", part.name);
+        self.put_texture(ids, &label, png.get_ref(), "image/png")
+            .map(Some)
+    }
+
+    /// Store texture bytes under a name, replacing what the name held before.
+    pub(crate) fn put_texture(
+        &mut self,
+        ids: &mut UlidGenerator,
+        label: &str,
+        bytes: &[u8],
+        mime_type: &str,
+    ) -> ProjectResult<AssetId> {
+        let id = self
+            .assets()
+            .records()
+            .find(|r| r.kind == AssetKind::Texture && r.name == label)
+            .map_or_else(|| ids.next_asset_id(), |record| record.id);
+        self.assets_mut()
+            .insert(id, AssetKind::Texture, label, bytes, Some(mime_type.into()))?;
+        Ok(id)
     }
 
     /// Children first, as the scene refuses to orphan entities.
@@ -416,5 +516,68 @@ mod tests {
             .build_model(&mut ids, &recipe(1.0, &["a", "b"]))
             .expect("rebuild");
         assert_eq!(project.scene().entity_count(), 3);
+    }
+
+    #[test]
+    fn surfaces_survive_glb_round_trip_and_rebuilds() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path().join("p"), "t").expect("project");
+        let label = temp.path().join("label.png");
+        image::RgbImage::from_pixel(4, 2, image::Rgb([255, 0, 0]))
+            .save(&label)
+            .expect("image");
+        assert_eq!(
+            project
+                .import_image(&mut ids, "label", &label)
+                .expect("import"),
+            (4, 2)
+        );
+        let recipe = |texture: serde_json::Value| {
+            Recipe::from_value(json!({ "name": "m", "resolution": 16, "parts": [
+                { "name": "wood", "metallic": 0.25, "roughness": 0.5, "texture": texture,
+                  "shape": { "op": "box", "size": [1, 1, 1] } },
+                { "name": "lamp", "emissive": [1, 0.5, 0],
+                  "shape": { "op": "sphere", "radius": 0.2, "at": [0, 1, 0] } }
+            ]}))
+            .expect("recipe")
+        };
+        let built = project
+            .build_model(&mut ids, &recipe(json!({ "pattern": "wood", "size": 0.5 })))
+            .expect("build");
+        let glb = temp.path().join("m.glb");
+        project.export_gltf(&glb).expect("export");
+        let mut copy = Project::create(temp.path().join("copy"), "c").expect("project");
+        let import = copy.import_gltf(&glb, &mut ids).expect("import");
+        assert_eq!(import.texture_assets.len(), 1);
+        let materials: Vec<_> = import
+            .material_assets
+            .iter()
+            .map(|id| copy.material_asset(*id).expect("material"))
+            .collect();
+        assert!(materials
+            .iter()
+            .any(|m| m.metallic == 0.25 && m.roughness == 0.5 && m.base_color_texture.is_some()));
+        assert!(materials.iter().any(|m| m.emissive == [1.0, 0.5, 0.0]));
+
+        // Switching to an image must not overwrite either texture asset.
+        project
+            .build_model(&mut ids, &recipe(json!({ "image": "label" })))
+            .expect("rebuild");
+        let entity = project.scene().get(built.parts[0].entity_id).expect("part");
+        let material_id = entity.material_binding.as_ref().expect("bound").material_id;
+        let texture = project
+            .material_asset(material_id)
+            .expect("material")
+            .base_color_texture
+            .expect("texture");
+        assert_eq!(
+            project.texture_bytes(texture).expect("bytes"),
+            fs::read(&label).expect("file")
+        );
+        let error = project
+            .build_model(&mut ids, &recipe(json!({ "image": "nope" })))
+            .expect_err("unknown image");
+        assert!(error.to_string().contains("available: [label]"), "{error}");
     }
 }

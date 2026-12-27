@@ -138,11 +138,11 @@ fn export_entity_tree(
             .transpose()?
             .unwrap_or_default();
         ctx.stats.mesh_count += 1;
-        let mesh_path = format!("{prim_path}/Geometry");
-        let mesh_block = format_mesh_block(&mesh, &material, &mesh_path, indent + 1)?;
+        let material_path = format!("{prim_path}/SurfaceMaterial");
+        let mesh_block = format_mesh_block(&mesh, &material, &material_path, indent + 1)?;
         let material_block = format_material_block(
             &material,
-            &mesh_path,
+            &material_path,
             ctx.texture_loader,
             ctx.output,
             ctx.texture_paths,
@@ -211,7 +211,7 @@ struct ExportContext<'a> {
 fn format_mesh_block(
     mesh: &MeshAssetData,
     material: &MaterialAssetData,
-    mesh_prim_path: &str,
+    material_path: &str,
     indent: usize,
 ) -> Result<String, ExportError> {
     mesh.validate()
@@ -231,9 +231,11 @@ fn format_mesh_block(
 
     let mut block = format!(
         "{pad}def Mesh \"Geometry\" (
-{inner}    rel material:binding = <SurfaceMaterial>
+{inner}prepend apiSchemas = [\"MaterialBindingAPI\"]
 {pad})
 {pad}{{
+{inner}rel material:binding = <{material_path}>
+{inner}uniform token subdivisionScheme = \"none\"
 "
     );
     block.push_str(&format!("{inner}point3f[] points = {points}\n"));
@@ -243,15 +245,13 @@ fn format_mesh_block(
     block.push_str(&format!("{inner}int[] faceVertexIndices = {indices}\n"));
     if mesh.normals.len() == mesh.positions.len() {
         let normals = format_vec3_array(&mesh.normals);
-        block.push_str(&format!("{inner}normal3f[] normals = {normals}\n"));
+        block.push_str(&format!("{inner}normal3f[] normals = {normals} (\n{inner}    interpolation = \"vertex\"\n{inner})\n"));
     }
     if mesh.uvs.len() == mesh.positions.len() {
-        let uvs = format_vec2_array(&mesh.uvs);
-        block.push_str(&format!("{inner}texCoord2f[] primvars:st = {uvs}\n"));
-        block.push_str(&format!(
-            "{inner}uniform token primvars:st:interpolation = \"vertex\"\n"
-        ));
-        let _ = mesh_prim_path;
+        // USD puts v = 0 at the bottom of the image, glTF at the top.
+        let flipped: Vec<_> = mesh.uvs.iter().map(|[u, v]| [*u, 1.0 - v]).collect();
+        let uvs = format_vec2_array(&flipped);
+        block.push_str(&format!("{inner}texCoord2f[] primvars:st = {uvs} (\n{inner}    interpolation = \"vertex\"\n{inner})\n"));
     }
     block.push_str(&format!(
         "{inner}color3f[] displayColor = [({}, {}, {})]\n",
@@ -265,7 +265,7 @@ fn format_mesh_block(
 
 fn format_material_block(
     material: &MaterialAssetData,
-    mesh_prim_path: &str,
+    material_path: &str,
     texture_loader: &dyn Fn(AssetId) -> Result<TextureExportData, ExportError>,
     output: &Path,
     texture_paths: &mut HashMap<AssetId, String>,
@@ -281,7 +281,7 @@ fn format_material_block(
 
     let mut block = format!("{pad}def Material \"SurfaceMaterial\"\n{pad}{{\n");
     block.push_str(&format!(
-        "{inner}token outputs:surface.connect = <PreviewSurface.outputs:surface>\n\n"
+        "{inner}token outputs:surface.connect = <{material_path}/PreviewSurface.outputs:surface>\n\n"
     ));
     block.push_str(&format!(
         "{inner}def Shader \"PreviewSurface\"\n{inner}{{\n"
@@ -289,13 +289,24 @@ fn format_material_block(
     block.push_str(&format!(
         "{deeper}uniform token info:id = \"UsdPreviewSurface\"\n"
     ));
-    block.push_str(&format!("{deeper}float inputs:roughness = 0.9\n"));
-    block.push_str(&format!("{deeper}float inputs:metallic = 0.0\n"));
+    block.push_str(&format!("{deeper}token outputs:surface\n"));
+    block.push_str(&format!(
+        "{deeper}float inputs:roughness = {}\n",
+        fmt_f32(resolved.roughness)
+    ));
+    block.push_str(&format!(
+        "{deeper}float inputs:metallic = {}\n",
+        fmt_f32(resolved.metallic)
+    ));
+    let [r, g, b] = resolved.emissive.map(fmt_f32);
+    block.push_str(&format!(
+        "{deeper}color3f inputs:emissiveColor = ({r}, {g}, {b})\n"
+    ));
 
     if let Some(texture_id) = material.base_color_texture {
         let asset_ref = ensure_texture_file(texture_id, texture_loader, output, texture_paths)?;
         block.push_str(&format!(
-            "{deeper}color3f inputs:diffuseColor.connect = <DiffuseMap.outputs:rgb>\n"
+            "{deeper}color3f inputs:diffuseColor.connect = <{material_path}/DiffuseMap.outputs:rgb>\n"
         ));
         block.push_str(&format!("{inner}}}\n\n"));
         block.push_str(&format!("{inner}def Shader \"DiffuseMap\"\n{inner}{{\n"));
@@ -304,10 +315,26 @@ fn format_material_block(
         ));
         block.push_str(&format!("{deeper}asset inputs:file = @{asset_ref}@\n"));
         block.push_str(&format!(
-            "{deeper}float2[] inputs:st.connect = <{mesh_prim_path}.primvars:st>\n"
+            "{deeper}float2 inputs:st.connect = <{material_path}/UvReader.outputs:result>\n"
         ));
-        block.push_str(&format!("{deeper}token outputs:rgb\n"));
-        block.push_str(&format!("{inner}}}\n"));
+        block.push_str(&format!(
+            "{deeper}token inputs:sourceColorSpace = \"sRGB\"\n"
+        ));
+        for axis in ["wrapS", "wrapT"] {
+            block.push_str(&format!("{deeper}token inputs:{axis} = \"repeat\"\n"));
+        }
+        let [r, g, b, a] = color.map(fmt_f32);
+        block.push_str(&format!(
+            "{deeper}float4 inputs:scale = ({r}, {g}, {b}, {a})\n"
+        ));
+        block.push_str(&format!("{deeper}float3 outputs:rgb\n"));
+        block.push_str(&format!("{inner}}}\n\n"));
+        block.push_str(&format!(
+            "{inner}def Shader \"UvReader\"\n{inner}{{\n{deeper}uniform token info:id = \"UsdPrimvarReader_float2\"\n"
+        ));
+        block.push_str(&format!(
+            "{deeper}string inputs:varname = \"st\"\n{deeper}float2 outputs:result\n{inner}}}\n"
+        ));
     } else {
         block.push_str(&format!(
             "{deeper}color3f inputs:diffuseColor = ({}, {}, {})\n",
@@ -550,6 +577,9 @@ mod tests {
             version: 1,
             base_color: [1.0, 1.0, 1.0, 1.0],
             base_color_texture: Some(texture_id),
+            metallic: 0.25,
+            roughness: 0.5,
+            emissive: [0.0, 1.0, 0.0],
             graph: None,
         };
         let texture = TextureExportData {

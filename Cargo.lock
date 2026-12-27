@@ -949,7 +949,9 @@ dependencies = [
  "c3d-scene-ops",
  "c3d-scene-schema",
  "c3d-solid",
+ "c3d-texture",
  "c3d-urdf",
+ "image",
  "serde",
  "serde_json",
  "tempfile",
@@ -963,6 +965,7 @@ version = "0.1.10-beta"
 dependencies = [
  "c3d-asset-mesh",
  "c3d-core",
+ "c3d-texture",
  "image",
  "thiserror 2.0.18",
 ]
@@ -1039,6 +1042,7 @@ version = "0.1.10-beta"
 dependencies = [
  "c3d-asset-mesh",
  "c3d-core",
+ "c3d-texture",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -1056,6 +1060,14 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "c3d-texture"
+version = "0.1.10-beta"
+dependencies = [
+ "image",
+ "serde",
 ]
 
 [[package]]

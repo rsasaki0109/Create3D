@@ -8,7 +8,7 @@ use std::sync::Arc;
 use c3d_asset_db::{AssetKind, AssetRecord};
 use c3d_asset_mesh::{MeshAsset, MeshAssetData};
 use c3d_core::math::Mat4;
-use c3d_core::{EntityId, UlidGenerator};
+use c3d_core::{AssetId, EntityId, UlidGenerator};
 use c3d_import_gltf::{GltfImportResult, ImportedNode};
 use c3d_scene_schema::Transform;
 use c3d_solid::{MeshField, MeshReport};
@@ -95,6 +95,63 @@ impl Project {
             .collect();
         names.sort();
         names
+    }
+
+    /// Load a PNG or JPEG file as a named texture for recipes, returning its size
+    /// in pixels. Replaces an earlier image with the same name.
+    pub fn import_image(
+        &mut self,
+        ids: &mut UlidGenerator,
+        name: &str,
+        path: impl AsRef<Path>,
+    ) -> ProjectResult<(u32, u32)> {
+        let path = path.as_ref();
+        let fail = |err: String| ProjectError::import_at_path("image", path, err);
+        if name.trim().is_empty() {
+            return Err(fail("the image name must not be empty".into()));
+        }
+        let bytes = std::fs::read(path)?;
+        let format = image::guess_format(&bytes).map_err(|err| fail(err.to_string()))?;
+        if !matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg) {
+            return Err(fail("expected a PNG or JPEG file".into()));
+        }
+        let image = image::load_from_memory(&bytes).map_err(|err| fail(err.to_string()))?;
+        self.put_texture(
+            ids,
+            &format!("{PREFIX}{name}"),
+            &bytes,
+            format.to_mime_type(),
+        )?;
+        self.save()?;
+        Ok((image.width(), image.height()))
+    }
+
+    /// Names usable in recipes as `"texture": { "image": ... }`.
+    pub fn image_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .assets()
+            .records()
+            .filter(|record| record.kind == AssetKind::Texture)
+            .filter_map(|record| record.name.strip_prefix(PREFIX))
+            .map(String::from)
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub(crate) fn source_image(&self, name: &str) -> ProjectResult<AssetId> {
+        self.assets()
+            .records()
+            .find(|record| {
+                record.kind == AssetKind::Texture && record.name.strip_prefix(PREFIX) == Some(name)
+            })
+            .map(|record| record.id)
+            .ok_or_else(|| {
+                ProjectError::Recipe(format!(
+                    "no imported image named `{name}`; available: [{}]",
+                    self.image_names().join(", ")
+                ))
+            })
     }
 
     /// Lookup for recipe builds; each mesh is prepared once per returned closure.

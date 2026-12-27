@@ -74,6 +74,12 @@ fn body(content: &Value) -> Value {
     serde_json::from_str(content[0]["text"].as_str().expect("text")).expect("json body")
 }
 
+/// Base64 data of the only image in a result.
+fn image(content: &Value) -> &str {
+    let mut images = content.as_array().expect("content").iter();
+    images.find_map(|c| c["data"].as_str()).expect("image")
+}
+
 #[test]
 fn protocol_basics() {
     let mut client = Client::start();
@@ -218,6 +224,57 @@ fn model_measure_adjust_export() {
             json!({ "project": copy, "views": ["iso"], "size": 64 }),
         )
         .expect("render");
+}
+
+#[test]
+fn images_texture_parts_and_renders_zoom() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("demo.c3d");
+    let mut client = Client::start();
+    let recipe = json!({ "name": "sign", "resolution": 16, "parts": [{
+        "name": "board", "texture": { "image": "label" },
+        "shape": { "op": "box", "size": [1, 1, 0.1] }
+    }]});
+    let build = json!({ "project": project, "recipe": recipe, "size": 64 });
+    let message = client
+        .call("model_build", build.clone())
+        .expect_err("image is missing");
+    assert!(message.contains("label"), "{message}");
+    assert!(!project.exists());
+
+    // Any rendered PNG serves as an image file.
+    let plain = json!({ "name": "p", "parts": [
+        { "name": "a", "shape": { "op": "sphere", "radius": 1 } }] });
+    let other = temp.path().join("other.c3d");
+    let built = client
+        .call(
+            "model_build",
+            json!({ "project": other, "recipe": plain, "size": 32, "views": ["front"] }),
+        )
+        .expect("build");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(image(&built))
+        .expect("base64");
+    let label = temp.path().join("label.png");
+    std::fs::write(&label, png).expect("write");
+
+    client
+        .call(
+            "image_import",
+            json!({ "project": project, "name": "label", "path": label }),
+        )
+        .expect("image import");
+    client.call("model_build", build).expect("build");
+    let mut shoot = |focus: Value| {
+        client.call(
+            "render",
+            json!({ "project": project, "views": ["orbit:20:10"], "size": 64, "focus": focus }),
+        )
+    };
+    let near = shoot(json!([0, 0, 0, 0.2])).expect("near");
+    let far = shoot(json!([0, 0, 0, 2])).expect("far");
+    assert_ne!(image(&near), image(&far));
+    assert!(shoot(json!([0, 0, 0, -1])).is_err());
 }
 
 #[test]

@@ -3,8 +3,11 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use c3d_core::math::Vec3;
 use c3d_core::{init_logging, LoggingConfig, UlidGenerator};
-use c3d_project::{PlyExportFormat, PlyExportOptions, Project, ProjectTemplate, Recipe, View};
+use c3d_project::{
+    Focus, PlyExportFormat, PlyExportOptions, Project, ProjectTemplate, Recipe, View,
+};
 use c3d_scene_ops::{SceneOperation, Transaction, TransactionManager};
 use c3d_scene_schema::TransformOp;
 use clap::{Parser, Subcommand};
@@ -76,12 +79,16 @@ enum Command {
         /// Output PNG file path.
         #[arg(long)]
         output: PathBuf,
-        /// Comma-separated views: iso, iso_back, front, back, right, left, top, bottom.
+        /// Comma-separated views: iso, iso_back, front, back, right, left, top, bottom,
+        /// or orbit:<azimuth>:<elevation> in degrees.
         #[arg(long, value_delimiter = ',', default_value = "iso,front,right,top")]
         views: Vec<String>,
         /// Pixels per view.
         #[arg(long, default_value_t = 512)]
         size: u32,
+        /// Zoom in on a sphere, `x,y,z,radius` in meters. Default: the whole scene.
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        focus: Option<Vec<f32>>,
     },
     /// Export mesh entities from a project to a GLB snapshot.
     ExportGltf {
@@ -210,7 +217,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             output,
             views,
             size,
-        } => render(project, output, views, size),
+            focus,
+        } => render(project, output, views, size, focus),
         Command::ExportGltf { project, output } => export_gltf(project, output),
         Command::ExportUsd { project, output } => export_usd(project, output),
         Command::ExportPly {
@@ -312,17 +320,30 @@ fn render(
     output: PathBuf,
     views: Vec<String>,
     size: u32,
+    focus: Option<Vec<f32>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let views = views
         .iter()
         .map(|name| {
-            View::parse(name)
-                .ok_or_else(|| format!("unknown view `{name}`; use {}", View::NAMES.join(", ")))
+            View::parse(name).ok_or_else(|| {
+                format!(
+                    "unknown view `{name}`; use {}, or orbit:<azimuth>:<elevation>",
+                    View::NAMES.join(", ")
+                )
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let focus = match focus.as_deref() {
+        None => None,
+        Some(&[x, y, z, radius]) => Some(Focus {
+            center: Vec3::new(x, y, z),
+            radius,
+        }),
+        Some(_) => return Err("--focus takes x,y,z,radius".into()),
+    };
     std::fs::write(
         &output,
-        Project::open(&project)?.render_preview(&views, size)?,
+        Project::open(&project)?.render_preview(&views, size, focus)?,
     )?;
     println!("Rendered {} view(s) to {}", views.len(), output.display());
     Ok(())

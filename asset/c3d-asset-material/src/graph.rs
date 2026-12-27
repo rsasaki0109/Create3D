@@ -85,8 +85,8 @@ impl MaterialGraphData {
         Ok(MaterialAssetData {
             version: 1,
             base_color,
-            base_color_texture: None,
             graph: Some(self.clone()),
+            ..MaterialAssetData::default()
         })
     }
 

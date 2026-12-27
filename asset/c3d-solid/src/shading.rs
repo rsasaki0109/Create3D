@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use c3d_asset_mesh::MeshAssetData;
 
 use crate::mesher::parallel_map;
-use crate::{Indexed, Shape, Vec3};
+use crate::{Indexed, Shape, Texture, Vec3};
 
 /// Faces meeting at more than this angle get separate normals.
 const CREASE_COS: f64 = 0.85;
@@ -11,7 +11,12 @@ const CREASE_COS: f64 = 0.85;
 /// Split vertices along creases and take normals from the exact surface.
 ///
 /// Averaging face normals would leave visible streaks along curved surfaces.
-pub fn render_mesh(mesh: &Indexed, shape: &Shape, cell: f64) -> MeshAssetData {
+pub fn render_mesh(
+    mesh: &Indexed,
+    shape: &Shape,
+    cell: f64,
+    texture: Option<&Texture>,
+) -> MeshAssetData {
     let normals: Vec<Vec3> = mesh
         .triangles
         .iter()
@@ -32,18 +37,34 @@ pub fn render_mesh(mesh: &Indexed, shape: &Shape, cell: f64) -> MeshAssetData {
         split_vertex(mesh, &normals, &corners[*v], *v, shape, cell)
     });
 
+    let projection = texture.map(|texture| Projection::new(mesh, texture));
     let mut out = MeshAssetData {
         indices: vec![0; mesh.triangles.len() * 3],
         ..MeshAssetData::default()
     };
     for (vertex, copies) in split.into_iter().enumerate() {
         for (normal, users) in copies {
-            let index = out.positions.len() as u32;
-            out.positions
-                .push(mesh.positions[vertex].as_vec3().to_array());
-            out.normals.push(normal.as_vec3().to_array());
-            for (face, slot) in users {
-                out.indices[face * 3 + slot] = index;
+            // Faces textured from different sides need vertices of their own.
+            let side = |face: usize| {
+                projection
+                    .as_ref()
+                    .map_or(0, |_| dominant_side(normals[face]))
+            };
+            for wanted in 0..6 {
+                let index = out.positions.len() as u32;
+                let mut used = false;
+                for (face, slot) in users.iter().filter(|(face, _)| side(*face) == wanted) {
+                    out.indices[face * 3 + slot] = index;
+                    used = true;
+                }
+                if used {
+                    let p = mesh.positions[vertex];
+                    out.positions.push(p.as_vec3().to_array());
+                    out.normals.push(normal.as_vec3().to_array());
+                    if let Some(projection) = &projection {
+                        out.uvs.push(projection.uv(p, wanted));
+                    }
+                }
             }
         }
     }
@@ -103,4 +124,68 @@ fn split_vertex(
         }
     }
     out
+}
+
+/// Right and down directions of an image seen upright on +X, -X, +Y, -Y, +Z, -Z.
+///
+/// The top reads upright from the front, the bottom from below with +Z up.
+const SIDES: [(Vec3, Vec3); 6] = [
+    (Vec3::NEG_Z, Vec3::NEG_Y),
+    (Vec3::Z, Vec3::NEG_Y),
+    (Vec3::X, Vec3::Z),
+    (Vec3::X, Vec3::NEG_Z),
+    (Vec3::X, Vec3::NEG_Y),
+    (Vec3::NEG_X, Vec3::NEG_Y),
+];
+
+fn dominant_side(normal: Vec3) -> usize {
+    let size = normal.abs();
+    // The margins settle 45 degree faces the same way everywhere.
+    let axis = if size.y >= size.x - 1e-6 && size.y >= size.z - 1e-6 {
+        1
+    } else if size.z >= size.x - 1e-6 {
+        2
+    } else {
+        0
+    };
+    axis * 2 + usize::from(normal[axis] < 0.0)
+}
+
+/// Texture coordinates by projecting from the side each face looks at.
+struct Projection {
+    min: Vec3,
+    max: Vec3,
+    size: Option<f64>,
+    turned: bool,
+}
+
+impl Projection {
+    fn new(mesh: &Indexed, texture: &Texture) -> Self {
+        let (min, max) = mesh
+            .positions
+            .iter()
+            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(*p), hi.max(*p))
+            });
+        Self {
+            min,
+            max,
+            size: texture.size,
+            turned: texture.turned,
+        }
+    }
+
+    fn uv(&self, p: Vec3, side: usize) -> [f32; 2] {
+        let (mut right, mut down) = SIDES[side];
+        if self.turned {
+            (right, down) = (down, -right);
+        }
+        let along = |direction: Vec3| {
+            let (a, b) = (self.min.dot(direction), self.max.dot(direction));
+            let start = a.min(b);
+            let length = self.size.unwrap_or((a - b).abs().max(f64::MIN_POSITIVE));
+            ((p.dot(direction) - start) / length) as f32
+        };
+        [along(right), along(down)]
+    }
 }

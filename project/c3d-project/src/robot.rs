@@ -248,8 +248,8 @@ impl Project {
         let material = MaterialAssetData {
             version: 1,
             base_color: color,
-            base_color_texture: None,
             graph: Some(MaterialGraphData::from_base_color(color)),
+            ..MaterialAssetData::default()
         };
         self.store_material(ids, format!("{name}-material"), material)
     }

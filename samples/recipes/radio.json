@@ -1,0 +1,62 @@
+{
+  "name": "radio",
+  "parameters": { "w": 0.26, "h": 0.15, "d": 0.08, "front": "=d / 2" },
+  "resolution": 128,
+  "parts": [
+    {
+      "name": "case", "roughness": 0.35,
+      "texture": { "pattern": "wood", "size": 0.16 },
+      "shape": { "op": "difference", "children": [
+        { "op": "box", "size": ["=w", "=h", "=d"], "round": 0.016 },
+        { "op": "box", "size": ["=w - 0.024", "=h - 0.024", 0.012], "round": 0.005, "at": [0, 0, "=front"] }
+      ] }
+    },
+    {
+      "name": "panel", "color": [0.78, 0.72, 0.58], "roughness": 0.5,
+      "shape": { "op": "box", "size": ["=w - 0.025", "=h - 0.025", 0.006], "at": [0, 0, "=front - 0.004"], "round": 0.002 }
+    },
+    {
+      "name": "speaker", "roughness": 0.95,
+      "texture": { "pattern": "weave", "size": 0.024, "colors": [[0.3, 0.2, 0.1], [0.12, 0.075, 0.035]] },
+      "shape": { "op": "cylinder", "radius": 0.049, "height": 0.006, "rotate": [90, 0, 0], "at": [-0.06, 0, "=front"] }
+    },
+    {
+      "name": "speaker_ring", "color": [0.92, 0.72, 0.38], "metallic": 1, "roughness": 0.22,
+      "shape": { "op": "torus", "radius": 0.05, "tube": 0.0032, "rotate": [90, 0, 0], "at": [-0.06, 0, "=front + 0.002"] }
+    },
+    {
+      "name": "dial", "color": [1, 0.55, 0.16], "emissive": [0.75, 0.28, 0.04], "roughness": 0.3,
+      "shape": { "op": "box", "size": [0.1, 0.034, 0.004], "round": 0.0015, "at": [0.058, 0.032, "=front"] }
+    },
+    {
+      "name": "ticks", "color": [0.1, 0.04, 0.01],
+      "shape": { "op": "union", "children": [
+        { "op": "linear_array", "count": 11, "step": [0.008, 0, 0],
+          "child": { "op": "box", "size": [0.0014, 0.011, 0.002], "at": [0.018, 0.038, "=front + 0.002"] } },
+        { "op": "box", "size": [0.0018, 0.03, 0.003], "at": [0.071, 0.032, "=front + 0.002"] }
+      ] }
+    },
+    {
+      "name": "knobs", "metallic": 1, "roughness": 0.28, "color": [0.95, 0.93, 0.9],
+      "texture": { "pattern": "brushed", "size": 0.03 },
+      "shape": { "op": "linear_array", "count": 2, "step": [0.056, 0, 0],
+        "child": { "op": "difference", "at": [0.03, -0.028, "=front + 0.008"], "rotate": [90, 0, 0], "children": [
+          { "op": "cylinder", "radius": 0.016, "height": 0.018, "round": 0.002 },
+          { "op": "polar_array", "count": 20, "child": { "op": "cylinder", "radius": 0.0013, "height": 0.013, "at": [0.0164, 0.002, 0] } },
+          { "op": "box", "size": [0.002, 0.003, 0.012], "at": [0, 0.009, -0.009] }
+        ] } }
+    },
+    {
+      "name": "antenna", "color": [0.85, 0.87, 0.9], "metallic": 1, "roughness": 0.15,
+      "shape": { "op": "union", "children": [
+        { "op": "capsule", "from": [0.1, 0.07, -0.02], "to": [0.15, 0.27, -0.02], "radius": 0.0022 },
+        { "op": "sphere", "radius": 0.0045, "at": [0.15, 0.27, -0.02] }
+      ] }
+    },
+    {
+      "name": "feet", "color": [0.03, 0.03, 0.03], "roughness": 0.9,
+      "shape": { "op": "mirror", "axis": "x", "child": { "op": "mirror", "axis": "z", "child":
+        { "op": "cylinder", "radius": 0.01, "height": 0.012, "round": 0.002, "at": [0.1, "=-h / 2 - 0.003", 0.022] } } }
+    }
+  ]
+}

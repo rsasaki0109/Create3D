@@ -102,11 +102,11 @@ impl Project {
                 PrimitiveKind::UnitCube => [0.75, 0.55, 0.25, 1.0],
                 PrimitiveKind::Plane => [0.35, 0.65, 0.45, 1.0],
             },
-            base_color_texture: None,
             graph: Some(MaterialGraphData::from_base_color(match kind {
                 PrimitiveKind::UnitCube => [0.75, 0.55, 0.25, 1.0],
                 PrimitiveKind::Plane => [0.35, 0.65, 0.45, 1.0],
             })),
+            ..MaterialAssetData::default()
         };
         let material_id = self.store_material(ids, format!("{name}-material"), material)?;
 

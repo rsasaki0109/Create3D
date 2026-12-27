@@ -1,6 +1,6 @@
 # Create3D
 
-![Create3D editor preview — point cloud viewport orbit](docs/assets/editor-preview.gif)
+[![Models described in JSON, resized, cut, and textured by create3d-cli](docs/assets/montage.gif)](docs/assets/montage.mp4)
 
 Create3D is an AI-native, GPU-native, cloud-native 3D creation platform built in Rust.
 
@@ -36,11 +36,12 @@ cargo build --release -p create3d-mcp
 claude mcp add create3d -- "$PWD/target/release/create3d-mcp"
 ```
 
-![Quadcopter modeled from a JSON recipe](docs/assets/quadcopter-recipe.png)
-
-See the [agent modeling guide](docs/guides/agent-modeling-guide.md).
+See the [agent modeling guide](docs/guides/agent-modeling-guide.md). The montage above is real output;
+`python3 tools/montage/montage.py` rebuilds it.
 
 ## Desktop editor
+
+![Create3D editor preview — point cloud viewport orbit](docs/assets/editor-preview.gif)
 
 ```bash
 cargo run -p create3d-desktop

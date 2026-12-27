@@ -100,23 +100,36 @@ pub fn import_gltf_bytes(bytes: &[u8]) -> ImportResult<GltfImportResult> {
         let pbr = material.pbr_metallic_roughness();
         let base_color = pbr.base_color_factor();
         let texture_index = pbr.base_color_texture().map(|info| info.texture().index());
+        // Only the average of a metallic-roughness map is kept.
+        let (rough, metal) = pbr.metallic_roughness_texture().map_or((1.0, 1.0), |info| {
+            average_green_blue(&image_data[info.texture().source().index()])
+        });
         materials.push(ImportedMaterial {
             name: material
                 .name()
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("material-{index}")),
             data: MaterialAssetData {
-                version: 1,
                 base_color,
-                base_color_texture: None,
-                graph: None,
+                metallic: pbr.metallic_factor() * metal,
+                roughness: pbr.roughness_factor() * rough,
+                emissive: if material.emissive_texture().is_some() {
+                    // Glowing everywhere would be worse than not glowing.
+                    [0.0; 3]
+                } else {
+                    material.emissive_factor()
+                },
+                ..MaterialAssetData::default()
             },
             texture_index,
         });
     }
 
     let mut meshes = Vec::new();
+    // glTF meshes hold several primitives; each becomes a mesh of its own.
+    let mut primitives_of = Vec::new();
     for (mesh_index, mesh) in document.meshes().enumerate() {
+        primitives_of.push(meshes.len()..meshes.len() + mesh.primitives().len());
         for (primitive_index, primitive) in mesh.primitives().enumerate() {
             let reader = primitive.reader(|buffer| Some(&buffer_data[buffer.index()].0));
             let positions: Vec<[f32; 3]> = reader
@@ -166,7 +179,7 @@ pub fn import_gltf_bytes(bytes: &[u8]) -> ImportResult<GltfImportResult> {
 
     let mut root_nodes = Vec::new();
     for node in default_scene.nodes() {
-        root_nodes.push(read_node(node)?);
+        root_nodes.push(read_node(node, &primitives_of)?);
     }
 
     Ok(GltfImportResult {
@@ -177,7 +190,10 @@ pub fn import_gltf_bytes(bytes: &[u8]) -> ImportResult<GltfImportResult> {
     })
 }
 
-fn read_node(node: gltf::Node<'_>) -> ImportResult<ImportedNode> {
+fn read_node(
+    node: gltf::Node<'_>,
+    primitives_of: &[std::ops::Range<usize>],
+) -> ImportResult<ImportedNode> {
     let (translation, rotation, scale) = node.transform().decomposed();
     let transform = Transform {
         translation: Vec3::new(translation[0], translation[1], translation[2]),
@@ -185,10 +201,20 @@ fn read_node(node: gltf::Node<'_>) -> ImportResult<ImportedNode> {
         scale: Vec3::new(scale[0], scale[1], scale[2]),
     };
 
-    let mesh_index = node.mesh().map(|mesh| mesh.index());
-    let mut children = Vec::new();
+    let mut primitives = node
+        .mesh()
+        .map_or(0..0, |mesh| primitives_of[mesh.index()].clone());
+    let mesh_index = primitives.next();
+    let mut children: Vec<ImportedNode> = primitives
+        .map(|index| ImportedNode {
+            name: node.name().map(str::to_string),
+            transform: Transform::IDENTITY,
+            mesh_index: Some(index),
+            children: Vec::new(),
+        })
+        .collect();
     for child in node.children() {
-        children.push(read_node(child)?);
+        children.push(read_node(child, primitives_of)?);
     }
 
     Ok(ImportedNode {
@@ -211,6 +237,25 @@ fn read_indices(indices: Option<ReadIndices<'_>>) -> ImportResult<Vec<u32>> {
         ReadIndices::U16(iter) => iter.map(u32::from).collect(),
         ReadIndices::U32(iter) => iter.collect(),
     })
+}
+
+/// Mean of the green and blue channels in 0..1, or 1 for unusual formats.
+fn average_green_blue(image: &gltf::image::Data) -> (f32, f32) {
+    let stride = match image.format {
+        Format::R8G8B8 => 3,
+        Format::R8G8B8A8 => 4,
+        _ => return (1.0, 1.0),
+    };
+    let count = (image.pixels.len() / stride).max(1) as f32 * 255.0;
+    let mean = |channel: usize| {
+        let sum: u64 = image
+            .pixels
+            .chunks_exact(stride)
+            .map(|p| u64::from(p[channel]))
+            .sum();
+        sum as f32 / count
+    };
+    (mean(1), mean(2))
 }
 
 fn encode_gltf_image(image: &gltf::image::Data) -> ImportResult<(Vec<u8>, String)> {
@@ -248,5 +293,53 @@ mod tests {
     fn malformed_glb_is_rejected() {
         let err = import_gltf_bytes(b"not-a-glb").expect_err("invalid glb");
         assert!(matches!(err, ImportError::Gltf(_)));
+    }
+
+    #[test]
+    fn every_primitive_is_imported_under_its_own_node() {
+        // Mesh 0 has two primitives, so mesh 1 is the third imported mesh.
+        let primitive = |material: u32| {
+            format!(r#"{{"attributes":{{"POSITION":0}},"indices":1,"material":{material}}}"#)
+        };
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,1]}}],
+            "nodes":[{{"mesh":0,"translation":[1,0,0]}},{{"mesh":1}}],
+            "meshes":[{{"primitives":[{},{}]}},{{"primitives":[{}]}}],
+            "materials":[{{"pbrMetallicRoughness":{{"metallicFactor":0.5,"roughnessFactor":0.25}}}},{{}},{{}}],
+            "buffers":[{{"byteLength":48}}],
+            "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":12}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
+            {{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}}]}}"#,
+            primitive(0),
+            primitive(1),
+            primitive(2)
+        );
+        let mut json = json.into_bytes();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut bin = Vec::new();
+        for value in [0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend(value.to_le_bytes());
+        }
+        for index in [0u32, 1, 2] {
+            bin.extend(index.to_le_bytes());
+        }
+        let mut glb = b"glTF".to_vec();
+        glb.extend(2u32.to_le_bytes());
+        glb.extend((28 + json.len() as u32 + bin.len() as u32).to_le_bytes());
+        glb.extend((json.len() as u32).to_le_bytes());
+        glb.extend(b"JSON");
+        glb.extend(&json);
+        glb.extend((bin.len() as u32).to_le_bytes());
+        glb.extend(b"BIN\0");
+        glb.extend(&bin);
+
+        let import = import_gltf_bytes(&glb).expect("import");
+        assert_eq!(import.meshes.len(), 3);
+        assert_eq!(import.root_nodes[0].mesh_index, Some(0));
+        assert_eq!(import.root_nodes[0].children[0].mesh_index, Some(1));
+        assert_eq!(import.root_nodes[1].mesh_index, Some(2));
+        assert_eq!(import.meshes[2].material_index, Some(2));
+        assert_eq!(import.materials[0].data.metallic, 0.5);
+        assert_eq!(import.materials[0].data.roughness, 0.25);
     }
 }

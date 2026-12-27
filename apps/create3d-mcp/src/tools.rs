@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use c3d_core::math::{Quat, Vec3};
 use c3d_core::{EntityId, UlidGenerator};
-use c3d_project::{ModelBuildReport, Project, Recipe, View};
+use c3d_project::{Focus, ModelBuildReport, Project, Recipe, View};
 use c3d_scene_ops::{apply_operations, SceneOperation};
 use c3d_scene_schema::Transform;
 use serde::de::DeserializeOwned;
@@ -26,8 +26,12 @@ pub fn definitions() -> Value {
     let project = json!({ "type": "string", "description": "Project directory" });
     let views = json!({
         "type": "array", "minItems": 1, "maxItems": 9,
-        "items": { "type": "string", "enum": View::NAMES },
-        "description": "Tiled left to right, top to bottom. Default: iso, front, right, top"
+        "items": { "type": "string" },
+        "description": format!(
+            "Any of {}, or orbit:<azimuth>:<elevation> in degrees (0 looks from +Z, 90 from +X). \
+             Tiled left to right, top to bottom. Default: iso, front, right, top",
+            View::NAMES.join(", ")
+        )
     });
     let size = json!({
         "type": "integer", "minimum": 64, "maximum": 2048,
@@ -96,7 +100,7 @@ pub fn definitions() -> Value {
         ),
         tool(
             "scene_list",
-            "List models, imported meshes, and all entities with ids, parents, and transforms.",
+            "List models, imported meshes and images, and all entities with ids, parents, and transforms.",
             true,
             json!({ "project": project }),
             &["project"]
@@ -125,7 +129,10 @@ pub fn definitions() -> Value {
             "render",
             "Render the scene's meshes from one or more angles.",
             true,
-            json!({ "project": project, "views": views, "size": size }),
+            json!({ "project": project, "views": views, "size": size, "focus": {
+                "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4,
+                "description": "Zoom in on [x, y, z, radius] in meters. Default: the whole scene"
+            } }),
             &["project"]
         ),
         tool(
@@ -142,6 +149,18 @@ pub fn definitions() -> Value {
                 "entity": { "type": "string", "description": "Entity id" }
             }),
             &["project", "name"]
+        ),
+        tool(
+            "image_import",
+            "Make a PNG or JPEG usable in recipes as {\"texture\": {\"image\": name}}. Creates the \
+             project if missing.",
+            false,
+            json!({
+                "project": project,
+                "name": { "type": "string", "description": "Name for recipes; replaces an earlier import" },
+                "path": { "type": "string" }
+            }),
+            &["project", "name", "path"]
         ),
         tool(
             "import_gltf",
@@ -173,6 +192,7 @@ pub fn call(name: &str, arguments: Value) -> Option<ToolResult> {
         "entity_delete" => parse(arguments).and_then(entity_delete),
         "render" => parse(arguments).and_then(render),
         "mesh_import" => parse(arguments).and_then(mesh_import),
+        "image_import" => parse(arguments).and_then(image_import),
         "import_gltf" => parse(arguments).and_then(import_gltf),
         "export" => parse(arguments).and_then(export),
         _ => return None,
@@ -214,6 +234,7 @@ fn open_or_create(path: &Path) -> Result<Project, String> {
 struct Camera {
     views: Vec<String>,
     size: u32,
+    focus: Option<Focus>,
 }
 
 impl Camera {
@@ -222,6 +243,7 @@ impl Camera {
             views: views
                 .unwrap_or_else(|| ["iso", "front", "right", "top"].map(String::from).into()),
             size: size.unwrap_or(384),
+            focus: None,
         }
     }
 
@@ -229,15 +251,19 @@ impl Camera {
         self.views
             .iter()
             .map(|name| {
-                View::parse(name)
-                    .ok_or_else(|| format!("unknown view `{name}`; use {}", View::NAMES.join(", ")))
+                View::parse(name).ok_or_else(|| {
+                    format!(
+                        "unknown view `{name}`; use {}, or orbit:<azimuth>:<elevation>",
+                        View::NAMES.join(", ")
+                    )
+                })
             })
             .collect()
     }
 
     fn shoot(&self, project: &Project) -> ToolResult {
         let png = project
-            .render_preview(&self.views()?, self.size)
+            .render_preview(&self.views()?, self.size, self.focus)
             .map_err(|err| err.to_string())?;
         Ok(vec![
             text(format!("Views: {}", self.views.join(", "))),
@@ -376,8 +402,7 @@ fn scene_list(args: ProjectArgs) -> ToolResult {
         })
         .collect();
     let models = project.model_names().map_err(|err| err.to_string())?;
-    let mut value =
-        json!({ "models": models, "meshes": project.solid_names(), "entities": entities });
+    let mut value = json!({ "models": models, "meshes": project.solid_names(), "images": project.image_names(), "entities": entities });
     round(&mut value);
     Ok(vec![text(value.to_string())])
 }
@@ -461,10 +486,16 @@ struct RenderArgs {
     project: PathBuf,
     views: Option<Vec<String>>,
     size: Option<u32>,
+    focus: Option<[f32; 4]>,
 }
 
 fn render(args: RenderArgs) -> ToolResult {
-    Camera::new(args.views, args.size).shoot(&open(&args.project)?)
+    let mut camera = Camera::new(args.views, args.size);
+    camera.focus = args.focus.map(|[x, y, z, radius]| Focus {
+        center: Vec3::new(x, y, z),
+        radius,
+    });
+    camera.shoot(&open(&args.project)?)
 }
 
 #[derive(Deserialize)]
@@ -516,6 +547,24 @@ fn mesh_import(args: MeshImportArgs) -> ToolResult {
         ));
     }
     Ok(content)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageArgs {
+    project: PathBuf,
+    name: String,
+    path: PathBuf,
+}
+
+fn image_import(args: ImageArgs) -> ToolResult {
+    if !args.path.is_file() {
+        return Err(format!("no file at `{}`", args.path.display()));
+    }
+    let (width, height) = open_or_create(&args.project)?
+        .import_image(&mut UlidGenerator::new(), &args.name, &args.path)
+        .map_err(|err| err.to_string())?;
+    Ok(vec![text(format!("imported {width}x{height} pixels"))])
 }
 
 fn import_gltf(args: FileArgs) -> ToolResult {

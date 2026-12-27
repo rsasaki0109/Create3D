@@ -5,10 +5,18 @@
 
 #![warn(missing_docs)]
 
+mod surface;
+
+use std::sync::Arc;
+
 use c3d_asset_mesh::MeshAssetData;
-use c3d_core::math::{Mat4, Vec3};
+use c3d_core::math::{Mat4, Vec2, Vec3};
+use c3d_texture::linear_to_srgb;
 use image::{Rgb, RgbImage};
 use thiserror::Error;
+
+use surface::{shade, Lights};
+pub use surface::{Surface, TextureImage};
 
 /// Largest accepted size of one view, in pixels.
 pub const MAX_VIEW_SIZE: u32 = 2048;
@@ -38,8 +46,8 @@ pub struct Instance {
     pub mesh: MeshAssetData,
     /// Local-to-world transform.
     pub transform: Mat4,
-    /// Linear RGB color.
-    pub color: [f32; 3],
+    /// Look of the surface.
+    pub surface: Arc<Surface>,
 }
 
 /// Camera direction. The camera always frames the whole scene.
@@ -68,7 +76,7 @@ impl View {
         "iso", "iso_back", "front", "back", "right", "left", "top", "bottom",
     ];
 
-    /// Look up a named view.
+    /// Look up a named view, or `orbit:<azimuth>:<elevation>` in degrees.
     pub fn parse(name: &str) -> Option<Self> {
         let axis = |from, up| Some(View::Axis { from, up });
         match name {
@@ -86,22 +94,43 @@ impl View {
             "left" => axis(Vec3::NEG_X, Vec3::Y),
             "top" => axis(Vec3::Y, Vec3::NEG_Z),
             "bottom" => axis(Vec3::NEG_Y, Vec3::Z),
-            _ => None,
+            // `orbit:<azimuth>:<elevation>` in degrees.
+            _ => {
+                let (azimuth, elevation) = name.strip_prefix("orbit:")?.split_once(':')?;
+                let angle = |text: &str| text.parse::<f32>().ok().filter(|v| v.is_finite());
+                Some(View::Orbit {
+                    azimuth: angle(azimuth)?,
+                    elevation: angle(elevation)?,
+                })
+            }
         }
     }
+}
+
+/// Sphere that a render is framed on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Focus {
+    /// Center in world coordinates.
+    pub center: Vec3,
+    /// Everything within this distance of the center is in frame.
+    pub radius: f32,
 }
 
 struct Triangle {
     points: [Vec3; 3],
     normals: [Vec3; 3],
-    color: Vec3,
+    uvs: [Vec2; 3],
+    surface: Arc<Surface>,
 }
 
 /// Render views left to right, top to bottom, into one PNG. `size` is per view.
+///
+/// Without a `focus`, the whole scene is framed.
 pub fn render_png(
     instances: &[Instance],
     views: &[View],
     size: u32,
+    focus: Option<Focus>,
 ) -> Result<Vec<u8>, RenderError> {
     if views.is_empty() || views.len() > 9 {
         return Err(RenderError::Invalid(format!(
@@ -142,12 +171,20 @@ pub fn render_png(
     if triangles.is_empty() || !radius.is_finite() || radius <= 0.0 {
         return Err(RenderError::Empty);
     }
+    let focus = focus.unwrap_or(Focus { center, radius });
+    if !focus.center.is_finite() || !focus.radius.is_finite() || focus.radius <= 0.0 {
+        return Err(RenderError::Invalid(
+            "focus needs a finite center and a radius greater than 0".into(),
+        ));
+    }
+    // How far the scene reaches from the point of interest.
+    let extent = radius + center.distance(focus.center);
 
     let mut image = RgbImage::from_pixel(width, height, Rgb([90, 94, 102]));
     let tiles: Vec<RgbImage> = std::thread::scope(|scope| {
         let handles: Vec<_> = views
             .iter()
-            .map(|view| scope.spawn(|| render_view(&triangles, *view, center, radius, size)))
+            .map(|view| scope.spawn(|| render_view(&triangles, *view, focus, extent, size)))
             .collect();
         handles
             .into_iter()
@@ -199,10 +236,16 @@ fn world_triangles(instances: &[Instance]) -> Vec<Triangle> {
             } else {
                 [face; 3]
             };
+            let uvs = if mesh.uvs.len() == mesh.positions.len() {
+                t.map(|v| mesh.uvs[v].into())
+            } else {
+                [Vec2::ZERO; 3]
+            };
             out.push(Triangle {
                 points,
                 normals,
-                color: Vec3::from(instance.color),
+                uvs,
+                surface: instance.surface.clone(),
             });
         }
     }
@@ -212,8 +255,8 @@ fn world_triangles(instances: &[Instance]) -> Vec<Triangle> {
 fn render_view(
     triangles: &[Triangle],
     view: View,
-    center: Vec3,
-    radius: f32,
+    Focus { center, radius }: Focus,
+    extent: f32,
     size: u32,
 ) -> RgbImage {
     let side = size * SAMPLES;
@@ -226,7 +269,8 @@ fn render_view(
             let from = Vec3::new(a.sin() * e.cos(), e.sin(), a.cos() * e.cos());
             let fov = 30f32.to_radians();
             let distance = radius * 1.04 / (fov * 0.5).sin();
-            let (near, far) = (distance - radius * 1.1, distance + radius * 1.1);
+            let near = (distance - extent * 1.06).max(distance * 0.05);
+            let far = distance + extent * 1.06;
             (
                 from * distance,
                 Vec3::Y,
@@ -237,9 +281,9 @@ fn render_view(
         }
         View::Axis { from, up } => {
             let r = radius * 1.04;
-            let (near, far) = (radius * 0.9, radius * 3.1);
+            let (near, far) = (extent * 0.9, extent * 3.1);
             (
-                from * radius * 2.0,
+                from * extent * 2.0,
                 up,
                 Mat4::orthographic_rh(-r, r, -r, r, near, far),
                 near,
@@ -258,12 +302,24 @@ fn render_view(
         .transform_vector3(Vec3::new(0.8, 0.1, 0.5))
         .normalize();
 
+    let lights = Lights { key, fill };
+    let camera = center + eye;
+    let toward_camera = match view {
+        View::Orbit { .. } => None,
+        View::Axis { from, .. } => Some(from),
+    };
+
     let mut depth = vec![f32::INFINITY; (side * side) as usize];
     let mut color: Vec<Vec3> = (0..side * side)
         .map(|i| BACKGROUND_TOP.lerp(BACKGROUND_BOTTOM, (i / side) as f32 / side as f32))
         .collect();
 
     for triangle in triangles {
+        // Anything reaching behind the near plane is too close to be drawn.
+        let forward = |p: Vec3| -world_to_view.transform_point3(p).z;
+        if triangle.points.iter().any(|p| forward(*p) < near) {
+            continue;
+        }
         let mut inv_w = [0.0; 3];
         let mut screen = [Vec3::ZERO; 3];
         for i in 0..3 {
@@ -282,6 +338,9 @@ fn render_view(
         if area == 0.0 {
             continue;
         }
+        // Texture area per pixel picks how blurred a texture copy to read.
+        let [t0, t1, t2] = triangle.uvs;
+        let uv_per_pixel = ((t1 - t0).perp_dot(t2 - t0) / area).abs();
         // Screen y points down, so front faces have negative area. Back faces stay
         // visible in magenta: they reveal holes and inside-out meshes.
         let back = area > 0.0;
@@ -311,16 +370,19 @@ fn render_view(
                 color[slot] = if back {
                     Vec3::new(0.85, 0.1, 0.65)
                 } else {
-                    let normal = (0..3)
-                        .map(|i| triangle.normals[i] * (w[i] * inv_w[i]))
-                        .sum::<Vec3>()
-                        .normalize_or(Vec3::Y);
-                    let ambient = 0.24 + 0.10 * normal.y;
-                    let light = ambient
-                        + 0.72 * normal.dot(key).max(0.0)
-                        + 0.18 * normal.dot(fill).max(0.0);
-                    let linear = triangle.color * light;
-                    linear.max(Vec3::ZERO).powf(1.0 / 2.2)
+                    let weights: [f32; 3] = std::array::from_fn(|i| w[i] * inv_w[i]);
+                    let total: f32 = weights.iter().sum();
+                    let blend = |values: [Vec3; 3]| {
+                        (0..3).map(|i| values[i] * weights[i]).sum::<Vec3>() / total
+                    };
+                    let normal = blend(triangle.normals).normalize_or(Vec3::Y);
+                    let point = blend(triangle.points);
+                    let uv = blend(triangle.uvs.map(|uv| uv.extend(0.0))).truncate();
+                    let to_eye =
+                        toward_camera.unwrap_or_else(|| (camera - point).normalize_or(Vec3::Y));
+                    let linear =
+                        shade(&triangle.surface, normal, to_eye, uv, uv_per_pixel, &lights);
+                    Vec3::from(linear.to_array().map(linear_to_srgb))
                 };
             }
         }
@@ -371,6 +433,14 @@ fn outline(depth: &[f32], color: &mut [Vec3], side: u32, step: f32) {
 mod tests {
     use super::*;
 
+    fn paint(color: [f32; 3]) -> Arc<Surface> {
+        Arc::new(Surface {
+            color,
+            roughness: 1.0,
+            ..Surface::default()
+        })
+    }
+
     /// A front-facing (+Z) unit triangle pair.
     fn quad(flip: bool) -> Instance {
         let indices = if flip {
@@ -390,13 +460,13 @@ mod tests {
                 ..MeshAssetData::default()
             },
             transform: Mat4::IDENTITY,
-            color: [0.0, 1.0, 0.0],
+            surface: paint([0.0, 1.0, 0.0]),
         }
     }
 
     fn center_pixel(instances: &[Instance], view: &str) -> [u8; 3] {
         let view = View::parse(view).expect("view");
-        let png = render_png(instances, &[view], 64).expect("png");
+        let png = render_png(instances, &[view], 64, None).expect("png");
         image::load_from_memory(&png)
             .expect("decode")
             .to_rgb8()
@@ -407,7 +477,7 @@ mod tests {
     #[test]
     fn front_faces_are_lit_and_back_faces_flagged() {
         let [r, g, b] = center_pixel(&[quad(false)], "front");
-        assert!(g > 150 && r < 50 && b < 50);
+        assert!(g > 150 && r < 90 && b < 90);
         let [r, g, _] = center_pixel(&[quad(true)], "front");
         assert!(r > 150 && g < 100);
     }
@@ -415,11 +485,11 @@ mod tests {
     #[test]
     fn nearer_surfaces_hide_farther_ones() {
         let mut near = quad(false);
-        near.color = [1.0, 0.0, 0.0];
+        near.surface = paint([1.0, 0.0, 0.0]);
         near.transform = Mat4::from_translation(Vec3::Z);
         for order in [[quad(false), near.clone()], [near, quad(false)]] {
             let [r, g, _] = center_pixel(&order, "front");
-            assert!(r > 150 && g < 50);
+            assert!(r > 150 && g < 90);
         }
     }
 
@@ -432,7 +502,7 @@ mod tests {
             Vec3::Z * 0.1,
         );
         let view = View::parse("front").expect("view");
-        let png = render_png(&[quad(false), step], &[view], 256).expect("png");
+        let png = render_png(&[quad(false), step], &[view], 256, None).expect("png");
         let image = image::load_from_memory(&png).expect("decode").to_rgb8();
         let row: Vec<u8> = (40..128).map(|x| image.get_pixel(x, 128)[1]).collect();
         let (low, high) = (row.iter().min(), row.iter().max());
@@ -442,14 +512,74 @@ mod tests {
     #[test]
     fn views_tile_into_a_sheet() {
         let views = ["front", "top", "right", "iso"].map(|v| View::parse(v).expect("view"));
-        let png = render_png(&[quad(false)], &views, 32).expect("png");
+        let png = render_png(&[quad(false)], &views, 32, None).expect("png");
         let image = image::load_from_memory(&png).expect("decode");
         assert_eq!((image.width(), image.height()), (68, 68));
     }
 
     #[test]
+    fn textures_are_sampled_the_right_way_up() {
+        // Red top half, blue bottom half.
+        let image = RgbImage::from_fn(8, 8, |_, y| {
+            Rgb(if y < 4 { [255, 0, 0] } else { [0, 0, 255] })
+        });
+        let mut quad = quad(false);
+        quad.mesh.uvs = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        quad.surface = Arc::new(Surface {
+            color: [1.0; 3],
+            texture: Some(Arc::new(TextureImage::new(&image))),
+            ..Surface::default()
+        });
+        let view = View::parse("front").expect("view");
+        let png = render_png(&[quad], &[view], 64, None).expect("png");
+        let image = image::load_from_memory(&png).expect("decode").to_rgb8();
+        let (top, bottom) = (image.get_pixel(32, 20), image.get_pixel(32, 44));
+        assert!(top[0] > 150 && top[2] < 100, "{top:?}");
+        assert!(bottom[2] > 150 && bottom[0] < 100, "{bottom:?}");
+    }
+
+    #[test]
+    fn orbit_views_take_angles() {
+        assert_eq!(
+            View::parse("orbit:-30:12.5"),
+            Some(View::Orbit {
+                azimuth: -30.0,
+                elevation: 12.5
+            })
+        );
+        for bad in ["orbit:1", "orbit:a:1", "orbit:nan:1", "side"] {
+            assert_eq!(View::parse(bad), None);
+        }
+    }
+
+    #[test]
+    fn focus_frames_a_detail() {
+        // A small red square to the right of the green one.
+        let mut detail = quad(false);
+        detail.surface = paint([1.0, 0.0, 0.0]);
+        detail.transform =
+            Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0)) * Mat4::from_scale(Vec3::splat(0.1));
+        let scene = [quad(false), detail];
+        let shoot = |view: &str, radius| {
+            let focus = Focus {
+                center: Vec3::new(5.0, 0.0, 0.0),
+                radius,
+            };
+            let view = View::parse(view).expect("view");
+            render_png(&scene, &[view], 64, Some(focus))
+        };
+        for view in ["front", "orbit:0:0", "orbit:80:0"] {
+            let png = shoot(view, 0.15).expect("png");
+            let image = image::load_from_memory(&png).expect("decode").to_rgb8();
+            let [r, g, _] = image.get_pixel(32, 32).0;
+            assert!(r > g + 60, "{view}");
+        }
+        assert!(matches!(shoot("front", 0.0), Err(RenderError::Invalid(_))));
+    }
+
+    #[test]
     fn empty_scenes_are_an_error() {
         let view = View::parse("iso").expect("view");
-        assert_eq!(render_png(&[], &[view], 64), Err(RenderError::Empty));
+        assert_eq!(render_png(&[], &[view], 64, None), Err(RenderError::Empty));
     }
 }

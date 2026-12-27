@@ -571,20 +571,19 @@ impl DesktopApp {
     }
 
     fn apply_material_color(&mut self, material_id: AssetId, color: [f32; 4]) {
-        let base_color_texture = self
+        let existing = self
             .project
             .as_ref()
             .and_then(|project| project.material_asset(material_id).ok())
-            .and_then(|data| data.base_color_texture);
+            .unwrap_or_default();
         let update_result = {
             let Some(project) = self.project.as_mut() else {
                 return;
             };
             let material = MaterialAssetData {
-                version: 1,
                 base_color: color,
-                base_color_texture,
                 graph: Some(MaterialGraphData::from_base_color(color)),
+                ..existing
             };
             project.update_material(material_id, material)
         };

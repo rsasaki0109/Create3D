@@ -23,7 +23,10 @@ use thiserror::Error;
 
 pub use analyze::{analyze_mesh, MeshReport};
 pub use field::MeshField;
-pub use recipe::{Part, Recipe, DEFAULT_RESOLUTION, MAX_RESOLUTION, MIN_RESOLUTION};
+pub use recipe::{
+    Part, Recipe, Surface, Texture, TextureSource, DEFAULT_RESOLUTION, MAX_RESOLUTION,
+    MIN_RESOLUTION,
+};
 pub use shape::{MeshSource, Shape};
 
 /// Failure to parse or build a recipe. Messages carry the JSON path of the fault.
@@ -50,9 +53,9 @@ impl SolidError {
 pub struct BuiltPart {
     /// Part name, unique within the recipe.
     pub name: String,
-    /// Linear RGBA base color.
-    pub color: [f32; 4],
-    /// Render mesh with vertices split along creases.
+    /// Look of the surface.
+    pub surface: Surface,
+    /// Render mesh with vertices split along creases, and UVs if textured.
     pub mesh: MeshAssetData,
     /// Measurements of the solid.
     pub report: PartReport,
@@ -133,7 +136,12 @@ fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
         .into_iter()
         .filter(|p| part.shape.distance(*p).abs() < cell_size * 1e-3)
         .collect();
-    let mesh = shading::render_mesh(&indexed, &part.shape, cell_size);
+    let mesh = shading::render_mesh(
+        &indexed,
+        &part.shape,
+        cell_size,
+        part.surface.texture.as_ref(),
+    );
     if report.watertight && !analyze_mesh(&mesh).watertight {
         warnings.push(
             "the solid touches itself along an edge or at a point, which slicers and physics \
@@ -155,7 +163,7 @@ fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
     }
     Ok(BuiltPart {
         name: part.name.clone(),
-        color: part.color,
+        surface: part.surface.clone(),
         mesh,
         report: PartReport {
             mesh: report,

@@ -28,8 +28,9 @@ paths the agent passes, with your user's permissions, and makes no network conne
 | `model_set_parameters` | Change parameters and rebuild |
 | `model_get` | Read a model's recipe back |
 | `scene_list`, `entity_transform`, `entity_delete` | Arrange the scene |
-| `render` | Look from other angles |
+| `render` | Look from any angle, or zoom in on a detail with `focus` |
 | `mesh_import` | Bring in GLB/glTF, STL, or Collada (or a scene entity) to cut, join, or hollow in recipes |
+| `image_import` | Make a PNG or JPEG usable as a part's texture |
 | `import_gltf`, `export` | Place a GLB/glTF unchanged; write GLB or USDA |
 
 The recipe format is documented in
@@ -57,9 +58,14 @@ cargo run --release -p create3d-cli -- render --project /tmp/drone.c3d --output 
 
 - Curves are approximated on a grid; check `max_deviation`. Millimeter detail on a large part
   needs a higher `resolution` or its own part.
-- One color per part. No UVs, textures, bevel-by-edge, sculpting, rigging, or animation.
+- One surface look per part: color, metallic, roughness, emissive, and one base color texture.
+  Textures are projected from six sides; there is no hand-made UV layout and there are no normal maps.
+- No bevel-by-edge, sculpting, rigging, or animation.
 - Meshes used in recipes are resampled on the grid and lose materials and UVs; check
   `max_detail_loss`. Holes are capped, and open sheets without thickness disappear.
-- Previews show meshes only, not point clouds or splats, and ignore textures.
+- Previews show meshes only, not point clouds or splats. Reflections come from a simple studio, not
+  from the scene, and emissive parts do not light others.
+- The desktop editor shows textures as colors at vertices, so patterns look coarse there.
+- glTF import keeps the average of a metallic-roughness map and drops normal and emissive maps.
 - MCP edits have no undo; go back by building the earlier recipe.
 - Do not edit a project from the desktop editor and an agent at the same time; the last save wins.

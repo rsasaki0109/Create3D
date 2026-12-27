@@ -422,8 +422,8 @@ impl GlbBuilder {
         let color = resolved.base_color;
         let mut pbr = json!({
             "baseColorFactor": [color[0], color[1], color[2], color[3]],
-            "metallicFactor": 0.0,
-            "roughnessFactor": 0.9
+            "metallicFactor": resolved.metallic,
+            "roughnessFactor": resolved.roughness
         });
         if let Some(texture_id) = material.base_color_texture {
             let texture_index = self.texture_index(texture_id, texture_loader)?;
@@ -432,7 +432,8 @@ impl GlbBuilder {
         let material_index = self.materials.len();
         self.materials.push(json!({
             "name": format!("material-{material_index}"),
-            "pbrMetallicRoughness": pbr
+            "pbrMetallicRoughness": pbr,
+            "emissiveFactor": resolved.emissive.map(|v| v.clamp(0.0, 1.0))
         }));
         Ok(material_index)
     }
@@ -449,7 +450,7 @@ impl GlbBuilder {
         if self.samplers.is_empty() {
             self.samplers.push(json!({
                 "magFilter": 9729,
-                "minFilter": 9729,
+                "minFilter": 9987,
                 "wrapS": 10497,
                 "wrapT": 10497
             }));
@@ -740,6 +741,9 @@ mod tests {
             version: 1,
             base_color: [0.2, 0.4, 0.8, 1.0],
             base_color_texture: Some(texture_id),
+            metallic: 0.25,
+            roughness: 0.5,
+            emissive: [0.0, 1.0, 0.0],
             graph: None,
         };
         let texture = TextureExportData {
@@ -789,6 +793,15 @@ mod tests {
         let gltf = read_glb_json(&output).expect("read glb json");
         assert_eq!(gltf["textures"].as_array().map(Vec::len), Some(1));
         assert!(gltf["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"].is_object());
+        assert_eq!(
+            gltf["materials"][0]["pbrMetallicRoughness"]["metallicFactor"],
+            0.25
+        );
+        assert_eq!(
+            gltf["materials"][0]["pbrMetallicRoughness"]["roughnessFactor"],
+            0.5
+        );
+        assert_eq!(gltf["materials"][0]["emissiveFactor"][1], 1.0);
     }
 
     #[test]

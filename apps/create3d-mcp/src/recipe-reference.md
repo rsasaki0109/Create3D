@@ -18,7 +18,7 @@ Units are meters. +Y is up, +Z faces the viewer in the `front` view. Angles are 
 ```
 
 - `name`: letters, digits, `-`, `_`. Building the same name again updates that model.
-- `parts`: each part is one mesh with one linear RGB `color` (0..1).
+- `parts`: each part is one mesh with one surface look, see Surfaces.
 - `resolution`: grid cells along the part's longest side, 8..320, default 96. Flat faces and
   sharp edges are reproduced at any resolution; raise it for small holes, thin walls and fine
   curves. A feature needs at least 2 cells.
@@ -40,6 +40,26 @@ shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
 | `capsule` | `from: [x,y,z]`, `to: [x,y,z]`, `radius` |
 | `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
 | `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
+
+## Surfaces
+
+Fields of a part, next to `shape`. All colors are linear RGB in 0..1.
+
+| field | meaning |
+|---|---|
+| `color` | base color, `[r,g,b]`; multiplies the texture |
+| `metallic` | 0 plastic, wood, paint (default); 1 bare metal |
+| `roughness` | 0 mirror to 1 matte, default 0.6 |
+| `emissive` | light given off, for lamps and screens |
+| `texture` | `{ "pattern": "wood", "size": 0.3, "colors": [[r,g,b],[r,g,b]] }` or `{ "image": "label" }` |
+
+- `size` is the width of one square tile in meters. Without it one tile covers each side, which
+  suits labels and screens. `turned: true` rotates the texture by 90 degrees.
+- One tile holds: `checker` 2x2 squares, `stripes` one band of each color, `dots` one dot, `grid`
+  one bordered square, `bricks` 6 rows, `wood` 4 planks, `weave` 8x8 threads, and `noise` and
+  `brushed` irregular texture. `colors` is optional.
+- Textures are projected straight from the six sides in the part's own axes, so slanted faces
+  stretch slightly. Images come from `image_import`.
 
 ## Imported meshes
 
