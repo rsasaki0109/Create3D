@@ -19,6 +19,16 @@ cp target/wasm32-wasip1/release/create3d_mcp.wasm "$out/create3d-mcp.wasm"
 for file in index.html style.css create3d.wasm app.js ask.js chat.js create3d.js link.js live.js wasi.js worker.js; do
   cp "$web/$file" "$out/page/"
 done
+# The view in the chat must be a single file.
+apps/create3d-web/node_modules/.bin/esbuild apps/create3d-mcp/node/view/view.js --bundle --minify --format=esm \
+  --log-level=warning --outfile=target/mcp/view.js
+node -e '
+  const { readFileSync, writeFileSync } = require("fs");
+  const [page, script, out] = process.argv.slice(1);
+  const code = readFileSync(script, "utf8").replaceAll("</script", "<\\/script");
+  writeFileSync(out, readFileSync(page, "utf8").replace(`<script type="module" src="view.js"></script>`, () => `<script type="module">${code}</script>`));
+' apps/create3d-mcp/node/view/index.html target/mcp/view.js "$out/view.html"
+grep -q "ui/initialize" "$out/view.html"
 rm -f "$web/create3d.mcpb"
 (cd "$out" && zip -qr -X "$web/create3d.mcpb" .)
 tar -czf "$web/create3d-mcp.tgz" -C target/mcp package

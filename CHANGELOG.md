@@ -15,6 +15,7 @@ AI agents can model without Blender.
 - **`create3d-web`** — modeling, animation, rendering, and export in a web page, with links that carry a model, with the same code compiled to WebAssembly; published to GitHub Pages
 - **Ask Claude on the web page** — describe a change or a new model; Claude edits the recipe, builds, looks, measures, and corrects itself, with your own API key, which stays in the page's memory
 - **MCP server without compiling** — `create3d.mcpb` for Claude Desktop and an `npx` package run on any system with an ordinary Claude account, keep to one folder, and show the work live on a page where you can change it too
+- **Model in the chat** — in Claude Desktop and other apps with MCP Apps, `live_view` shows the model right in the conversation, to turn, play, and change with sliders
 - **CLI** — `build` and `render` commands; `render` takes `orbit:<azimuth>:<elevation>` views and a `--focus` to zoom, and shows animations as contact sheets or GIFs
 - **Fix** — USD exports could not be opened by USD tools; they now pass the official validators, with working textures and smooth surfaces
 - **Fix** — glTF import gave nodes the wrong mesh when a file had meshes with several primitives, and dropped all but one of them

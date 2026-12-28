@@ -38,9 +38,12 @@ It works with your ordinary Claude account; no API key is involved. Nothing has 
 - **Claude Code** (needs Node.js 20 or later):
   `claude mcp add create3d -- npx -y https://rsasaki0109.github.io/Create3D/create3d-mcp.tgz`
 
-Then ask for something: "Make a desk lamp with a jointed arm". Claude also gives you a link to a page on your own
-computer that follows its work. Turn the model there, play its animation, move sliders, or save GLB and USD; Claude
-continues from your changes. Projects are kept in `Documents/Create3D`, and no other files are touched.
+To update, open the new create3d.mcpb, or for Claude Code delete the folder `~/.npm/_npx` (on Windows
+`%LocalAppData%\npm-cache\_npx`), since npx keeps what it once downloaded.
+
+Then ask for something: "Make a desk lamp with a jointed arm". In Claude Desktop the model appears in the chat, where
+you can turn it, play its animation, and move sliders. Claude also gives you a link to a page on your own computer
+that follows its work, with the recipe and files to save. Claude continues from what you change in either. Projects are kept in `Documents/Create3D`, and no other files are touched.
 
 See the [agent modeling guide](docs/guides/agent-modeling-guide.md). Pictures can be drafts or
 [path traced](docs/render-comparison.md). The montage above is real output;
