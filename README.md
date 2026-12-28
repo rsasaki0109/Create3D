@@ -31,10 +31,16 @@ cargo run -p xtask -- bench     # scene replay benchmark
 `create3d-mcp` gives AI agents a full modeling loop with no Blender, GPU, or display: write a
 parametric recipe, get measurements and a rendered image back, adjust, animate, export GLB/USD.
 
-```bash
-cargo build --release -p create3d-mcp
-claude mcp add create3d -- "$PWD/target/release/create3d-mcp"
-```
+It works with your ordinary Claude account; no API key is involved. Nothing has to be compiled:
+
+- **Claude Desktop**: download [create3d.mcpb](https://rsasaki0109.github.io/Create3D/create3d.mcpb) and open it.
+  If that does nothing: Settings > Desktop app > Extensions > Manage > Advanced settings > Install Extension.
+- **Claude Code** (needs Node.js 20 or later):
+  `claude mcp add create3d -- npx -y https://rsasaki0109.github.io/Create3D/create3d-mcp.tgz`
+
+Then ask for something: "Make a desk lamp with a jointed arm". Claude also gives you a link to a page on your own
+computer that follows its work. Turn the model there, play its animation, move sliders, or save GLB and USD; Claude
+continues from your changes. Projects are kept in `Documents/Create3D`, and no other files are touched.
 
 See the [agent modeling guide](docs/guides/agent-modeling-guide.md). Pictures can be drafts or
 [path traced](docs/render-comparison.md). The montage above is real output;

@@ -424,7 +424,7 @@ fn build(project: &mut Project, recipe: &Recipe, camera: &Camera) -> ToolResult 
 fn summary(report: &ModelBuildReport) -> Result<String, String> {
     let mut value = serde_json::to_value(report).map_err(|err| err.to_string())?;
     round(&mut value);
-    serde_json::to_string_pretty(&value).map_err(|err| err.to_string())
+    Ok(value.to_string())
 }
 
 /// Six significant digits are plenty for a reader and save tokens.
@@ -988,7 +988,7 @@ fn export(args: ExportArgs) -> ToolResult {
     let detail = match extension {
         Some("glb") => project
             .export_gltf(&args.path)
-            .map(|report| format!(" with {} animations", report.animation_count)),
+            .map(|report| format!(", animations: {}", report.animation_count)),
         Some("usda") => project
             .export_usd_with(&args.path, clip.as_ref())
             .map(|_| named.unwrap_or_default()),

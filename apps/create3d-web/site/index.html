@@ -13,7 +13,7 @@
 <body>
 <header>
   <h1>Create3D</h1>
-  <p>A Rust modeler and path tracer, running in this page. Your model stays here unless you share it or ask Claude about it.</p>
+  <p id="about">A Rust modeler and path tracer, running in this page. Your model stays here unless you share it or ask Claude about it.</p>
   <a href="https://github.com/rsasaki0109/Create3D">Source on GitHub</a>
 </header>
 <main>
@@ -37,6 +37,7 @@
     </div>
   </section>
   <section id="model" aria-label="Model">
+    <p id="live" hidden>Project <strong id="project">not chosen yet</strong></p>
     <nav id="samples" aria-label="Samples"></nav>
     <section id="claude" aria-label="Ask Claude">
       <div id="log" role="log" tabindex="0" aria-label="Conversation"></div>
@@ -51,6 +52,9 @@
           <span id="used"></span>
         </div>
       </form>
+      <p id="subscription">No API key? In the Claude Desktop app, your ordinary Claude account can do this:
+        <a href="create3d.mcpb" download>get the extension</a>, then open it.
+        <a href="https://github.com/rsasaki0109/Create3D#model-with-an-ai-agent">How it works</a></p>
       <form id="key-form" hidden>
         <label for="key">Your Claude API key</label>
         <div class="row">

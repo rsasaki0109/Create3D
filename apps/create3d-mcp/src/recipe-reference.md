@@ -39,7 +39,7 @@ shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
 | `torus` | `radius` (ring), `tube` (thickness radius); lies flat, axis Y |
 | `capsule` | `from: [x,y,z]`, `to: [x,y,z]`, `radius` |
 | `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
-| `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
+| `revolve` | `points: [[radius,y],...]` closed outline spun around Y. Sides are straight, so give curves 20 or more points |
 
 ## Surfaces
 
@@ -50,7 +50,7 @@ Fields of a part, next to `shape`. All colors are linear RGB in 0..1.
 | `color` | base color, `[r,g,b]`; multiplies the texture |
 | `metallic` | 0 plastic, wood, paint (default); 1 bare metal |
 | `roughness` | 0 mirror to 1 matte, default 0.6 |
-| `emissive` | light given off, for lamps and screens |
+| `emissive` | light given off, for lamps and screens; each 0..1 as well. Does not light other parts |
 | `texture` | `{ "pattern": "wood", "size": 0.3, "colors": [[r,g,b],[r,g,b]] }` or `{ "image": "label" }` |
 
 - `size` is the width of one square tile in meters. Without it one tile covers each side, which
@@ -97,6 +97,7 @@ also repeated goes with the copy of the same number.
 - `reach` moves a point and works out the joints itself, see below.
 - To loop with `keys`, end in the pose you start in, or on whole turns.
 - Check motion with `render` and `animation`; the image after a build shows the rest pose.
+- Tools call the animation `<recipe name>.<animation name>`.
 - Then call `check_motion`, with the animation and without. It lists parts that motion pushes
   into each other, and how far each joint can go; set `limits` to that.
 - Parts may overlap where they turn on each other if one of them is round about the axis there,

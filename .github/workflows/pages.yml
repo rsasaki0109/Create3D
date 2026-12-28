@@ -1,4 +1,4 @@
-# Publishes apps/create3d-web. Needs once, in the repository's settings:
+# Publishes apps/create3d-web, with the packages of apps/create3d-mcp to download. Needs once, in the repository's settings:
 # Pages > Build and deployment > Source: GitHub Actions.
 name: Web page
 
@@ -26,11 +26,14 @@ jobs:
         with:
           node-version: 22
       - name: Build
-        run: apps/create3d-web/build.sh target/web
+        run: |
+          apps/create3d-web/build.sh target/web
+          apps/create3d-mcp/build.sh target/web
       - name: Test without a browser
         run: |
           node apps/create3d-web/tests/node.mjs target/web/create3d.wasm samples/recipes
           node apps/create3d-web/tests/ask.mjs target/web/anthropic.js
+          node apps/create3d-mcp/tests/node.mjs target/mcp/package samples/recipes
       - uses: actions/upload-pages-artifact@v3
         with:
           path: target/web

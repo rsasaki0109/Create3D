@@ -56,11 +56,14 @@ textarea, input[type=password] {
 }
 #actions { margin: 12px 0; }
 [inert] { opacity: .5; }
+/* On a live page the conversation is in Claude's own app. */
+.live #claude, .live #samples { display: none; }
+#live { margin: 0 0 12px; font-size: 18px; }
 #claude { margin-bottom: 16px; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 .row input { flex: 1 1 200px; width: auto; min-height: 40px; }
 #send { background: var(--accent); border-color: var(--accent); color: #1c1503; font-weight: 600; }
-#used, #key-note { color: var(--dim); font-size: 14px; }
+#used, #key-note, #subscription { color: var(--dim); font-size: 14px; }
 #key-form { margin-top: 12px; padding: 4px 14px 2px; border: 1px solid var(--line); border-radius: 8px; }
 #key-problem { margin: 8px 0 0; color: var(--accent); }
 #key-problem:empty { display: none; }

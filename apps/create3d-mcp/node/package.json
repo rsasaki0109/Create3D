@@ -1,0 +1,10 @@
+{
+  "name": "create3d-mcp",
+  "version": "0.1.10-beta",
+  "description": "Lets Claude and other AI agents make, look at, animate, and export 3D models",
+  "type": "module",
+  "bin": { "create3d-mcp": "index.js" },
+  "engines": { "node": ">=20" },
+  "license": "MIT OR Apache-2.0",
+  "repository": "github:rsasaki0109/Create3D"
+}
