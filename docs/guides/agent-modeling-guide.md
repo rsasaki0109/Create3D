@@ -11,13 +11,27 @@ recipe (JSON) -> model_build -> measurements + warnings + image -> model_set_par
 
 ## Connect an agent
 
-```bash
-cargo build --release -p create3d-mcp
-claude mcp add create3d -- "$PWD/target/release/create3d-mcp"
-```
+The [README](../../README.md#model-with-an-ai-agent) shows how to add it to Claude Desktop and Claude Code
+without compiling anything. There are two versions with the same tools:
 
-Other MCP clients: run the binary as a stdio server, no arguments. It reads and writes whatever
-paths the agent passes, with your user's permissions, and makes no network connections.
+| | Packaged (Node.js) | Native |
+|---|---|---|
+| Get it | `create3d.mcpb`, or `npx` with `create3d-mcp.tgz` | `cargo build --release -p create3d-mcp` |
+| Files it can use | One folder: the argument, or `Documents/Create3D` | Any path the agent passes, with your permissions |
+| Page that follows the work | Yes, through `live_view` | No |
+| Speed | About half | Full |
+
+To add the native one: `claude mcp add create3d -- "$PWD/target/release/create3d-mcp"`. Other MCP clients: run either
+as a stdio server. `apps/create3d-mcp/build.sh` makes the packages, after `apps/create3d-web/build.sh`.
+
+### The live page
+
+`live_view` gives a link to a page on your own computer. It shows every change as Claude makes it, and what you change
+there with sliders or in the recipe is saved to the project. Claude is told about it, and cannot build over your
+version before reading it. The page is served on 127.0.0.1 only, its data needs the secret in the link, and it stops with
+the server. Claude has to run on the same computer, so it does not work with Claude Code on the web.
+
+Neither version makes network connections of its own. The agent sees the pictures and recipes it asks for, as in any chat.
 
 ## Tools
 
@@ -35,6 +49,7 @@ paths the agent passes, with your user's permissions, and makes no network conne
 | `image_import` | Make a PNG or JPEG usable as a part's texture |
 | `import_gltf`, `import_urdf` | Place a GLB/glTF unchanged, or a robot with its joints |
 | `export` | Write GLB, USDA, or an animated GIF |
+| `live_view` | Link to a page that follows the project (packaged version only) |
 
 The recipe format is documented in
 [`recipe-reference.md`](../../apps/create3d-mcp/src/recipe-reference.md), the same text the agent sees.

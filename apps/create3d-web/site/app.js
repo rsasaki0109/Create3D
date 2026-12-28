@@ -1,11 +1,16 @@
 import { setUpChat } from "./chat.js";
 import { pack, unpack } from "./link.js";
+import { Live } from "./live.js";
 
 const SAMPLES = { radio: "Radio", walker: "Walker", stacker: "Stacker", quadcopter: "Quadcopter", arm: "Arm", "bored-cube": "Bored cube" };
 const SIZE = 512;
 const LIGHT_PATHS = 128;
 /** Resolution while a slider moves. */
 const ROUGH = 48;
+
+/** Set if this page follows a project that Claude works on; see apps/create3d-mcp/node. */
+const live = Live.find(location.hash);
+const PUBLIC_PAGE = "https://rsasaki0109.github.io/Create3D/";
 
 const $ = (id) => document.getElementById(id);
 const context = $("canvas").getContext("2d");
@@ -159,7 +164,10 @@ function build(rough = false) {
     wanted = null;
     if (!rough) say("Building");
     try {
-      await buildOnce($("recipe").value, rough);
+      if (!live) await buildOnce($("recipe").value, rough);
+      else if (!rough) await buildLive($("recipe").value);
+      // A quick look at what the project will become. Not possible with what is not here.
+      else if (live.alone) await buildOnce($("recipe").value, true);
     } catch (error) {
       fail(error);
     }
@@ -190,9 +198,16 @@ async function buildOnce(text, rough) {
   }
   if (rough) recipe.resolution = Math.min(ROUGH, recipe.resolution ?? ROUGH);
   const { answer, files } = await lead.send({ request: { do: "build", recipe }, takeFiles: true });
+  await present({ ...answer, name: recipe.name }, files);
+  if (!rough) report(answer.parts);
+  return answer;
+}
+
+/** Show a model that was built. `lead` has the files already. */
+async function present({ name, animations }, files) {
   built = true;
   $("problem").hidden = true;
-  const clip = answer.animations[0] ?? null;
+  const clip = animations[0] ?? null;
   if (startTime !== null || clip?.name !== state.clip?.name) {
     const time = clip ? Math.max(0, Math.min(startTime ?? 0, clip.duration * 0.9999)) : 0;
     state.time = time;
@@ -200,13 +215,11 @@ async function buildOnce(text, rough) {
     startTime = null;
   }
   state.clip = clip;
-  state.name = recipe.name;
+  state.name = name;
   $("play").hidden = $("time").hidden = !clip;
   if (!clip) state.playing = false;
   const open = { do: "open", animation: clip?.name ?? null };
   await Promise.all([lead.ask(open), ...tracers.map((helper) => helper.send({ files, request: open }))]);
-  if (!rough) report(answer.parts);
-  return answer;
 }
 
 function fail(error) {
@@ -307,6 +320,76 @@ async function openLink() {
   startTime = shared.time;
   await openRecipe(shared.recipe);
   return true;
+}
+
+// A project that Claude works on ------------------------------------------------
+
+/** The recipe as the project has it. */
+let saved = null;
+
+async function buildLive(text) {
+  if (!live.project) throw new Error("There is no model yet.");
+  let recipe;
+  try {
+    recipe = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`This is not valid JSON: ${error.message}`);
+  }
+  await live.build(recipe);
+  saved = text;
+  await loadLive();
+}
+
+/** Show the project as it is now. */
+async function loadLive() {
+  const { files, about } = await live.load();
+  await lead.send({ files });
+  await present({ name: about.model ?? about.project, animations: about.animations }, files);
+  report(about.parts);
+  $("project").textContent = about.project;
+  const recipe = about.recipe ?? "";
+  // Do not throw away what someone is typing.
+  const typed = saved !== null && $("recipe").value !== saved;
+  if (!typed) {
+    // Keep the layout if only that differs.
+    if (saved === null || !sameJson(saved, recipe)) {
+      $("recipe").value = recipe;
+      makeSliders();
+    }
+    saved = $("recipe").value;
+  } else if (!sameJson(saved, recipe)) {
+    fail(new Error("Claude changed the model while you were editing. Your text is still here; Build would replace Claude's change with it."));
+  }
+}
+
+function sameJson(a, b) {
+  try {
+    return JSON.stringify(JSON.parse(a)) === JSON.stringify(JSON.parse(b));
+  } catch {
+    return a === b;
+  }
+}
+
+/** Follow the project for as long as the page is open. */
+async function follow() {
+  document.body.classList.add("live");
+  $("about").textContent = "This page shows what Claude is working on. Your changes here are saved to the project.";
+  $("live").hidden = false;
+  for (let lost = false; ;) {
+    try {
+      const news = await live.news();
+      if (lost) $("problem").hidden = true;
+      lost = false;
+      if (news.project && news.version !== live.version) {
+        if (news.project !== live.project) [saved, startTime] = [null, 0];
+        await inTurn(loadLive);
+      }
+    } catch (error) {
+      fail(error);
+      lost = true;
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  }
 }
 
 // Claude -----------------------------------------------------------------------
@@ -449,23 +532,30 @@ $("share").addEventListener("click", async () => {
   const { azimuth, elevation, time } = state;
   const round = (value) => Number(value.toFixed(3));
   const view = { azimuth: round(azimuth), elevation: round(elevation), time: round(time) };
+  let link;
   try {
-    history.replaceState(null, "", await pack({ recipe: $("recipe").value, ...view }));
+    const shared = await pack({ recipe: $("recipe").value, ...view });
+    // The address of a live page works on this computer only.
+    if (live) link = PUBLIC_PAGE + shared;
+    else {
+      history.replaceState(null, "", shared);
+      link = location.href;
+    }
   } catch (error) {
     fail(error);
     return;
   }
   let told = "Link copied";
   try {
-    await navigator.clipboard.writeText(location.href);
+    await navigator.clipboard.writeText(link);
   } catch {
-    told = "Copy it from the address bar";
+    told = live ? "Could not copy" : "Copy it from the address bar";
   }
   $("share").textContent = told;
   clearTimeout(restore);
   restore = setTimeout(() => { $("share").textContent = "Copy link"; }, 2500);
 });
-addEventListener("hashchange", () => openLink().catch(fail));
+addEventListener("hashchange", () => (live ? location.reload() : openLink().catch(fail)));
 
 // Start ------------------------------------------------------------------------
 
@@ -476,18 +566,23 @@ $("samples").append(...Object.entries(SAMPLES).map(([name, title]) => {
   return button;
 }));
 
-try {
-  const module = await WebAssembly.compileStreaming(fetch("create3d.wasm"));
-  await Promise.all(helpers.map((helper) => helper.send({ load: module })));
-  let opened = false;
+/** Open the model in the address, or else a sample. */
+async function openFirst() {
   try {
-    opened = await openLink();
+    if (await openLink()) return;
   } catch (error) {
     await openSample("radio");
     fail(error);
-    opened = true;
+    return;
   }
-  if (!opened) await openSample("radio");
+  await openSample("radio");
+}
+
+try {
+  const module = await WebAssembly.compileStreaming(fetch("create3d.wasm"));
+  await Promise.all(helpers.map((helper) => helper.send({ load: module })));
+  if (live) follow();
+  else await openFirst();
 } catch (error) {
   fail(error);
   say("Could not start");

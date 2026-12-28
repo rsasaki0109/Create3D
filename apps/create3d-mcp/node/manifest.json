@@ -1,0 +1,30 @@
+{
+  "manifest_version": "0.3",
+  "name": "create3d",
+  "display_name": "Create3D",
+  "version": "0.1.10-beta",
+  "description": "Make, look at, animate, and export 3D models by talking to Claude",
+  "long_description": "Claude writes a parametric model, builds it, looks at pictures and measurements, and corrects itself. A page in your browser follows along, where you can turn the model, move sliders, and save GLB or USD files. Everything runs on your computer; no Blender, graphics card, or API key is needed.",
+  "author": { "name": "Create3D Contributors", "url": "https://github.com/rsasaki0109/Create3D" },
+  "repository": { "type": "git", "url": "https://github.com/rsasaki0109/Create3D.git" },
+  "homepage": "https://rsasaki0109.github.io/Create3D/",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["3d", "modeling", "cad", "animation", "gltf", "usd"],
+  "server": {
+    "type": "node",
+    "entry_point": "index.js",
+    "mcp_config": { "command": "node", "args": ["${__dirname}/index.js", "${user_config.folder}"], "env": {} }
+  },
+  "user_config": {
+    "folder": {
+      "type": "directory",
+      "title": "Folder for projects",
+      "description": "Create3D reads and writes files only in here",
+      "default": "${DOCUMENTS}/Create3D",
+      "required": false
+    }
+  },
+  "tools": [],
+  "tools_generated": true,
+  "compatibility": { "platforms": ["darwin", "win32", "linux"], "runtimes": { "node": ">=20.0.0" } }
+}
