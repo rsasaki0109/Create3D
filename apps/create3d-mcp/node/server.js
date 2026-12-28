@@ -1,23 +1,57 @@
 // What stands between the MCP client and the modeler: keeps all files in one folder, and
 // brings together what Claude does and what the user does on the live page.
 
-import { readFile, readdir, realpath, mkdir } from "node:fs/promises";
+import { mkdir, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
+import { pack } from "./pack.js";
 import { LivePage } from "./page.js";
+
+/** The extension for views in the chat, "MCP Apps", and the view. */
+const APPS = "io.modelcontextprotocol/ui";
+const VIEW = { uri: "ui://create3d/view.html", name: "Model", mimeType: "text/html;profile=mcp-app" };
+/** Most characters of data in one answer. Claude's apps put aside answers from about 150,000. */
+const PORTION = 120_000;
 
 const LIVE_VIEW = {
   name: "live_view",
-  description: "Get the address of a page on the user's own computer that shows the project and follows " +
-    "every change. There they can turn the model, play its animation, move sliders for its parameters, " +
-    "edit the recipe, and save files.",
+  title: "Show the model",
+  description: "Show the project to the user. In apps that can, this puts a view into the chat, where they can turn " +
+    "the model, play its animation, and move sliders for its parameters. It also gives the address of a page on " +
+    "their own computer that follows every change, where they can edit the recipe and save files as well. Each call " +
+    "adds a view, so call it when there is something new worth seeing, not after every build.",
   inputSchema: {
     type: "object", required: ["project"], additionalProperties: false,
     properties: { project: { type: "string", description: "Project name" } },
   },
   annotations: { readOnlyHint: true, openWorldHint: false },
+  _meta: { ui: { resourceUri: VIEW.uri } },
 };
+
+/** What only the view in the chat uses. */
+const VIEW_TOOLS = [
+  {
+    name: "view_data",
+    title: "Load the model into the view",
+    description: "For the view in the chat: the model, packed, in several parts.",
+    inputSchema: {
+      type: "object", required: ["project"], additionalProperties: false,
+      properties: { project: { type: "string" }, id: { type: "string" }, part: { type: "integer" } },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "view_change",
+    title: "Change the model from the view",
+    description: "For the view in the chat: change parameters for the user.",
+    inputSchema: {
+      type: "object", required: ["project", "model", "parameters"], additionalProperties: false,
+      properties: { project: { type: "string" }, model: { type: "string" }, parameters: { type: "object" } },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+].map((tool) => ({ ...tool, _meta: { ui: { resourceUri: VIEW.uri, visibility: ["app"] } } }));
 
 /** Tools that leave the project as it is. */
 const HARMLESS = ["model_get", "scene_list", "render", "check_motion", "export"];
@@ -36,6 +70,11 @@ export class Server {
   #page;
   /** Per project: the model built last, its measurements, and models the user changed since. */
   #known = new Map();
+  /** Whether the client can show a view in the chat. */
+  #apps = false;
+  /** Packed models that views are loading, by id, oldest first. */
+  #packed = new Map();
+  #ids = 0;
 
   static async start(folder) {
     const chosen = path.resolve(folder.replace(/^~(?=$|[\\/])/, homedir()));
@@ -63,20 +102,25 @@ export class Server {
         const result = await this.#call(message.params?.name, message.params?.arguments ?? {});
         return JSON.stringify({ jsonrpc: "2.0", id: message.id, ...(result.code ? { error: result } : { result }) });
       }
+      if (message?.id !== undefined && message.method?.startsWith("resources/")) {
+        return JSON.stringify({ jsonrpc: "2.0", id: message.id, ...(await this.#resources(message)) });
+      }
       const text = await this.#ask(line);
       if (!text) return "";
       const reply = JSON.parse(text);
       if (message?.method === "initialize") {
+        this.#apps = message.params?.capabilities?.extensions?.[APPS] !== undefined;
+        reply.result.capabilities.resources = {};
         reply.result.instructions += ` Here, projects are folders in ${this.#folder}: give a short name such as ` +
           "`desk-lamp` as `project`. Files to import must be in that folder, and exports are written there; give their " +
-          "names as `path`. After the first build, call `live_view` and give the user the link. They can change " +
-          "the recipe there, so get the current one with `model_get` before you build on it again.";
+          "names as `path`. After the first build, and when the work is done, call `live_view` to show it. The user " +
+          "can change the model there, so get the current one with `model_get` before you build on it again.";
       }
       if (message?.method === "tools/list") {
         for (const { inputSchema: { properties } } of reply.result.tools) {
           if (properties.project) properties.project.description = "Project name";
         }
-        reply.result.tools.push(LIVE_VIEW);
+        reply.result.tools.push(LIVE_VIEW, ...(this.#apps ? VIEW_TOOLS : []));
       }
       return JSON.stringify(reply);
     });
@@ -87,6 +131,16 @@ export class Server {
     const done = this.#last.then(job);
     this.#last = done.catch(() => {});
     return done;
+  }
+
+  async #resources({ method, params }) {
+    if (method === "resources/list") return { result: { resources: [VIEW] } };
+    if (method === "resources/templates/list") return { result: { resourceTemplates: [] } };
+    if (method !== "resources/read") return { error: { code: -32601, message: `method not found: ${method}` } };
+    if (params?.uri !== VIEW.uri) return { error: { code: -32002, message: "there is no such resource" } };
+    const text = await readFile(new URL("view.html", import.meta.url), "utf8");
+    // It has everything in it, so it needs no access to anything else.
+    return { result: { contents: [{ uri: VIEW.uri, mimeType: VIEW.mimeType, text, _meta: { ui: { prefersBorder: false } } }] } };
   }
 
   // Claude's side ---------------------------------------------------------------
@@ -106,12 +160,19 @@ export class Server {
         return failed(`There is no project \`${project}\`; build something first.`);
       }
       const address = await this.#page.show(project);
-      return { content: [say(`${address}\nGive the user this link. It works on this computer while this server runs, and is private to them.`)] };
+      const words = this.#apps ? "The model is in the chat now, where the user can turn it. The same on a full page, " +
+        "with the recipe and files to save:" : "Give the user this link:";
+      return {
+        content: [say(`${words} ${address}\nThe link works on this computer while this server runs, and is private to them.`)],
+        structuredContent: { project },
+      };
     }
+    if (tool === "view_data") return this.#viewData(input);
+    if (tool === "view_change") return this.#viewChange(input);
 
     const known = this.#about(project);
     if (tool === "model_build" && known.changed.has(input.recipe?.name)) {
-      return failed(`Not built: the user changed \`${input.recipe.name}\` on the live page. ` +
+      return failed(`Not built: the user changed \`${input.recipe.name}\` themselves. ` +
         "Get their recipe with model_get, and make your changes to that.");
     }
     const result = await this.#run(tool, input);
@@ -124,7 +185,7 @@ export class Server {
     }
     if (known.changed.size) {
       const names = [...known.changed].map((name) => `\`${name}\``).join(", ");
-      result.content.push(say(`Since you last read it, the user changed ${names} on the live page.`));
+      result.content.push(say(`Since you last read it, the user changed ${names} themselves.`));
     }
     return result;
   }
@@ -181,6 +242,61 @@ export class Server {
       files: files.map(({ name, data }) => ({ name, size: data.length })),
     };
     return { about, files: files.map(({ data }) => data) };
+  }
+
+  /** One part of the packed model. Without an id, of the model as it is now. */
+  async #viewData({ project, id, part = 0 }) {
+    try {
+      if (id === undefined) {
+        const known = this.#about(project);
+        const text = await this.#pack(project);
+        const parts = Array.from({ length: Math.ceil(text.length / PORTION) }, (_, i) => text.slice(i * PORTION, (i + 1) * PORTION));
+        id = String(++this.#ids);
+        this.#packed.set(id, { parts, about: await this.#aboutView(project, known) });
+        for (const old of this.#packed.keys()) if (this.#packed.size > 4) this.#packed.delete(old);
+      }
+      const { parts, about } = this.#packed.get(id) ?? {};
+      if (parts?.[part] === undefined) throw new Error("The model has changed meanwhile. Ask Claude to show it again.");
+      return {
+        content: [say(`Part ${part + 1} of ${parts.length} for the view.`)],
+        structuredContent: { id, parts: parts.length, data: parts[part], ...(part === 0 && { about }) },
+      };
+    } catch (error) {
+      return failed(error.message);
+    }
+  }
+
+  async #pack(project) {
+    // The engine writes files only. This one is gone before anyone looks at the project.
+    const name = `${project}/.view.glb`;
+    const file = path.join(this.#folder, name);
+    try {
+      await this.#read("export", { project, path: name });
+      return pack(await readFile(file)).toString("base64");
+    } finally {
+      await rm(file, { force: true });
+    }
+  }
+
+  async #aboutView(project, known) {
+    const { models, animations } = JSON.parse(await this.#read("scene_list", { project }));
+    const model = models.includes(known.model) ? known.model : models[0] ?? null;
+    const recipe = model === null ? {} : JSON.parse(await this.#read("model_get", { project, model }));
+    return {
+      model,
+      parameters: Object.entries(recipe.parameters ?? {}).filter(([, value]) => typeof value === "number"),
+      animation: (animations.find(({ name }) => name.startsWith(`${model}.`)) ?? animations[0])?.name ?? null,
+    };
+  }
+
+  async #viewChange({ project, model, parameters }) {
+    const result = await this.#run("model_set_parameters", { project, model, parameters, views: ["iso"], size: 64 });
+    if (result.code || result.isError) return result;
+    const known = this.#about(project);
+    this.#noteBuild(known, model, result);
+    known.changed.add(model);
+    this.#page.changed(project);
+    return { content: [say("Changed.")], structuredContent: { project } };
   }
 
   async #buildForUser(project, recipe) {

@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Create3D</title>
+<style>
+:root {
+  --ink: var(--color-text-primary, light-dark(#1d2025, #ececf0)); --dim: var(--color-text-secondary, light-dark(#5b616b, #a9afba));
+  --line: var(--color-border-secondary, light-dark(#d3d6dc, #434853)); --panel: var(--color-background-secondary, light-dark(#f3f4f6, #2a2d33));
+  --accent: light-dark(#9a6500, #e8a91c);
+  color-scheme: light dark; font: 14px/1.4 var(--font-sans, system-ui, sans-serif); color: var(--ink);
+}
+* { box-sizing: border-box; min-width: 0; }
+[hidden] { display: none !important; }
+html, body { margin: 0; background: transparent; }
+body.fullscreen { height: 100vh; display: flex; flex-direction: column; background: var(--color-background-primary, light-dark(#fff, #1c1e22)); }
+#frame { position: relative; height: clamp(240px, 70vw, 420px); border-radius: 10px; overflow: hidden; background: linear-gradient(#f0f2f6, #c8ccd7); }
+.fullscreen #frame { flex: 1; height: auto; border-radius: 0; }
+canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: pan-y; }
+canvas:active { cursor: grabbing; }
+.fullscreen canvas { touch-action: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+#note { position: absolute; left: 10px; bottom: 10px; max-width: calc(100% - 20px); margin: 0; padding: 4px 10px; border-radius: 6px; background: #1d2025d9; color: #fff; overflow-wrap: anywhere; }
+#large { position: absolute; top: 10px; right: 10px; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 8px; background: #ffffffb8; color: #1d2025; }
+#large svg { display: block; margin: auto; }
+button, select { min-height: 36px; padding: 0 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: inherit; font: inherit; cursor: pointer; }
+input { accent-color: var(--accent); margin: 0; }
+#player { display: flex; gap: 12px; align-items: center; padding: 10px 2px 0; }
+#play { min-width: 76px; }
+#time { flex: 1; height: 28px; }
+#sliders { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 2px 20px; padding: 10px 2px 2px; max-height: 164px; overflow-y: auto; }
+.fullscreen :is(#player, #sliders) { padding-inline: 16px; }
+.fullscreen #sliders { max-height: 32vh; overflow-y: auto; padding-bottom: 14px; }
+label { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; }
+label input { grid-column: 1 / -1; width: 100%; height: 26px; }
+output { color: var(--dim); font-variant-numeric: tabular-nums; }
+[inert] { opacity: .55; }
+</style>
+</head>
+<body>
+<div id="frame">
+  <canvas id="canvas" tabindex="0" aria-label="The model. Drag or use the arrow keys to turn it, plus and minus to zoom."></canvas>
+  <button id="large" type="button" aria-label="Larger" hidden><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M11 2h5v5M16 2l-6 6M7 16H2v-5M2 16l6-6"/></svg></button>
+  <p id="note" role="status">Loading</p>
+</div>
+<div id="player" hidden>
+  <button id="play" type="button">Play</button>
+  <input id="time" type="range" min="0" max="1" step="any" value="0" aria-label="Time">
+  <select id="clip" aria-label="Animation" hidden></select>
+</div>
+<div id="sliders"></div>
+<script type="module" src="view.js"></script>
+</body>
+</html>

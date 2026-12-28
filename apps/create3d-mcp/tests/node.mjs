@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { Scene, unzip } from "../node/view/scene.js";
 
 const [server, recipes] = process.argv.slice(2);
 const top = realpathSync(mkdtempSync(path.join(tmpdir(), "create3d ")));
@@ -87,7 +88,7 @@ try {
 
   // The live page shows what Claude builds.
   await fails("live_view", { project: "nothing" }, /build something/);
-  const address = new URL((await works("live_view", { project: "crate" })).words.split("\n")[0]);
+  const address = new URL(/http:\S+/.exec((await works("live_view", { project: "crate" })).words)[0]);
   assert.equal(address.hostname, "127.0.0.1");
   const secret = address.hash.slice("#live=".length);
   const page = (action, options = {}) => fetch(new URL(action, address), { headers: { "x-create3d": secret }, ...options });
@@ -120,6 +121,75 @@ try {
   const theirs = await works("model_get", { project: "crate", model: "box" });
   assert.equal(JSON.parse(theirs.content[0].text).parameters.size, 3);
   await works("model_build", { project: "crate", recipe: box(4) });
+
+  // The view in the chat, for clients that say they can show it.
+  const views = (list) => list.filter((tool) => tool._meta?.ui).map((tool) => tool.name);
+  assert.deepEqual(views(tools), ["live_view"]);
+  await ask("initialize", { capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } } });
+  const { result: { tools: more } } = await ask("tools/list");
+  assert.deepEqual(views(more), ["live_view", "view_data", "view_change"]);
+  assert.ok(more.filter((tool) => /^view_/.test(tool.name)).every((tool) => tool._meta.ui.visibility.join() === "app"));
+  const { uri } = (await ask("resources/list")).result.resources[0];
+  assert.equal(more.find((tool) => tool.name === "live_view")._meta.ui.resourceUri, uri);
+  const [html] = (await ask("resources/read", { uri })).result.contents;
+  assert.equal(html.mimeType, "text/html;profile=mcp-app");
+  assert.ok(!/<script[^>]*src=|@import|https?:\/\//.test(html.text), "the view needs nothing from elsewhere");
+  assert.equal((await ask("resources/read", { uri: "ui://create3d/index.js" })).error.code, -32002);
+
+  const viewData = async (input) => (await ask("tools/call", { name: "view_data", arguments: input })).result;
+  const loadView = async (project) => {
+    const answers = [await viewData({ project })];
+    const { id, parts } = answers[0].structuredContent;
+    for (let part = 1; part < parts; part++) answers.push(await viewData({ project, id, part }));
+    for (const answer of answers) assert.ok(JSON.stringify(answer).length < 150_000);
+    const packed = answers.map((answer) => answer.structuredContent.data).join("");
+    return { about: answers[0].structuredContent.about, scene: new Scene(await unzip(Buffer.from(packed, "base64"))) };
+  };
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-4, `${a} is not ${b}`);
+  const crate = await loadView("crate");
+  assert.deepEqual(crate.about, { model: "box", parameters: [["size", 4]], animation: null });
+  crate.scene.bounds(null).high.forEach((v, axis) => near(v, [2, 0.5, 0.5][axis]));
+  await call("view_change", { project: "crate", model: "box", parameters: { size: 2 } });
+  near((await loadView("crate")).scene.bounds(null).high[0], 1);
+  await fails("model_build", { project: "crate", recipe: box(4) }, /the user changed `box`/);
+  assert.ok((await viewData({ project: "crate", id: "999", part: 0 })).isError);
+  assert.ok((await viewData({ project: "nothing" })).isError);
+  assert.ok(!existsSync(path.join(folder, "crate", ".view.glb")));
+
+  // The packed samples look and move like the exported ones.
+  for (const project of ["radio", "walker"]) {
+    await works("export", { project, path: `${project}.glb` });
+    const glb = readFileSync(path.join(folder, `${project}.glb`));
+    const gltf = JSON.parse(glb.subarray(20, 20 + glb.readUInt32LE(12)));
+    const data = glb.subarray(28 + glb.readUInt32LE(12));
+    const numbers = (index, Kind) => {
+      const { bufferView, count, type } = gltf.accessors[index];
+      const start = gltf.bufferViews[bufferView].byteOffset ?? 0;
+      return new Kind(new Uint8Array(data.subarray(start, start + count * { SCALAR: 1, VEC3: 3, VEC4: 4 }[type] * 4)).buffer);
+    };
+    const { scene, about } = await loadView(project);
+    assert.equal(scene.meshes.length, gltf.meshes.length);
+    for (const [i, [piece]] of scene.meshes.entries()) {
+      const { attributes, indices } = gltf.meshes[i].primitives[0];
+      assert.deepEqual(piece.corners, numbers(indices, Uint32Array));
+      const off = (a, b) => a.reduce((most, v, i) => Math.max(most, Math.abs(v - b[i])), 0);
+      assert.ok(off(piece.positions, numbers(attributes.POSITION, Float32Array)) < 1e-5);
+      assert.ok(off(piece.normals, numbers(attributes.NORMAL, Float32Array)) < 0.003);
+    }
+    assert.equal(scene.pictures.length, gltf.images?.length ?? 0);
+    assert.equal(about.animation, gltf.animations?.[0].name ?? null);
+    if (about.animation) {
+      const { channels, samplers } = gltf.animations[0];
+      const { target: { node }, sampler } = channels.find(({ target }) => target.path === "rotation");
+      const { input, output } = samplers[sampler];
+      const key = 3, time = numbers(input, Float32Array)[key];
+      scene.nodes[node].rotation = numbers(output, Float32Array).subarray(key * 4, key * 4 + 4);
+      const [clip] = scene.clips;
+      const moving = scene.pose(clip, time)[node];
+      const others = { ...clip, tracks: clip.tracks.filter((track) => track.node !== node || track.path !== "rotation") };
+      scene.pose(others, time)[node].forEach((v, i) => near(moving[i], v));
+    }
+  }
 
   // What was asked is still answered when the client hangs up.
   const last = works("render", { project: "crate" });

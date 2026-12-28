@@ -18,15 +18,22 @@ without compiling anything. There are two versions with the same tools:
 |---|---|---|
 | Get it | `create3d.mcpb`, or `npx` with `create3d-mcp.tgz` | `cargo build --release -p create3d-mcp` |
 | Files it can use | One folder: the argument, or `Documents/Create3D` | Any path the agent passes, with your permissions |
-| Page that follows the work | Yes, through `live_view` | No |
+| Model in the chat, and a page that follows the work | Yes, through `live_view` | No |
 | Speed | About half | Full |
 
 To add the native one: `claude mcp add create3d -- "$PWD/target/release/create3d-mcp"`. Other MCP clients: run either
 as a stdio server. `apps/create3d-mcp/build.sh` makes the packages, after `apps/create3d-web/build.sh`.
 
+### The model in the chat
+
+In apps that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview), such as Claude Desktop,
+`live_view` puts a view into the chat. It draws with WebGL, so it is quicker but simpler than studio renders. Moving a
+slider rebuilds the project and tells Claude. A view shows the model as it was when it was made or changed there; later
+changes by Claude appear in the next view. Other apps, such as Claude Code, get the link only.
+
 ### The live page
 
-`live_view` gives a link to a page on your own computer. It shows every change as Claude makes it, and what you change
+`live_view` also gives a link to a page on your own computer. It shows every change as Claude makes it, and what you change
 there with sliders or in the recipe is saved to the project. Claude is told about it, and cannot build over your
 version before reading it. The page is served on 127.0.0.1 only, its data needs the secret in the link, and it stops with
 the server. Claude has to run on the same computer, so it does not work with Claude Code on the web.
@@ -49,7 +56,7 @@ Neither version makes network connections of its own. The agent sees the picture
 | `image_import` | Make a PNG or JPEG usable as a part's texture |
 | `import_gltf`, `import_urdf` | Place a GLB/glTF unchanged, or a robot with its joints |
 | `export` | Write GLB, USDA, or an animated GIF |
-| `live_view` | Link to a page that follows the project (packaged version only) |
+| `live_view` | Show the model in the chat, and link to a page that follows the project (packaged version only) |
 
 The recipe format is documented in
 [`recipe-reference.md`](../../apps/create3d-mcp/src/recipe-reference.md), the same text the agent sees.
