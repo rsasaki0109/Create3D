@@ -11,7 +11,7 @@ AI agents can model without Blender.
 - **Inverse kinematics** — `reach` in recipe animations and `animation_set` takes a point of a part along a path or through walking steps, can keep a tool pointing one way, respects joint limits, and explains what is in the way when it fails
 - **Interference check** — `check_motion` and `create3d-cli check-motion` find parts that joints push into each other, with depth, place, time, and joint values, and measure the free range of each joint
 - **`c3d-render-cpu`** — multi-view PNG previews without a GPU
-- **Studio look** — `render` with `look: "studio"` traces light for soft shadows, reflections, and bounced light, with a built-in denoiser. [Compared with Blender's Cycles](docs/render-comparison.md)
+- **Studio look** — `render` with `look: "studio"` traces light for soft shadows, reflections, and bounced light, with a built-in denoiser. On a CPU, from start to picture in less than half the time of [Blender's Cycles](docs/render-comparison.md)
 - **`create3d-web`** — modeling, animation, rendering, and export in a web page, with links that carry a model, with the same code compiled to WebAssembly; published to GitHub Pages
 - **Ask Claude on the web page** — describe a change or a new model; Claude edits the recipe, builds, looks, measures, and corrects itself, with your own API key, which stays in the page's memory
 - **MCP server without compiling** — `create3d.mcpb` for Claude Desktop and an `npx` package run on any system with an ordinary Claude account, keep to one folder, and show the work live on a page where you can change it too

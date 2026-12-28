@@ -6,6 +6,15 @@ Create3D is an AI-native, GPU-native, cloud-native 3D creation platform built in
 
 This repository is in **Beta (0.1.10-beta)**: open any project directory, export GLB/USD/PLY/3DGS snapshots, URDF import, live ROS2 joint/TF sidecar bridge, and CI release artifacts on version tags.
 
+## Fast pictures without a GPU
+
+[![Six models rendered by Create3D and by Cycles, side by side in time](docs/assets/render-race.gif)](docs/render-comparison.md)
+
+An agent has to look at its model again and again, so waiting for pictures adds up. On the same 4 CPU cores,
+Create3D goes from start to a finished picture **more than twice as fast as Blender's Cycles**, with 64 light paths
+per pixel each. Blender has the better denoiser, and with a GPU, which Create3D cannot use for this, Cycles is far
+faster. [All measurements, and how to repeat them](docs/render-comparison.md).
+
 ## Architecture
 
 - SceneDB is authoritative; ECS is a runtime projection.
