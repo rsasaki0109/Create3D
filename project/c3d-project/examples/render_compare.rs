@@ -67,11 +67,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Other samples than any of the runs above.
     let reference: u32 = reference.parse()?;
-    let film = stage.expose(1 << 20..(1 << 20) + reference);
-    save(
-        &output.join("ours-reference.bin"),
-        stage.light(&film, false).concat(),
-    )?;
+    if reference > 0 {
+        let film = stage.expose(1 << 20..(1 << 20) + reference);
+        save(
+            &output.join("ours-reference.bin"),
+            stage.light(&film, false).concat(),
+        )?;
+    }
     let camera = stage.camera_axes().map(|v| v.to_array());
     println!(
         "{{\"camera\":{camera:?},\"half\":{},\"runs\":[{}]}}",

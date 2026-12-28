@@ -80,6 +80,15 @@ def main():
         bpy.data.images.remove(loaded)
         return seconds
 
+    if job.get("picture"):
+        # From nothing to a picture file, as someone would use it.
+        cycles.samples, cycles.use_denoising = job["samples"][0], True
+        render.image_settings.file_format = "PNG"
+        render.image_settings.color_depth = "8"
+        render.filepath = job["picture"]
+        bpy.ops.render.render(write_still=True)
+        return
+
     shoot("blender-warmup", 1, False, 9)
     runs = []
     for samples in job["samples"]:
@@ -88,7 +97,8 @@ def main():
             "seconds": shoot(f"blender-{samples}", samples, False, 0),
             "seconds_denoised": shoot(f"blender-{samples}-denoised", samples, True, 0),
         })
-    shoot("blender-reference", job["reference"], False, 1)
+    if job["reference"]:
+        shoot("blender-reference", job["reference"], False, 1)
     with open(f"{out}/blender.json", "w") as file:
         json.dump({"version": bpy.app.version_string, "runs": runs}, file)
 
