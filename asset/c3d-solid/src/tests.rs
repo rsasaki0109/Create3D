@@ -751,3 +751,27 @@ fn tubes_follow_their_points() {
         assert!(message.contains(expected), "{message}");
     }
 }
+
+#[test]
+fn slanted_edges_are_not_cut_short() {
+    // Depending on the resolution, edges end in cells whose nodes are all outside.
+    for angle in [40, 45] {
+        for resolution in [64, 96, 128, 160, 200] {
+            let bar = json!({ "op": "box", "size": [2, 0.2, 0.2], "rotate": [angle, 0, 0] });
+            let part = build_at(bar, resolution);
+            assert!(part.report.max_deviation < 1e-6, "{:?}", part.report);
+            close(part.report.mesh.volume, 0.08, 1e-6);
+        }
+    }
+    // The mouth of a pot, a sharp ring.
+    for resolution in [64, 96, 150] {
+        let part = build_at(
+            json!({ "op": "difference", "children": [
+                { "op": "sphere", "radius": 0.055 }, { "op": "sphere", "radius": 0.051 },
+                { "op": "cylinder", "radius": 0.03, "height": 0.05, "at": [0, 0.06, 0] }] }),
+            resolution,
+        );
+        let deviation = part.report.max_deviation / part.report.cell_size;
+        assert!(deviation < 0.15, "{deviation}");
+    }
+}
