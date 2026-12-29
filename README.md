@@ -15,6 +15,9 @@ Create3D goes from start to a finished picture **more than twice as fast as Blen
 per pixel each, and the picture has less noise left. With a GPU, which Create3D cannot use for this, Cycles is far
 faster. [All measurements, and how to repeat them](docs/render-comparison.md).
 
+This was measured with the command-line program built from this repository. The packages for Claude Desktop and
+Claude Code (`create3d.mcpb`, `create3d-mcp.tgz`) use a single core so far and take about four times as long.
+
 ## Architecture
 
 - SceneDB is authoritative; ECS is a runtime projection.
