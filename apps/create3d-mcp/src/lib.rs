@@ -1,14 +1,20 @@
 //! Create3D for AI agents, over the Model Context Protocol.
 //!
 //! The program `create3d-mcp` answers JSON-RPC messages on stdin. Compiled for
-//! `wasm32-wasip1`, the same code runs in Node.js instead: `node/` passes each message to
+//! `wasm32-wasip1-threads`, the same code runs in Node.js instead: `node/` passes each message to
 //! [`c3d_reply`], so that one download works on every system.
 
 #![warn(missing_docs)]
-// Exported names are what JavaScript calls; no other unsafe code is involved.
+// Exported names are what JavaScript calls. Other unsafe code is only in `memory`.
 #![allow(unsafe_code)]
 
+#[cfg(any(target_family = "wasm", test))]
+mod memory;
 mod tools;
+
+#[cfg(target_family = "wasm")]
+#[global_allocator]
+static MEMORY: memory::Memory = memory::Memory::new();
 
 use std::cell::RefCell;
 
@@ -75,6 +81,12 @@ fn failure(id: Value, code: i32, message: &str) -> Value {
 thread_local! {
     /// The message from JavaScript, then the answer to it.
     static BUFFER: RefCell<Vec<u8>> = RefCell::default();
+}
+
+/// Use this many threads. JavaScript must be ready to start all but the first.
+#[no_mangle]
+pub extern "C" fn c3d_threads(count: usize) {
+    c3d_core::parallel::set_threads(count);
 }
 
 /// Make room for a message of `length` bytes and return where to write it.

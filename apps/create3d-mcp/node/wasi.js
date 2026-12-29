@@ -1,6 +1,7 @@
 // The part of WASI (wasi_snapshot_preview1) that Create3D uses, with the files of one
 // folder. Node's own version crashes in some releases (seen with 22.24).
 
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -25,11 +26,12 @@ export class Wasi {
   set memory(memory) { this.#memory = memory; }
 
   #view() { return new DataView(this.#memory.buffer); }
+  /** Threads share the memory, and some functions refuse such bytes. `slice()` gives a copy that they take. */
   #bytes(at, length) { return new Uint8Array(this.#memory.buffer, at, length); }
 
   /** The real path of a name the program uses. Throws if it leads out of the folder. */
   #path(base, at, length) {
-    const name = new TextDecoder().decode(this.#bytes(at, length));
+    const name = new TextDecoder().decode(this.#bytes(at, length).slice());
     // On Windows some names mean more than they seem to: C:, \, and streams.
     if (name.includes("\0") || (path.sep === "\\" && /[\\:]/.test(name))) throw Object.assign(new Error(), { code: "EINVAL" });
     const open = this.#open.get(base);
@@ -87,9 +89,10 @@ export class Wasi {
       return 0;
     },
     random_get: (at, length) => {
-      for (let i = 0; i < length; i += 65536) crypto.getRandomValues(this.#bytes(at + i, Math.min(65536, length - i)));
+      this.#bytes(at, length).set(randomBytes(length));
       return 0;
     },
+    sched_yield: () => 0,
 
     fd_prestat_get: (fd, at) => {
       if (fd !== ROOT) return BADF;
@@ -155,7 +158,7 @@ export class Wasi {
       let total = 0;
       for (const part of parts) {
         // What the program prints must not get between the messages on stdout.
-        if (fd < ROOT) process.stderr.write(part.slice());
+        if (fd < ROOT) fs.writeSync(2, part);
         else for (let done = 0; done < part.length;) {
           const size = fs.writeSync(open.file, part, done, part.length - done, open.append ? null : open.at);
           done += size;

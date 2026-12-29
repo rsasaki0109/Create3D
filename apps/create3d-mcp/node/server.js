@@ -4,7 +4,7 @@
 import { mkdir, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { Worker } from "node:worker_threads";
+import { Engine } from "./engine.js";
 import { pack } from "./pack.js";
 import { LivePage } from "./page.js";
 
@@ -63,9 +63,7 @@ export class Server {
   #folder;
   /** Ways to write the folder's path, which may lead through links. */
   #names;
-  #worker = null;
-  /** The call being worked on. */
-  #waiting = null;
+  #engine;
   #last = Promise.resolve();
   #page;
   /** Per project: the model built last, its measurements, and models the user changed since. */
@@ -84,6 +82,7 @@ export class Server {
 
   constructor(folder, chosen) {
     this.#folder = folder;
+    this.#engine = new Engine(folder);
     this.#names = [folder, chosen];
     this.#page = new LivePage({
       load: (project) => this.#inTurn(() => this.#load(project)),
@@ -105,7 +104,7 @@ export class Server {
       if (message?.id !== undefined && message.method?.startsWith("resources/")) {
         return JSON.stringify({ jsonrpc: "2.0", id: message.id, ...(await this.#resources(message)) });
       }
-      const text = await this.#ask(line);
+      const text = await this.#engine.ask(line);
       if (!text) return "";
       const reply = JSON.parse(text);
       if (message?.method === "initialize") {
@@ -319,33 +318,11 @@ export class Server {
   async #run(name, input) {
     const call = { jsonrpc: "2.0", id: 0, method: "tools/call", params: { name, arguments: input } };
     try {
-      const { result, error } = JSON.parse(await this.#ask(JSON.stringify(call)));
+      const { result, error } = JSON.parse(await this.#engine.ask(JSON.stringify(call)));
       return result ?? error;
     } catch (error) {
       return failed(`The modeler broke down and was started again: ${error.message}`);
     }
-  }
-
-  #ask(line) {
-    if (!this.#worker) {
-      const worker = this.#worker = new Worker(new URL("engine.js", import.meta.url), { workerData: { folder: this.#folder } });
-      worker.on("message", (text) => {
-        this.#waiting?.resolve(text);
-        this.#waiting = null;
-      });
-      const stop = (error) => {
-        if (this.#worker !== worker) return;
-        this.#worker = null;
-        this.#waiting?.reject(error);
-        this.#waiting = null;
-      };
-      worker.on("error", stop);
-      worker.on("exit", () => stop(new Error("it ended")));
-    }
-    return new Promise((resolve, reject) => {
-      this.#waiting = { resolve, reject };
-      this.#worker.postMessage(line);
-    });
   }
 }
 

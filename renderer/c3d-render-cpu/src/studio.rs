@@ -6,6 +6,7 @@
 use std::f32::consts::PI;
 
 use c3d_core::math::{Vec2, Vec3};
+use c3d_core::parallel::parallel_map;
 use c3d_texture::{linear_to_srgb, srgb_to_linear};
 use image::{Rgb, RgbImage};
 
@@ -13,8 +14,8 @@ use crate::bvh::{Bvh, Ray};
 use crate::sampler::Sampler;
 use crate::surface::Surface;
 use crate::{
-    background, check_size, denoise, in_parallel, world_triangles, Camera, Framing, Instance,
-    RenderError, Triangle, View,
+    background, check_size, denoise, world_triangles, Camera, Framing, Instance, RenderError,
+    Triangle, View,
 };
 
 const MAX_BOUNCES: usize = 5;
@@ -469,7 +470,7 @@ impl Stage {
     /// Collect light for one round of samples. Rounds with different numbers add up.
     pub fn expose(&self, samples: std::ops::Range<u32>) -> Film {
         let rows: Vec<u32> = (0..self.size).collect();
-        let rows = in_parallel(&rows, |y| {
+        let rows = parallel_map(&rows, |y| {
             let pixels = (0..self.size).flat_map(|x| {
                 let mut sum = Exposure::default();
                 for index in samples.clone() {

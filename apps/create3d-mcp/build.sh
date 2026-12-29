@@ -6,7 +6,12 @@ set -eu
 cd "$(dirname "$0")/../.."
 web=$(cd "${1:-target/web}" && pwd)
 out=target/mcp/package
-RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 -p create3d-mcp --lib
+target=wasm32-wasip1-threads
+# A library gets no startup code by itself, and threads need it. The memory sizes are also in node/engine.js.
+startup=$(rustc --print target-libdir --target $target)/self-contained/crt1-reactor.o
+[ -f "$startup" ] || { echo "run once: rustup target add $target" >&2; exit 1; }
+RUSTFLAGS="-C target-feature=+simd128 -C link-arg=$startup -C link-arg=--initial-memory=16777216 -C link-arg=--max-memory=4294967296" \
+  cargo build --release --target $target -p create3d-mcp --lib
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 for file in package manifest; do
   grep -q "\"version\": \"$version\"" "apps/create3d-mcp/node/$file.json" || { echo "$file.json is not at version $version" >&2; exit 1; }
@@ -14,7 +19,7 @@ done
 rm -rf "$out"
 mkdir -p "$out/page"
 cp apps/create3d-mcp/node/*.js apps/create3d-mcp/node/*.json LICENSE-MIT LICENSE-APACHE "$out/"
-cp target/wasm32-wasip1/release/create3d_mcp.wasm "$out/create3d-mcp.wasm"
+cp target/$target/release/create3d_mcp.wasm "$out/create3d-mcp.wasm"
 # The live page is the web page, without what only its public copy needs.
 for file in index.html style.css create3d.wasm app.js ask.js chat.js create3d.js link.js live.js wasi.js worker.js; do
   cp "$web/$file" "$out/page/"

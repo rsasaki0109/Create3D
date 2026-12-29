@@ -4,6 +4,7 @@ use c3d_core::math::{DQuat, DVec2};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::polygon::Polygon;
 use crate::{MeshField, SolidError, Vec3};
 
 /// Finds an imported mesh by name; the error explains what is available.
@@ -50,11 +51,11 @@ enum Op {
         radius: f64,
     },
     Extrude {
-        points: Vec<DVec2>,
+        outline: Polygon,
         half: f64,
     },
     Revolve {
-        points: Vec<DVec2>,
+        outline: Polygon,
     },
     Union {
         children: Vec<Shape>,
@@ -318,21 +319,15 @@ impl Shape {
                 to: flip(*to),
                 radius: *radius,
             },
-            Op::Extrude { points, half } => Op::Extrude {
-                points: points
-                    .iter()
-                    .map(|p| {
-                        let f = flip(Vec3::new(p.x, p.y, 0.0));
-                        DVec2::new(f.x, f.y)
-                    })
-                    .collect(),
+            Op::Extrude { outline, half } => Op::Extrude {
+                outline: outline.map(|p| {
+                    let f = flip(Vec3::new(p.x, p.y, 0.0));
+                    DVec2::new(f.x, f.y)
+                }),
                 half: *half,
             },
-            Op::Revolve { points } => Op::Revolve {
-                points: points
-                    .iter()
-                    .map(|p| DVec2::new(p.x, flip(Vec3::new(0.0, p.y, 0.0)).y))
-                    .collect(),
+            Op::Revolve { outline } => Op::Revolve {
+                outline: outline.map(|p| DVec2::new(p.x, flip(Vec3::new(0.0, p.y, 0.0)).y)),
             },
             Op::Union { children, smooth } => Op::Union {
                 children: all(children),
@@ -398,16 +393,16 @@ impl Op {
                 let t = ((p - *from).dot(axis) / axis.length_squared()).clamp(0.0, 1.0);
                 (p - *from - axis * t).length() - radius
             }
-            Op::Extrude { points, half } => {
+            Op::Extrude { outline, half } => {
                 let q = DVec2::new(
-                    polygon_distance(points, DVec2::new(p.x, p.y), false),
+                    outline.distance(DVec2::new(p.x, p.y), false),
                     p.z.abs() - half,
                 );
                 q.max(DVec2::ZERO).length() + q.max_element().min(0.0)
             }
-            Op::Revolve { points } => {
+            Op::Revolve { outline } => {
                 let q = DVec2::new(DVec2::new(p.x, p.z).length(), p.y);
-                polygon_distance(points, q, true)
+                outline.distance(q, true)
             }
             Op::Union { children, smooth } => children
                 .iter()
@@ -436,8 +431,9 @@ impl Op {
 
     fn bounds(&self) -> (Vec3, Vec3) {
         let centered = |half: Vec3| (-half, half);
-        let polygon = |points: &[DVec2]| {
-            points
+        let polygon = |outline: &Polygon| {
+            outline
+                .points()
                 .iter()
                 .fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), p| {
                     (lo.min(*p), hi.max(*p))
@@ -452,12 +448,12 @@ impl Op {
                 from.min(*to) - Vec3::splat(*radius),
                 from.max(*to) + Vec3::splat(*radius),
             ),
-            Op::Extrude { points, half } => {
-                let (lo, hi) = polygon(points);
+            Op::Extrude { outline, half } => {
+                let (lo, hi) = polygon(outline);
                 (lo.extend(-half), hi.extend(*half))
             }
-            Op::Revolve { points } => {
-                let (lo, hi) = polygon(points);
+            Op::Revolve { outline } => {
+                let (lo, hi) = polygon(outline);
                 (Vec3::new(-hi.x, lo.y, -hi.x), Vec3::new(hi.x, hi.y, hi.x))
             }
             Op::Union { children, smooth } => {
@@ -505,33 +501,6 @@ fn smooth_min(a: f64, b: f64, k: f64) -> f64 {
     }
     let h = (k - (a - b).abs()).max(0.0) / k;
     a.min(b) - h * h * k * 0.25
-}
-
-/// Exact signed distance to a closed polygon (even-odd fill).
-///
-/// For a revolved profile, edges lying on the axis are interior, not surface.
-fn polygon_distance(points: &[DVec2], p: DVec2, revolved: bool) -> f64 {
-    let mut best = f64::INFINITY;
-    let mut inside = false;
-    let mut previous = points[points.len() - 1];
-    for &current in points {
-        let edge = current - previous;
-        if !(revolved && previous.x == 0.0 && current.x == 0.0) {
-            let t = ((p - previous).dot(edge) / edge.length_squared()).clamp(0.0, 1.0);
-            best = best.min((p - previous - edge * t).length_squared());
-        }
-        if (previous.y > p.y) != (current.y > p.y)
-            && p.x < edge.x * (p.y - previous.y) / edge.y + previous.x
-        {
-            inside = !inside;
-        }
-        previous = current;
-    }
-    if inside {
-        -best.sqrt()
-    } else {
-        best.sqrt()
-    }
 }
 
 struct Context<'a> {
@@ -663,7 +632,9 @@ fn parse(
                 points.push(DVec2::new(radius_top, half));
             }
             points.push(DVec2::new(0.0, half));
-            Op::Revolve { points }
+            Op::Revolve {
+                outline: Polygon::new(points),
+            }
         }
         RawOp::Torus { radius, tube } => {
             positive(&[("radius", radius), ("tube", tube)])?;
@@ -683,7 +654,7 @@ fn parse(
         RawOp::Extrude { points, height } => {
             positive(&[("height", height)])?;
             Op::Extrude {
-                points: outline(points, path, context)?,
+                outline: outline(points, path, context)?,
                 half: height * 0.5,
             }
         }
@@ -694,7 +665,7 @@ fn parse(
                 ));
             }
             Op::Revolve {
-                points: outline(points, path, context)?,
+                outline: outline(points, path, context)?,
             }
         }
         RawOp::Union { children, smooth } => {
@@ -829,7 +800,7 @@ fn outline(
     points: Vec<[f64; 2]>,
     path: &str,
     context: &mut Context<'_>,
-) -> Result<Vec<DVec2>, SolidError> {
+) -> Result<Polygon, SolidError> {
     spend(context, points.len(), path)?;
     let mut points: Vec<DVec2> = points.into_iter().map(DVec2::from).collect();
     points.dedup();
@@ -845,5 +816,5 @@ fn outline(
             "`points` must outline an area with at least 3 distinct points",
         ));
     }
-    Ok(points)
+    Ok(Polygon::new(points))
 }

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use c3d_asset_mesh::MeshAssetData;
 use c3d_core::math::{Mat4, Vec2, Vec3};
+use c3d_core::parallel::parallel_map;
 use c3d_texture::linear_to_srgb;
 use image::{Rgb, RgbImage};
 use thiserror::Error;
@@ -273,7 +274,7 @@ fn check_look(look: Look) -> Result<(), RenderError> {
 /// by itself, and needs much more memory.
 fn each<T: Sync, R: Send>(items: &[T], look: Look, run: impl Fn(&T) -> R + Sync) -> Vec<R> {
     match look {
-        Look::Draft => in_parallel(items, run),
+        Look::Draft => parallel_map(items, run),
         Look::Studio { .. } => items.iter().map(run).collect(),
     }
 }
@@ -285,37 +286,6 @@ fn check_size(size: u32) -> Result<(), RenderError> {
     Err(RenderError::Invalid(format!(
         "view size must be 16 to {MAX_VIEW_SIZE} pixels, got {size}"
     )))
-}
-
-/// Map in order on as many threads as there are processors.
-fn in_parallel<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    // Browsers have no threads of this kind.
-    if threads == 1 || items.len() < 2 || cfg!(target_family = "wasm") {
-        return items.iter().map(run).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || {
-        let mut done = Vec::new();
-        loop {
-            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(item) = items.get(index) else {
-                return done;
-            };
-            done.push((index, run(item)));
-        }
-    };
-    let mut results: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads.min(items.len()))
-            .map(|_| scope.spawn(work))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("render thread panicked"))
-            .collect()
-    });
-    results.sort_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
 }
 
 /// What the camera looks at, and how far the scene reaches from there.

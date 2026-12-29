@@ -1,7 +1,7 @@
 //! Quadric edge collapse that never changes topology.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use c3d_core::math::DVec4;
 
@@ -67,6 +67,41 @@ impl PartialEq for Collapse {
 }
 impl Eq for Collapse {}
 
+/// Candidates, cheapest first.
+///
+/// Millions of them in one heap would miss the processor's cache at every step. So only the
+/// cheapest few are in the heap, and the others wait in groups of similar cost.
+#[derive(Default)]
+struct Queue {
+    heap: BinaryHeap<Collapse>,
+    /// The group that the heap was filled from.
+    current: u64,
+    groups: BTreeMap<u64, Vec<Collapse>>,
+}
+
+impl Queue {
+    fn push(&mut self, collapse: Collapse) {
+        // The bits of positive numbers are in the same order as the numbers.
+        let group = collapse.cost.to_bits() >> 42;
+        if group <= self.current {
+            self.heap.push(collapse);
+        } else {
+            self.groups.entry(group).or_default().push(collapse);
+        }
+    }
+
+    /// Take the cheapest one. Those that are not `valid` any more may be left out.
+    fn pop(&mut self, valid: impl Fn(&Collapse) -> bool) -> Option<Collapse> {
+        while self.heap.is_empty() {
+            let (group, mut waiting) = self.groups.pop_first()?;
+            self.current = group;
+            waiting.retain(&valid);
+            self.heap = waiting.into();
+        }
+        self.heap.pop()
+    }
+}
+
 struct Work {
     positions: Vec<Vec3>,
     triangles: Vec<Option<[u32; 3]>>,
@@ -100,12 +135,12 @@ pub fn decimate(mesh: Indexed, tolerance: f64) -> Indexed {
     }
 
     let limit = tolerance * tolerance;
-    let mut heap = BinaryHeap::new();
+    let mut queue = Queue::default();
     for v in 0..count as u32 {
-        work.queue(v, limit, &mut heap);
+        work.queue(v, limit, &mut queue);
     }
-    while let Some(next) = heap.pop() {
-        if next.stamp != work.stamps[next.from as usize].wrapping_add(work.stamps[next.to as usize])
+    while let Some(next) = queue.pop(|next| work.is_current(next)) {
+        if !work.is_current(&next)
             || work.faces[next.from as usize].is_empty()
             || work.faces[next.to as usize].is_empty()
             || !work.allowed(next.from, next.to)
@@ -114,8 +149,8 @@ pub fn decimate(mesh: Indexed, tolerance: f64) -> Indexed {
         }
         work.collapse(next.from, next.to);
         for v in work.neighbors(next.to) {
-            work.queue_pair(v, next.to, limit, &mut heap);
-            work.queue_pair(next.to, v, limit, &mut heap);
+            work.queue_pair(v, next.to, limit, &mut queue);
+            work.queue_pair(next.to, v, limit, &mut queue);
         }
     }
 
@@ -135,6 +170,12 @@ pub fn decimate(mesh: Indexed, tolerance: f64) -> Indexed {
 }
 
 impl Work {
+    /// Whether nothing has changed at its ends since it was queued.
+    fn is_current(&self, collapse: &Collapse) -> bool {
+        let stamp = |v: u32| self.stamps[v as usize];
+        collapse.stamp == stamp(collapse.from).wrapping_add(stamp(collapse.to))
+    }
+
     fn neighbors(&self, v: u32) -> Vec<u32> {
         let mut out: Vec<u32> = self.faces[v as usize]
             .iter()
@@ -147,13 +188,13 @@ impl Work {
         out
     }
 
-    fn queue(&self, v: u32, limit: f64, heap: &mut BinaryHeap<Collapse>) {
+    fn queue(&self, v: u32, limit: f64, queue: &mut Queue) {
         for n in self.neighbors(v) {
-            self.queue_pair(v, n, limit, heap);
+            self.queue_pair(v, n, limit, queue);
         }
     }
 
-    fn queue_pair(&self, from: u32, to: u32, limit: f64, heap: &mut BinaryHeap<Collapse>) {
+    fn queue_pair(&self, from: u32, to: u32, limit: f64, queue: &mut Queue) {
         let target = self.positions[to as usize];
         let mut quadric = self.quadrics[from as usize];
         quadric.add(&self.quadrics[to as usize]);
@@ -161,7 +202,7 @@ impl Work {
         if error <= limit {
             // On flat areas every error is zero; prefer short edges for even triangles.
             let length = self.positions[from as usize].distance_squared(target);
-            heap.push(Collapse {
+            queue.push(Collapse {
                 cost: error + length * 1e-6,
                 from,
                 to,

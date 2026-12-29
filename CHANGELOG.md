@@ -20,6 +20,8 @@ AI agents can model without Blender.
 - **Fix** — USD exports could not be opened by USD tools; they now pass the official validators, with working textures and smooth surfaces
 - **Fix** — glTF import gave nodes the wrong mesh when a file had meshes with several primitives, and dropped all but one of them
 - **Fix** — GLB export and import, and USD export, keep metallic, roughness, and emissive
+- **All processors in the packages for Claude** — `create3d.mcpb` and the `npx` package used only one. With four, building three test models takes 13 to 19 seconds instead of 52 to 63, and studio pictures take a quarter of the time
+- Models build up to three times faster in the native programs as well, with exactly the same result: long outlines such as gears, and removing needless triangles, take much less time
 - GIFs are written about seven times faster and several times smaller, with one steady palette
 - **Fix** — USD exports rounded numbers to six decimals, which made animated parts wobble slightly between samples
 - **Fix** — sliding URDF joints ignored the rotation of their joint frame and moved in the wrong direction
