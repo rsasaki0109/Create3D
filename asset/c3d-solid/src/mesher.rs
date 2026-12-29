@@ -33,6 +33,8 @@ const EDGES: [(usize, usize); 12] = [
 ];
 
 const NO_SHEET: u8 = u8::MAX;
+/// How far from the surface, in cells, the tip of a curved edge may be estimated.
+const TIP: f64 = 0.05;
 
 struct Grid<'a> {
     shape: &'a Shape,
@@ -457,12 +459,25 @@ impl Grid<'_> {
         if clamped == vertex {
             return vertex;
         }
+        if self.tip_beyond(cell, vertex) {
+            return vertex;
+        }
         let mut best = clamped;
         for _ in 0..3 {
             let step = self.shape.normal(best, self.cell * 1e-4) * self.shape.distance(best);
             best = (best - step).clamp(low, high);
         }
         best
+    }
+}
+
+impl Grid<'_> {
+    /// Whether a vertex outside its cell is the tip of an edge or corner of the shape that
+    /// pokes into the next cell between its nodes, where pulling it back would cut it off.
+    fn tip_beyond(&self, cell: [usize; 3], vertex: Vec3) -> bool {
+        let low = self.point(cell);
+        let beyond = (vertex - vertex.clamp(low, low + Vec3::splat(self.cell))).abs();
+        beyond.max_element() < self.cell && self.shape.distance(vertex).abs() < self.cell * TIP
     }
 }
 

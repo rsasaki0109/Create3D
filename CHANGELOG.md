@@ -12,6 +12,7 @@ AI agents can model without Blender.
 - **Interference check** — `check_motion` and `create3d-cli check-motion` find parts that joints push into each other, with depth, place, time, and joint values, and measure the free range of each joint
 - **Measuring** — `measure` finds the smallest gap between parts, also during an animation, the thinnest wall, the material along a line, and how much a vessel holds before it runs over, and where
 - **Tubes** — the `tube` shape follows a smooth curve through a few points, with a radius that may change along it, for handles, spouts, and pipes
+- **Fix** — slanted sharp edges and round rims were cut short by up to half a grid cell in places, which looked ragged
 - **Fix** — small chamfers were partly shaded like the faces beside them, and flat faces next to rounded edges had faint streaks
 - **`c3d-render-cpu`** — multi-view PNG previews without a GPU
 - **Studio look** — `render` with `look: "studio"` traces light for soft shadows, reflections, and bounced light, with a built-in denoiser. On a CPU, from start to picture in less than half the time of [Blender's Cycles](docs/render-comparison.md)
