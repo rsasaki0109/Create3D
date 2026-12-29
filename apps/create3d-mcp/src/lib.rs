@@ -83,7 +83,7 @@ thread_local! {
     static BUFFER: RefCell<Vec<u8>> = RefCell::default();
 }
 
-/// Use this many threads. JavaScript must be ready to start all but the first.
+/// Use this many threads besides this one, which waits for them. JavaScript must have them ready.
 #[no_mangle]
 pub extern "C" fn c3d_threads(count: usize) {
     c3d_core::parallel::set_threads(count);

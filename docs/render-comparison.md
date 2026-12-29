@@ -73,7 +73,7 @@ What this says, and what it does not:
 - Times for rendering include preparing the scene for tracing but not loading the file. Those of Cycles also include
   handing the scene over from Blender and writing an EXR file, which weighs most at few paths.
 - All of this is about the native program. The packages for Claude Desktop and Claude Code run as WebAssembly, and
-  took 0.97 to 1.16 times as long for studio pictures of three other models.
+  took 0.96 to 1.23 times as long for studio pictures of three other models.
 - These are small models on one machine without a GPU. **Cycles can use GPUs, which are far faster; Create3D cannot.**
   Cycles also does much more: glass, volumes, hair, any lights, shader nodes, huge scenes.
 

@@ -60,6 +60,11 @@ try {
     console.log(`${file}: ${Math.round(performance.now() - start)} ms, picture ${picture.data.length} characters`);
   }
 
+  // Quick builds one after the other start many threads, right when others end.
+  const small = { name: "small", parameters: { size: 1 }, parts: [{ name: "body", resolution: 16, shape: { op: "sphere", radius: "=size" } }] };
+  await works("model_build", { project: "small", recipe: small });
+  for (let i = 0; i < 200; i++) await works("model_set_parameters", { project: "small", model: "small", parameters: { size: 1 + i / 100 }, size: 64 });
+
   // Files are used in the folder only, whichever way they are named.
   const box = (size) => ({ name: "box", parameters: { size }, parts: [{ name: "body", shape: { op: "box", size: ["=size", 1, 1] } }] });
   await works("model_build", { project: path.join(folder, "crate"), recipe: box(1) });

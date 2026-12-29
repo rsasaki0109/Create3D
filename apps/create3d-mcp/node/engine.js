@@ -32,10 +32,10 @@ export class Engine {
   #start() {
     const count = Math.min(availableParallelism(), MOST_THREADS);
     const shared = {
-      folder: this.#folder, module: this.#module, memory: new WebAssembly.Memory(MEMORY),
-      state: new Int32Array(new SharedArrayBuffer(4 * STATE_SIZE * count)),
+      folder: this.#folder, module: this.#module, helpers: count, memory: new WebAssembly.Memory(MEMORY),
+      state: new Int32Array(new SharedArrayBuffer(4 * STATE_SIZE)),
     };
-    const threads = this.#threads = Array.from({ length: count }, (_, number) =>
+    const threads = this.#threads = Array.from({ length: count + 1 }, (_, number) =>
       new Worker(new URL("thread.js", import.meta.url), { workerData: { ...shared, number } }));
     threads[0].on("message", (text) => {
       this.#waiting?.resolve(text);

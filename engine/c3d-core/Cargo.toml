@@ -15,6 +15,7 @@ serde = ["dep:serde", "ulid/serde", "glam/serde"]
 
 [dependencies]
 glam.workspace = true
+rayon.workspace = true
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
