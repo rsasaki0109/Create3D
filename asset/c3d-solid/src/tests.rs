@@ -775,3 +775,69 @@ fn slanted_edges_are_not_cut_short() {
         assert!(deviation < 0.15, "{deviation}");
     }
 }
+
+#[test]
+fn blends_stay_where_shapes_cross() {
+    let meshes = |_: &str| Err(String::new());
+    let shape = |value| Shape::parse(value, "shape", &meshes).expect("valid shape");
+    // A pipe that enters a block near its top. The blend is as wide as the pipe is far from
+    // the top, and used to raise it all around.
+    let join = |op: &str, smooth: f64| {
+        shape(json!({ "op": op, "smooth": smooth, "children": [
+            { "op": "box", "size": [2, 1, 1] },
+            { "op": "cylinder", "radius": 0.1, "height": 1.2, "rotate": [0, 0, 90],
+              "at": [1.2, 0.2, 0] } ] }))
+    };
+    let (sharp, blended) = (join("union", 0.0), join("union", 0.21));
+    let corner = Vec3::new(1.0 + 0.05, 0.2, 0.1 + 0.05);
+    assert!(sharp.distance(corner) > 0.04);
+    assert!(blended.distance(corner) < sharp.distance(corner) - 0.03);
+    // The buried end of the pipe, close below the top, does not show.
+    for x in [0.0, 0.3, 0.6, 0.7] {
+        let p = Vec3::new(x, 0.5, 0.0);
+        assert!(
+            blended.distance(p).abs() < 1e-12,
+            "{x}: {}",
+            blended.distance(p)
+        );
+    }
+    // Rounding the rim of a hole leaves a thin floor alone.
+    let cup = shape(json!({ "op": "difference", "smooth": 0.1, "children": [
+        { "op": "box", "size": [2, 1, 2] },
+        { "op": "box", "size": [1, 1, 1], "at": [0, 0.05, 0] } ] }));
+    assert!(cup.distance(Vec3::new(0.0, -0.45, 0.0)).abs() < 1e-12);
+    assert!(cup.distance(Vec3::new(0.0, -0.5, 0.0)).abs() < 1e-12);
+    assert!(cup.distance(Vec3::new(0.51, 0.49, 0.0)) > 0.003);
+    // Shapes that come close without crossing are bridged as before.
+    let bridge = shape(json!({ "op": "union", "smooth": 0.4, "children": [
+        { "op": "sphere", "radius": 0.5, "at": [-0.52, 0, 0] },
+        { "op": "sphere", "radius": 0.5, "at": [0.52, 0, 0] } ] }));
+    assert!(bridge.distance(Vec3::ZERO) < 0.0);
+}
+
+#[test]
+fn ranges_of_blended_fields_are_bounds() {
+    let meshes = |_: &str| Err(String::new());
+    let value = json!({ "op": "difference", "smooth": 0.1, "children": [
+        { "op": "union", "smooth": 0.3, "children": [
+            { "op": "sphere", "radius": 1 },
+            { "op": "cylinder", "radius": 0.3, "height": 1.5, "rotate": [0, 0, 60],
+              "at": [1, 0.2, 0] },
+            { "op": "box", "size": [1, 0.3, 0.3], "at": [-1, 0, 0] } ] },
+        { "op": "sphere", "radius": 0.8 } ] });
+    let shape = Shape::parse(value, "shape", &meshes).expect("valid shape");
+    for i in 0..60_000 {
+        let f = |n: i32, m: i32| f64::from(n % m) / f64::from(m) * 2.0 - 1.0;
+        let p = Vec3::new(f(i, 211) * 1.8, f(i, 199) * 1.3, f(i, 13) * 0.6);
+        let step = Vec3::new(f(i, 7), f(i, 11), f(i, 5)) * 0.2;
+        let ((low, high), distance) = (shape.range(p), shape.distance(p));
+        assert!(low <= distance + 1e-12 && distance <= high + 1e-12, "{p}");
+        // Neither changes faster than a distance.
+        let there = shape.range(p + step);
+        let change = (there.0 - low).abs().max((there.1 - high).abs());
+        assert!(
+            change <= step.length() * (1.0 + 1e-9),
+            "{p} {step} {change}"
+        );
+    }
+}
