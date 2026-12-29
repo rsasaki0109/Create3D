@@ -95,6 +95,7 @@ c3d-urdf = { path = "robotics/c3d-urdf" }
 c3d-collab-core = { path = "collaboration/c3d-collab-core" }
 c3d-sync = { path = "collaboration/c3d-sync" }
 glam = { version = "0.29", default-features = false, features = ["libm", "serde"] }
+rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

@@ -72,6 +72,7 @@ export class Wasi {
       this.#view().setBigUint64(at, BigInt(Math.round(ms * 1e6)), true);
       return 0;
     },
+    sched_yield: () => 0,
     random_get: (at, length) => {
       for (let i = 0; i < length; i += 65536) {
         crypto.getRandomValues(this.#bytes(at + i, Math.min(65536, length - i)));

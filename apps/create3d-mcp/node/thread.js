@@ -3,43 +3,36 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { Wasi } from "./wasi.js";
 
-/** What threads know of each other: for each, whether it is free, and the work for it. */
-export const STATE_SIZE = 3;
-const FREE = 0, TAKEN = 1, READY = 2;
-/** The first thread needs no state of its own. Its place holds the number of the last task, counts who got free, and
-    tells whether the program is set up. */
-const LAST_TASK = 0, FREED = 1, STARTED = 2;
+/** What the threads share: whether the program is set up, how many tasks there were, how many of them helpers have
+    asked for, and a ring of tasks, each with its number and an argument for the program. */
+const STARTED = 0, GIVEN = 1, ASKED = 2, RING = 3;
+/** More than the program ever starts: one task for each helper, which it keeps. */
+const RING_SIZE = 64;
+export const STATE_SIZE = RING + 2 * RING_SIZE;
+const place = (task) => RING + 2 * (task % RING_SIZE);
 
-/** Gives work to a free helper, and returns the number of the task. The program never asks for more than there are. */
+/** Leaves a task for the next free helper, and returns its number. This must not wait for anyone: the program holds a
+    lock meanwhile, which helpers need to finish what they did before. */
 function spawn(state, argument) {
-  for (;;) {
-    const freed = Atomics.load(state, FREED);
-    for (let at = STATE_SIZE; at < state.length; at += STATE_SIZE) {
-      if (Atomics.compareExchange(state, at, FREE, TAKEN) !== FREE) continue;
-      const task = Atomics.add(state, LAST_TASK, 1) + 1;
-      state[at + 1] = task;
-      state[at + 2] = argument;
-      Atomics.store(state, at, READY);
-      Atomics.notify(state, at);
-      return task;
-    }
-    // A helper may be done for the program, but not back here yet.
-    if (Atomics.wait(state, FREED, freed, 10_000) === "timed-out") return -1;
-  }
+  const task = Atomics.add(state, GIVEN, 1) + 1;
+  const at = place(task);
+  state[at + 1] = argument;
+  Atomics.store(state, at, task);
+  Atomics.notify(state, at);
+  return task;
 }
 
-function help(state, at, run) {
+function help(state, run) {
   for (;;) {
-    for (let now; (now = Atomics.load(state, at)) !== READY;) Atomics.wait(state, at, now);
-    run(state[at + 1], state[at + 2]);
-    Atomics.store(state, at, FREE);
-    Atomics.add(state, FREED, 1);
-    Atomics.notify(state, FREED);
+    const task = Atomics.add(state, ASKED, 1) + 1;
+    const at = place(task);
+    for (let now; (now = Atomics.load(state, at)) !== task;) Atomics.wait(state, at, now);
+    run(task, state[at + 1]);
   }
 }
 
 if (workerData?.module) {
-  const { folder, module, memory, state, number } = workerData;
+  const { folder, module, memory, state, helpers, number } = workerData;
   // The files of one folder are all that the program sees, as "/".
   const wasi = new Wasi(folder);
   wasi.memory = memory;
@@ -48,11 +41,11 @@ if (workerData?.module) {
   const { exports } = await WebAssembly.instantiate(module, {
     env: { memory }, wasi_snapshot_preview1: wasi.imports, wasi: { "thread-spawn": (argument) => spawn(state, argument) },
   });
-  if (number > 0) help(state, number * STATE_SIZE, exports.wasi_thread_start);
+  if (number > 0) help(state, exports.wasi_thread_start);
   exports._initialize();
   Atomics.store(state, STARTED, 1);
   Atomics.notify(state, STARTED);
-  exports.c3d_threads(state.length / STATE_SIZE);
+  exports.c3d_threads(helpers);
   parentPort.on("message", (text) => {
     const bytes = new TextEncoder().encode(text);
     const at = exports.c3d_message(bytes.length);

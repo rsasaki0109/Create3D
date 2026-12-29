@@ -16,7 +16,7 @@ per pixel each, and the picture has less noise left. With a GPU, which Create3D 
 faster. [All measurements, and how to repeat them](docs/render-comparison.md).
 
 This was measured with the command-line program built from this repository. The packages for Claude Desktop and
-Claude Code (`create3d.mcpb`, `create3d-mcp.tgz`) take up to a sixth longer. The web page is slower.
+Claude Code (`create3d.mcpb`, `create3d-mcp.tgz`) take up to a quarter longer. The web page is slower.
 
 ## Architecture
 
