@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use c3d_core::math::{Quat, Vec3};
+use c3d_core::math::{DVec3, Quat, Vec3};
 use c3d_core::{EntityId, UlidGenerator};
 use c3d_project::{
     Clip, Focus, Held, Hold, Look, ModelBuildReport, Motion, Project, Reach, Recipe, Track, View,
@@ -17,7 +17,7 @@ const REFERENCE: &str = include_str!("recipe-reference.md");
 pub const INSTRUCTIONS: &str = "\
 Create3D models 3D objects from JSON recipes. Work in a loop: call `recipe_reference` once, \
 `model_build` a recipe, look at the returned image and measurements, then correct it with \
-`model_set_parameters` or another `model_build` under the same name. `render` shows other \
+`model_set_parameters` or another `model_build` under the same name. `measure` finds gaps, wall thickness, and capacity. `render` shows other \
 angles, or an animation at several times; `mesh_import` brings in existing meshes to modify; `export` writes GLB, USD, or an animated GIF. `project` is a directory path, created on first build.";
 
 type Content = Vec<Value>;
@@ -188,6 +188,39 @@ pub fn definitions() -> Value {
             &["project"]
         ),
         tool(
+            "measure",
+            "Measure what is there, instead of computing it: the smallest gap between two parts \
+             (over a whole `animation`, if given), the thinnest wall of a part, the material \
+             along a line, and how much a vessel holds before it runs over, and where. Uses \
+             world coordinates with every joint at 0. Ask for several things at once.",
+            true,
+            json!({
+                "project": project,
+                "gaps": { "type": "array", "items": {
+                    "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
+                    "description": "Pairs of part names. Returns `gap`, 0 with `overlap` as the depth if they overlap, and the closest points" },
+                "animation": { "type": "string",
+                    "description": "For `gaps`: find the smallest gap at any time, and when" },
+                "thickness": { "type": "array", "items": {
+                    "type": "object", "required": ["part"], "additionalProperties": false,
+                    "properties": { "part": { "type": "string" },
+                        "within": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4,
+                            "description": "[x, y, z, radius]: only look at surface in this ball" } } },
+                    "description": "Thinnest wall, measured straight through from one side to the other. Corners do not count" },
+                "lines": { "type": "array", "items": {
+                    "type": "object", "required": ["from", "to"], "additionalProperties": false,
+                    "properties": { "from": vec3("Start"), "to": vec3("End") } },
+                    "description": "Lists each part met, with the distances from the start where it is entered and left" },
+                "capacity": { "type": "array", "items": {
+                    "type": "object", "required": ["parts"], "additionalProperties": false,
+                    "properties": { "parts": { "type": "array", "items": { "type": "string" }, "minItems": 1,
+                            "description": "Parts that hold the water, such as a pot without its lid" },
+                        "level": { "type": "number", "description": "Fill only up to this height" } } },
+                    "description": "Fills with water from above, spouts included" }
+            }),
+            &["project"]
+        ),
+        tool(
             "mesh_import",
             "Make an existing mesh usable in recipes as {\"op\": \"mesh\", \"name\": ...}, so it can \
              be cut, joined, and hollowed. Give either `path` (.glb, .gltf, .stl, .dae) or \
@@ -258,6 +291,7 @@ pub fn call(name: &str, arguments: Value) -> Option<ToolResult> {
         "mesh_import" => parse(arguments).and_then(mesh_import),
         "image_import" => parse(arguments).and_then(image_import),
         "check_motion" => parse(arguments).and_then(check_motion),
+        "measure" => parse(arguments).and_then(measure),
         "animation_set" => parse(arguments).and_then(animation_set),
         "import_urdf" => parse(arguments).and_then(import_urdf),
         "import_gltf" => parse(arguments).and_then(import_gltf),
@@ -748,6 +782,100 @@ fn check_motion(args: CheckArgs) -> ToolResult {
         }
     }
     Ok(content)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeasureArgs {
+    project: PathBuf,
+    animation: Option<String>,
+    #[serde(default)]
+    gaps: Vec<[String; 2]>,
+    #[serde(default)]
+    thickness: Vec<ThicknessArgs>,
+    #[serde(default)]
+    lines: Vec<LineArgs>,
+    #[serde(default)]
+    capacity: Vec<CapacityArgs>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThicknessArgs {
+    part: String,
+    within: Option<[f64; 4]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LineArgs {
+    from: [f64; 3],
+    to: [f64; 3],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapacityArgs {
+    parts: Vec<String>,
+    level: Option<f64>,
+}
+
+fn measure(args: MeasureArgs) -> ToolResult {
+    let asked = args.gaps.len() + args.thickness.len() + args.lines.len() + args.capacity.len();
+    if asked == 0 {
+        return Err("give `gaps`, `thickness`, `lines`, or `capacity`".into());
+    }
+    if args.animation.is_some() && args.gaps.is_empty() {
+        return Err("`animation` is only for `gaps`".into());
+    }
+    let project = open(&args.project)?;
+    let clip = args
+        .animation
+        .map(|name| project.animation(&name))
+        .transpose()
+        .map_err(|err| err.to_string())?;
+    let measure = project.measure().map_err(|err| err.to_string())?;
+    // One question that has no answer should not cost the others.
+    fn answer<T: serde::Serialize>(result: c3d_project::ProjectResult<T>) -> Value {
+        match result {
+            Ok(report) => json!(report),
+            Err(err) => json!({ "error": err.to_string() }),
+        }
+    }
+    let mut value = Map::new();
+    let mut add = |name: &str, answers: Vec<Value>| {
+        if !answers.is_empty() {
+            value.insert(name.into(), answers.into());
+        }
+    };
+    let gaps = args.gaps.iter();
+    add(
+        "gaps",
+        gaps.map(|[a, b]| answer(measure.gap([a, b], clip.as_ref())))
+            .collect(),
+    );
+    let thickness = args.thickness.iter().map(|wall| {
+        let within = wall
+            .within
+            .map(|[x, y, z, radius]| (DVec3::new(x, y, z), radius));
+        answer(measure.thickness(&wall.part, within))
+    });
+    add("thickness", thickness.collect());
+    let lines = args.lines.iter();
+    add(
+        "lines",
+        lines
+            .map(|line| answer(measure.line(line.from.into(), line.to.into())))
+            .collect(),
+    );
+    let capacity = args.capacity.iter().map(|vessel| {
+        let parts: Vec<&str> = vessel.parts.iter().map(String::as_str).collect();
+        answer(measure.capacity(&parts, vessel.level))
+    });
+    add("capacity", capacity.collect());
+    let mut value = Value::Object(value);
+    round(&mut value);
+    Ok(vec![text(value.to_string())])
 }
 
 #[derive(Deserialize)]

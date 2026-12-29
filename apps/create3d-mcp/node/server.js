@@ -54,7 +54,7 @@ const VIEW_TOOLS = [
 ].map((tool) => ({ ...tool, _meta: { ui: { resourceUri: VIEW.uri, visibility: ["app"] } } }));
 
 /** Tools that leave the project as it is. */
-const HARMLESS = ["model_get", "scene_list", "render", "check_motion", "export"];
+const HARMLESS = ["model_get", "scene_list", "render", "check_motion", "measure", "export"];
 
 const say = (text) => ({ type: "text", text });
 const failed = (message) => ({ content: [say(message)], isError: true });

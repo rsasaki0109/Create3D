@@ -1,0 +1,267 @@
+//! Round tubes along a curve.
+
+use crate::Vec3;
+
+/// Segments per group, see `Polygon`.
+const GROUP: usize = 8;
+/// Largest turn from one segment to the next, in radians. Less cannot be seen.
+const TURN: f64 = 0.02;
+const MOST_STEPS: usize = 64;
+
+/// The space swept by a disc that moves along a curve, square to it.
+#[derive(Debug, Clone)]
+pub(crate) struct Tube {
+    /// Points close together on the center line, and the radius there.
+    line: Vec<(Vec3, f64)>,
+    /// Thickness of the wall, if it is hollow.
+    wall: Option<f64>,
+    flat_ends: bool,
+    /// Keeps the value a lower bound of the distance where the radius changes.
+    slope: f64,
+    /// Box around each group of segments, and the largest radius in it.
+    boxes: Vec<(Vec3, Vec3, f64)>,
+}
+
+impl Tube {
+    /// Takes at least two points, no two neighbors equal, and as many radii.
+    pub(crate) fn new(
+        points: &[Vec3],
+        radii: &[f64],
+        curved: bool,
+        wall: Option<f64>,
+        flat_ends: bool,
+    ) -> Self {
+        let line = if curved && points.len() > 2 {
+            curve(points, radii)
+        } else {
+            points.iter().copied().zip(radii.iter().copied()).collect()
+        };
+        Self::along(line, wall, flat_ends)
+    }
+
+    fn along(line: Vec<(Vec3, f64)>, wall: Option<f64>, flat_ends: bool) -> Self {
+        let steepest = line
+            .windows(2)
+            .map(|w| (w[1].1 - w[0].1).abs() / w[1].0.distance(w[0].0))
+            .fold(0.0, f64::max);
+        let boxes = (0..line.len() - 1)
+            .step_by(GROUP)
+            .map(|first| {
+                let start = (Vec3::INFINITY, Vec3::NEG_INFINITY, 0.0f64);
+                line[first..line.len().min(first + GROUP + 1)]
+                    .iter()
+                    .fold(start, |(low, high, most), (p, radius)| {
+                        (low.min(*p), high.max(*p), most.max(*radius))
+                    })
+            })
+            .collect();
+        Self {
+            line,
+            wall,
+            flat_ends,
+            // On the inside of a bend the radius changes faster than along the center line.
+            slope: (1.0 + 4.0 * steepest * steepest).sqrt().recip(),
+            boxes,
+        }
+    }
+
+    /// The same tube with every point moved, by something that keeps lengths.
+    pub(crate) fn map(&self, change: impl Fn(Vec3) -> Vec3) -> Self {
+        let line = self.line.iter().map(|(p, radius)| (change(*p), *radius));
+        Self::along(line.collect(), self.wall, self.flat_ends)
+    }
+
+    pub(crate) fn bounds(&self) -> (Vec3, Vec3) {
+        let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        self.line.iter().fold(start, |(low, high), (p, radius)| {
+            let around = Vec3::splat(*radius);
+            (low.min(*p - around), high.max(*p + around))
+        })
+    }
+
+    pub(crate) fn smallest_feature(&self) -> f64 {
+        let thinnest = self.line.iter().map(|(_, r)| r * 2.0);
+        thinnest.fold(self.wall.unwrap_or(f64::INFINITY), f64::min)
+    }
+
+    /// Lower bound on the distance to the surface; negative inside.
+    pub(crate) fn distance(&self, p: Vec3) -> f64 {
+        let bound = |(low, high, most): &(Vec3, Vec3, f64)| p.distance(p.clamp(*low, *high)) - most;
+        let (mut first, mut closest) = (0, f64::INFINITY);
+        for (group, around) in self.boxes.iter().enumerate() {
+            let bound = bound(around);
+            if bound < closest {
+                (closest, first) = (bound, group);
+            }
+        }
+        let mut best = f64::INFINITY;
+        self.visit(first, p, &mut best);
+        for (group, around) in self.boxes.iter().enumerate() {
+            if group != first && bound(around) < best {
+                self.visit(group, p, &mut best);
+            }
+        }
+        self.finish(p, best)
+    }
+
+    /// Distance to the full tube, looking only at the places in a group where the center
+    /// line is closest to `p`: on a segment, or at a corner that both segments lead away from.
+    fn visit(&self, group: usize, p: Vec3, best: &mut f64) {
+        let along = |index: usize| {
+            let ((a, _), (b, _)) = (self.line[index], self.line[index + 1]);
+            (p - a).dot(b - a) / (b - a).length_squared()
+        };
+        let start = group * GROUP;
+        let mut before = start.checked_sub(1).map(along);
+        for index in start..(start + GROUP).min(self.line.len() - 1) {
+            let t = along(index);
+            let ((a, ra), (b, rb)) = (self.line[index], self.line[index + 1]);
+            if (0.0..=1.0).contains(&t) {
+                *best = best.min(p.distance(a.lerp(b, t)) - (ra + (rb - ra) * t));
+            } else if t < 0.0 && before.is_some_and(|before| before > 1.0) {
+                *best = best.min(p.distance(a) - ra);
+            }
+            before = Some(t);
+        }
+    }
+
+    /// Take the ends and the wall into account.
+    fn finish(&self, p: Vec3, full: f64) -> f64 {
+        let last = self.line.len() - 1;
+        let ends = [(0, 1), (last, last - 1)].map(|(end, next)| {
+            let (center, radius) = self.line[end];
+            let offset = p - center;
+            // Positive on the side of the tube.
+            let height = offset.dot((self.line[next].0 - center).normalize());
+            if !self.flat_ends {
+                return (height, offset.length() - radius);
+            }
+            let out = (offset.length_squared() - height * height).max(0.0).sqrt();
+            let inner = self.wall.map_or(0.0, |wall| radius - wall);
+            (height, (out - out.clamp(inner, radius)).hypot(height))
+        });
+        let mut distance = match self.wall {
+            None => full,
+            Some(wall) => (full + wall * 0.5).abs() - wall * 0.5,
+        };
+        for (height, end) in ends {
+            if height < 0.0 {
+                distance = distance.min(end);
+            }
+        }
+        if self.flat_ends && distance < 0.0 {
+            // The ends are surface as well, for points inside.
+            distance = ends.iter().fold(distance, |d, (_, end)| d.max(-end));
+        }
+        distance * self.slope
+    }
+}
+
+/// A smooth curve through all points (centripetal Catmull-Rom, which makes no loops).
+fn curve(points: &[Vec3], radii: &[f64]) -> Vec<(Vec3, f64)> {
+    let count = points.len();
+    let at = |i: isize| match i {
+        // Go on beyond the ends as if mirrored there.
+        -1 => points[0] * 2.0 - points[1],
+        i if i as usize == count => points[count - 1] * 2.0 - points[count - 2],
+        i => points[i as usize],
+    };
+    let slopes = slopes(points, radii);
+    let mut line = vec![(points[0], radii[0])];
+    for i in 0..count - 1 {
+        let [p0, p1, p2, p3] = [-1, 0, 1, 2].map(|k| at(i as isize + k));
+        let knot = |a: Vec3, b: Vec3| a.distance(b).sqrt().max(1e-12);
+        let (t1, t2, t3) = (knot(p0, p1), knot(p1, p2), knot(p2, p3));
+        let from = (p1 - p0) / t1 - (p2 - p0) / (t1 + t2) + (p2 - p1) / t2;
+        let to = (p2 - p1) / t2 - (p3 - p1) / (t2 + t3) + (p3 - p2) / t3;
+        let spline = |t: f64| {
+            let (a, b) = (p2 - p1, p1 - p2);
+            let (from, to) = (from * t2, to * t2);
+            p1 + from * t + (a * 3.0 - from * 2.0 - to) * t * t + (b * 2.0 + from + to) * t * t * t
+        };
+        // Count how much it turns, to know how finely to divide it.
+        let rough: Vec<Vec3> = (0..=32).map(|k| spline(f64::from(k) / 32.0)).collect();
+        let turn: f64 = rough
+            .windows(3)
+            .map(|w| (w[1] - w[0]).angle_between(w[2] - w[1]))
+            .sum();
+        let changes = radii[i] != radii[i + 1];
+        let steps = (turn / TURN).ceil().clamp(1.0, MOST_STEPS as f64) as usize;
+        let steps = if changes { steps.max(16) } else { steps };
+        let length = p1.distance(p2);
+        for k in 1..=steps {
+            let t = k as f64 / steps as f64;
+            let (r0, r1) = (radii[i], radii[i + 1]);
+            let (m0, m1) = (slopes[i] * length, slopes[i + 1] * length);
+            let radius = r0
+                + m0 * t
+                + ((r1 - r0) * 3.0 - m0 * 2.0 - m1) * t * t
+                + ((r0 - r1) * 2.0 + m0 + m1) * t * t * t;
+            line.push((if k == steps { p2 } else { spline(t) }, radius));
+        }
+    }
+    line
+}
+
+/// How fast the radius changes at each point, without passing beyond the given radii.
+fn slopes(points: &[Vec3], radii: &[f64]) -> Vec<f64> {
+    let rises: Vec<f64> = (1..points.len())
+        .map(|i| (radii[i] - radii[i - 1]) / points[i].distance(points[i - 1]))
+        .collect();
+    (0..points.len())
+        .map(
+            |i| match (i.checked_sub(1).map(|i| rises[i]), rises.get(i)) {
+                (Some(a), Some(b)) if a * b > 0.0 => 2.0 * a * b / (a + b),
+                (Some(_), Some(_)) => 0.0,
+                (Some(rise), None) => rise,
+                (None, rise) => rise.copied().unwrap_or(0.0),
+            },
+        )
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arch(wall: Option<f64>) -> Tube {
+        let points = [
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(-0.7, 0.7, 0.1),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        ];
+        Tube::new(&points, &[0.2, 0.2, 0.1, 0.15], true, wall, true)
+    }
+
+    #[test]
+    fn groups_do_not_change_the_distance() {
+        for tube in [arch(None), arch(Some(0.04))] {
+            for i in 0..3000 {
+                let f = |n: i32, m: i32| f64::from(n % m) / f64::from(m) * 3.0 - 1.5;
+                let p = Vec3::new(f(i, 47), f(i, 43), f(i, 13) * 0.3);
+                let mut best = f64::INFINITY;
+                for group in 0..tube.boxes.len() {
+                    tube.visit(group, p, &mut best);
+                }
+                assert!(
+                    (tube.distance(p) - tube.finish(p, best)).abs() < 1e-12,
+                    "{p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn values_are_lower_bounds() {
+        for tube in [arch(None), arch(Some(0.04))] {
+            for i in 0..3000 {
+                let f = |n: i32, m: i32| f64::from(n % m) / f64::from(m) * 3.0 - 1.5;
+                let p = Vec3::new(f(i, 47), f(i, 43), f(i, 13) * 0.2);
+                let step = Vec3::new(f(i, 7), f(i, 11), f(i, 5)) * 0.02;
+                let change = (tube.distance(p + step) - tube.distance(p)).abs();
+                assert!(change <= step.length() * 1.05, "{p} {step} {change}");
+            }
+        }
+    }
+}

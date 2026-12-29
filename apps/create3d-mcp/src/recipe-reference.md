@@ -38,8 +38,25 @@ shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
 | `cone` | `radius_bottom`, `radius_top` (default 0), `height` (along Y) |
 | `torus` | `radius` (ring), `tube` (thickness radius); lies flat, axis Y |
 | `capsule` | `from: [x,y,z]`, `to: [x,y,z]`, `radius` |
+| `tube` | `points: [[x,y,z],...]` its center line passes through, `radius` or a list with one per point, `wall`, `ends`, `curved`; see Tubes |
 | `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
 | `revolve` | `points: [[radius,y],...]` closed outline spun around Y. Sides are straight, so give curves 20 or more points |
+
+### Tubes: handles, spouts, pipes, wires
+
+```json
+{ "op": "tube", "points": [[0.05, 0.02, 0], [0.09, 0.04, 0], [0.11, 0.09, 0]], "radius": [0.014, 0.01, 0.007] }
+```
+
+- The center line is a smooth curve through all points, and the radius changes smoothly between
+  them. Few points are enough: a handle takes about 5. `"curved": false` makes straight pieces
+  with round corners.
+- The ends are cut flat, square to the curve; `"ends": "round"` rounds them.
+- `wall` makes it a pipe, open at both ends, with walls growing inward.
+- A spout on a pot has to open into it. Join a full tube to the solid pot, then subtract the inside
+  of the pot, and a second tube with the same points and smaller radii. Let that one
+  reach a little farther at both ends, so that it cuts all the way through.
+- Keep bends wider than the radius. Where it bends more tightly, the tube runs into itself.
 
 ## Surfaces
 
@@ -181,6 +198,9 @@ anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `r
 - `shells`: connected surfaces. More than expected means floating pieces or sealed cavities.
 - Measurements are in model coordinates with every joint at 0.
 - `size`, `min`, `max`, `volume`, `area`: check them against what you intended.
+- `measure` finds the smallest gap between parts, also during an animation, the thinnest wall, the
+  material along a line, and how much a vessel holds up to where it runs over. Prefer it to
+  computing these from the recipe.
 - `max_detail_loss`: only with imported meshes, see above.
 - `max_deviation`: sampled distance between mesh and exact shape.
 - `render` with `look: "studio"` shows materials with shadows and reflections; use drafts for checking shapes.

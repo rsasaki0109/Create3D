@@ -12,6 +12,7 @@ mod gsplat;
 mod import;
 mod interference;
 mod manifest;
+mod measure;
 mod model;
 mod pointcloud;
 mod project;
@@ -36,6 +37,9 @@ pub use interference::{
     Collision, GripReport, InterferenceReport, JointValue, Overlap, RangeReport,
 };
 pub use manifest::ProjectManifest;
+pub use measure::{
+    CapacityReport, GapReport, LineReport, LineSolid, Measure, Pool, ThicknessReport,
+};
 pub use model::{ModelBuildReport, ModelPartReport};
 pub use pointcloud::PointCloudImportReport;
 pub use project::Project;

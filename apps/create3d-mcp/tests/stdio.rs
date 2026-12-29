@@ -428,6 +428,55 @@ fn collisions_are_found_and_fixed() {
 }
 
 #[test]
+fn measures_a_cup() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("cup.c3d");
+    let mut client = Client::start();
+    let cup = json!({ "project": project, "size": 64, "recipe": { "name": "cup", "parts": [
+        { "name": "cup", "shape": { "op": "union", "children": [
+            { "op": "difference", "children": [
+                { "op": "cylinder", "radius": 0.04, "height": 0.1 },
+                { "op": "cylinder", "radius": 0.036, "height": 0.1, "at": [0, 0.005, 0] }] },
+            { "op": "tube", "points": [[0.038, 0.03, 0], [0.065, 0.02, 0], [0.065, -0.02, 0], [0.038, -0.03, 0]],
+              "radius": [0.006, 0.004, 0.004, 0.006] }] } },
+        { "name": "ball", "shape": { "op": "sphere", "radius": 0.01, "at": [0.1, 0, 0] } }] } });
+    client.call("model_build", cup).expect("build");
+    let found = client
+        .call(
+            "measure",
+            json!({ "project": project, "gaps": [["cup", "ball"], ["cup", "saucer"]],
+                "thickness": [{ "part": "cup", "within": [0, -0.05, 0, 0.02] }],
+                "lines": [{ "from": [-0.1, 0, 0], "to": [0, 0, 0] }],
+                "capacity": [{ "parts": ["cup"] }] }),
+        )
+        .expect("measure");
+    let found: Value =
+        serde_json::from_str(found[0]["text"].as_str().expect("text")).expect("json");
+    let near = |value: &Value, expected: f64, share: f64| {
+        let value = value.as_f64().expect("number");
+        assert!(
+            (value / expected - 1.0).abs() < share,
+            "{value} {expected} {found}"
+        );
+    };
+    near(&found["thickness"][0]["thinnest"], 0.005, 0.02);
+    near(&found["lines"][0]["solid"][0]["length"], 0.004, 0.05);
+    near(&found["capacity"][0]["volume"], 0.0003868, 0.02);
+    assert!(
+        found["gaps"][0]["gap"].as_f64().expect("gap") < 0.025,
+        "{found}"
+    );
+    assert!(found["gaps"][1]["error"]
+        .as_str()
+        .expect("error")
+        .contains("saucer"));
+    let message = client
+        .call("measure", json!({ "project": project }))
+        .expect_err("nothing asked");
+    assert!(message.contains("gaps"), "{message}");
+}
+
+#[test]
 fn refuses_to_take_over_a_foreign_directory() {
     let temp = tempfile::tempdir().expect("tempdir");
     std::fs::write(temp.path().join("notes.txt"), "mine").expect("write");

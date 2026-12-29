@@ -10,6 +10,9 @@ AI agents can model without Blender.
 - **Pick and place** — `held` in recipe animations and `animation_set` lets a part be taken, carried, handed over, and put down; `check_motion` measures whether it was really touched and set down on something
 - **Inverse kinematics** — `reach` in recipe animations and `animation_set` takes a point of a part along a path or through walking steps, can keep a tool pointing one way, respects joint limits, and explains what is in the way when it fails
 - **Interference check** — `check_motion` and `create3d-cli check-motion` find parts that joints push into each other, with depth, place, time, and joint values, and measure the free range of each joint
+- **Measuring** — `measure` finds the smallest gap between parts, also during an animation, the thinnest wall, the material along a line, and how much a vessel holds before it runs over, and where
+- **Tubes** — the `tube` shape follows a smooth curve through a few points, with a radius that may change along it, for handles, spouts, and pipes
+- **Fix** — small chamfers were partly shaded like the faces beside them, and flat faces next to rounded edges had faint streaks
 - **`c3d-render-cpu`** — multi-view PNG previews without a GPU
 - **Studio look** — `render` with `look: "studio"` traces light for soft shadows, reflections, and bounced light, with a built-in denoiser. On a CPU, from start to picture in less than half the time of [Blender's Cycles](docs/render-comparison.md)
 - **`create3d-web`** — modeling, animation, rendering, and export in a web page, with links that carry a model, with the same code compiled to WebAssembly; published to GitHub Pages

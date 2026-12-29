@@ -180,17 +180,117 @@ impl MeshField {
         self.closest_distance(self.turn * p)
     }
 
-    fn closest_distance(&self, p: Vec3) -> f64 {
-        let mut best = f64::INFINITY;
+    /// The point of the surface that is closest to `p`.
+    pub fn closest_point(&self, p: Vec3) -> Vec3 {
+        let p = self.turn * p;
+        let mut best = (f64::INFINITY, 0);
         self.closest(0, p, &mut best);
-        best.sqrt()
+        self.turn.conjugate() * triangle_closest(&self.triangles[best.1], p)
     }
 
-    fn closest(&self, index: usize, p: Vec3, best: &mut f64) {
+    /// Where the line through `from` crosses the surface, in order: the position along
+    /// `direction`, which has length 1, and the cosine between that and the normal,
+    /// so above 0 where the line leaves the solid.
+    pub fn crossings_along(&self, from: Vec3, direction: Vec3) -> Vec<(f64, f64)> {
+        let (from, direction) = (self.turn * from, self.turn * direction);
+        // As for rays, turning everything alike keeps lines from slipping through edges.
+        let upright = DQuat::from_rotation_arc(direction, Vec3::Z);
+        let mut found = Vec::new();
+        let mut open = vec![0];
+        while let Some(index) = open.pop() {
+            let node: &Node = &self.nodes[index];
+            let (center, half) = ((node.min + node.max) * 0.5, (node.max - node.min) * 0.5);
+            let away = (center - from).cross(direction).abs();
+            // Separating axes between a line and a box.
+            let d = direction.abs();
+            let reach = Vec3::new(
+                half.y * d.z + half.z * d.y,
+                half.x * d.z + half.z * d.x,
+                half.x * d.y + half.y * d.x,
+            );
+            if away.cmpgt(reach + half.length() * 1e-9).any() {
+                continue;
+            }
+            if node.right != 0 {
+                open.extend([index + 1, node.right as usize]);
+                continue;
+            }
+            for t in self.leaf(node) {
+                let turned = t.map(|v| upright * (v - from));
+                if let Some((height, leaves)) = crossing_height(&turned) {
+                    let normal = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+                    let cosine = normal.dot(direction).abs();
+                    found.push((height, if leaves { cosine } else { -cosine }));
+                }
+            }
+        }
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found
+    }
+
+    /// Stretches of the line through `from` that are inside the solid, in order.
+    pub fn solid_along(&self, from: Vec3, direction: Vec3) -> Vec<[f64; 2]> {
+        let mut inside = 0;
+        let mut solid: Vec<[f64; 2]> = Vec::new();
+        let mut start = 0.0;
+        for (at, cosine) in self.crossings_along(from, direction) {
+            let before = inside;
+            inside += if cosine.is_sign_negative() { 1 } else { -1 };
+            if before == 0 {
+                start = at;
+            } else if inside == 0 {
+                solid.push([start, at]);
+            }
+        }
+        solid
+    }
+
+    /// About `count` points inside the triangles, with the normal and the area each stands for.
+    pub fn surface_samples(&self, count: usize) -> Vec<(Vec3, Vec3, f64)> {
+        let spacing = (self.report.area / count.max(1) as f64).sqrt();
+        let back = self.turn.conjugate();
+        let mut samples = Vec::new();
+        for [a, b, c] in &self.triangles {
+            let (u, v) = (*b - *a, *c - *a);
+            let normal = u.cross(v);
+            let area = normal.length() * 0.5;
+            let longest = u.length().max(v.length()).max(b.distance(*c));
+            // Long slivers would ask for far more points than their area deserves.
+            let steps = longest.min((area * 2.0).sqrt() * 3.0) / spacing;
+            let steps = steps.ceil().clamp(1.0, 256.0) as usize;
+            // Centers of the upright and upside down triangles of an even division.
+            let share = area / (steps * steps) as f64;
+            for i in 0..steps {
+                for j in 0..steps - i {
+                    for third in [1.0, 2.0] {
+                        if third == 2.0 && i + j + 1 == steps {
+                            continue;
+                        }
+                        let at = |k: usize| (k as f64 + third / 3.0) / steps as f64;
+                        let p = *a + u * at(i) + v * at(j);
+                        samples.push((back * p, back * normal.normalize(), share));
+                    }
+                }
+            }
+        }
+        samples
+    }
+
+    fn closest_distance(&self, p: Vec3) -> f64 {
+        let mut best = (f64::INFINITY, 0);
+        self.closest(0, p, &mut best);
+        best.0.sqrt()
+    }
+
+    /// Finds the squared distance to the closest triangle, and its index.
+    fn closest(&self, index: usize, p: Vec3, best: &mut (f64, usize)) {
         let node = &self.nodes[index];
         if node.right == 0 {
-            for triangle in self.leaf(node) {
-                *best = best.min(triangle_distance_squared(triangle, p));
+            for (i, triangle) in self.leaf(node).iter().enumerate() {
+                let distance = triangle_distance_squared(triangle, p);
+                if distance < best.0 {
+                    *best = (distance, node.first as usize + i);
+                }
             }
             return;
         }
@@ -204,10 +304,10 @@ impl MeshField {
             std::mem::swap(&mut near, &mut far);
             std::mem::swap(&mut near_gap, &mut far_gap);
         }
-        if near_gap < *best {
+        if near_gap < best.0 {
             self.closest(near, p, best);
         }
-        if far_gap < *best {
+        if far_gap < best.0 {
             self.closest(far, p, best);
         }
     }
@@ -299,7 +399,14 @@ fn split(triangles: &mut [[Vec3; 3]], first: usize, nodes: &mut Vec<Node>) {
 
 /// 1 when the ray from `p` along +Z leaves through the triangle, -1 when it enters.
 fn crossing(t: &[Vec3; 3], p: Vec3) -> i32 {
-    let [a, b, c] = t.map(|v| v - p);
+    match crossing_height(&t.map(|v| v - p)) {
+        Some((height, leaves)) if height > 0.0 => [-1, 1][usize::from(leaves)],
+        _ => 0,
+    }
+}
+
+/// Height at which the Z axis crosses a triangle, and whether it leaves there.
+fn crossing_height(&[a, b, c]: &[Vec3; 3]) -> Option<(f64, bool)> {
     // Swapping the arguments negates the result exactly, zero counts as positive
     // on one side only, so triangles sharing an edge never both miss or both hit.
     let side = |a: Vec3, b: Vec3| {
@@ -310,16 +417,9 @@ fn crossing(t: &[Vec3; 3], p: Vec3) -> i32 {
     let ((ab, sab), (bc, sbc), (ca, sca)) = (side(a, b), side(b, c), side(c, a));
     let area = ab + bc + ca;
     if sab != sbc || sbc != sca || area == 0.0 {
-        return 0;
+        return None;
     }
-    let height = (bc * a.z + ca * b.z + ab * c.z) / area;
-    if height <= 0.0 {
-        0
-    } else if sab {
-        1
-    } else {
-        -1
-    }
+    Some(((bc * a.z + ca * b.z + ab * c.z) / area, sab))
 }
 
 /// Signed solid angle of a triangle seen from `p` (Van Oosterom and Strackee).
@@ -332,10 +432,14 @@ fn solid_angle(t: &[Vec3; 3], p: Vec3) -> f64 {
 }
 
 /// Closest point on a triangle by Voronoi region (Ericson).
-fn triangle_distance_squared([a, b, c]: &[Vec3; 3], p: Vec3) -> f64 {
+fn triangle_distance_squared(triangle: &[Vec3; 3], p: Vec3) -> f64 {
+    p.distance_squared(triangle_closest(triangle, p))
+}
+
+fn triangle_closest([a, b, c]: &[Vec3; 3], p: Vec3) -> Vec3 {
     let (ab, ac, ap) = (*b - *a, *c - *a, p - *a);
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
-    let closest = 'found: {
+    'found: {
         if d1 <= 0.0 && d2 <= 0.0 {
             break 'found *a;
         }
@@ -363,6 +467,5 @@ fn triangle_distance_squared([a, b, c]: &[Vec3; 3], p: Vec3) -> f64 {
         }
         let sum = va + vb + vc;
         *a + ab * (vb / sum) + ac * (vc / sum)
-    };
-    p.distance_squared(closest)
+    }
 }

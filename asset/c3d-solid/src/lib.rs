@@ -17,6 +17,7 @@ mod polygon;
 mod recipe;
 mod shading;
 mod shape;
+mod tube;
 
 use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;
@@ -105,6 +106,9 @@ pub fn build_recipe(recipe: &Recipe, meshes: &MeshSource<'_>) -> Result<BuiltMod
     Ok(BuiltModel { parts, animations })
 }
 
+/// Share of the surface with wrong shading that is worth a warning.
+const MISSHADED: f64 = 0.01;
+
 fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
     let solid = mesher::polygonize(&part.shape, part.resolution)
         .map_err(|message| SolidError::new(&part.path, message))?;
@@ -157,6 +161,15 @@ fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
              engines may reject. Overlap the pieces slightly or leave a gap."
                 .into(),
         );
+    }
+    let misshaded = shading::misshaded(&mesh, &part.shape, cell_size);
+    if misshaded > MISSHADED {
+        warnings.push(format!(
+            "{:.1}% of the surface is flat but shaded as if bent, next to details of about the \
+             size of a grid cell ({cell_size:.6} m). Raise `resolution` (max {MAX_RESOLUTION}) \
+             or make small chamfers and steps larger.",
+            misshaded * 100.0
+        ));
     }
     let max_detail_loss = if kept.is_empty() {
         None
