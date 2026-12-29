@@ -17,9 +17,7 @@ use c3d_core::math::Vec3;
 use crate::in_parallel;
 use crate::studio::{luminance, Developed};
 
-/// Rounds of averaging for matte light, glossy light, and the shade of the floor.
-/// Objects need fewer because [`fit`] follows.
-const ROUNDS: [usize; LAYERS] = [3, 3, 5];
+const ROUNDS: usize = 3;
 const KERNEL: [f32; 3] = [0.375, 0.25, 0.0625];
 
 /// Kinds of light in a pixel: matte, glossy, and the shade of the floor.
@@ -54,13 +52,46 @@ pub(crate) fn denoise(pixels: &mut [Developed], size: usize) {
             })
         })
         .collect();
+    share_noise(pixels, &mut light, size);
     let raw = light.clone();
-    for round in 0..ROUNDS.into_iter().max().unwrap_or(0) {
-        light = smooth(pixels, &slopes, &light, size, round);
+    for round in 0..ROUNDS {
+        light = smooth(pixels, &slopes, &light, size, 1 << round);
     }
     let light = fit(pixels, &slopes, &raw, &light, size);
     for (pixel, light) in pixels.iter_mut().zip(light) {
         [pixel.matte, pixel.glossy, pixel.shade] = light.map(|l| l.color);
+    }
+}
+
+/// Expect at least as much noise in the shade of the floor as there is around a pixel.
+/// Where all of a few samples missed an object, a pixel's own estimate is zero, but wrong.
+fn share_noise(pixels: &[Developed], light: &mut [Layers], size: usize) {
+    let (layer, reach) = (2, 2);
+    let mut sums: Vec<[f32; 2]> = light
+        .iter()
+        .zip(pixels)
+        .map(|(light, pixel)| {
+            let part = covered(pixel, layer);
+            [light[layer].noise * part, part]
+        })
+        .collect();
+    // Along rows, then along columns.
+    for (step, line) in [(1, size), (size, 1)] {
+        let before = sums.clone();
+        for (i, sum) in sums.iter_mut().enumerate() {
+            let at = i / step % size;
+            let start = i / line % size * line;
+            let range = at.saturating_sub(reach)..(at + reach + 1).min(size);
+            *sum = range.fold([0.0; 2], |sum, k| {
+                let [noise, part] = before[start + k * step];
+                [sum[0] + noise, sum[1] + part]
+            });
+        }
+    }
+    for (light, [noise, part]) in light.iter_mut().zip(sums) {
+        if part > 0.0 {
+            light[layer].noise = light[layer].noise.max(noise / part);
+        }
     }
 }
 
@@ -96,7 +127,7 @@ const REACH: i32 = 4;
 /// What light may depend on: nothing, normal, depth, and place.
 const CAUSES: usize = 7;
 
-/// Light of objects by weighted linear regression over the neighborhood of each pixel.
+/// Light by weighted linear regression over the neighborhood of each pixel.
 /// `guide` is a smooth version of `raw` and decides which neighbors count.
 fn fit(
     pixels: &[Developed],
@@ -111,7 +142,11 @@ fn fit(
             let i = y * size + x;
             let here = &pixels[i];
             let mut result = guide[i];
-            if here.object <= 0.0 {
+            // An open floor has no noise and needs no work.
+            let wanted: [bool; LAYERS] = std::array::from_fn(|l| {
+                covered(here, l) > 0.0 && (l < 2 || guide[i][l].noise > 0.0)
+            });
+            if wanted == [false; LAYERS] {
                 return result;
             }
             let brightness = guide[i].map(|l| luminance(l.color));
@@ -120,7 +155,7 @@ fn fit(
                 1.0 / (2.0 * noise.sqrt() + 0.005)
             });
             let deep = 1.0 / (slopes[i] * REACH as f32 + here.depth * 1e-3);
-            let mut sums = [Regression::default(); 2];
+            let mut sums = [Regression::default(); LAYERS];
             for dy in -REACH..=REACH {
                 for dx in -REACH..=REACH {
                     let (sx, sy) = (x as i32 + dx, y as i32 + dy);
@@ -129,25 +164,23 @@ fn fit(
                     }
                     let j = sy as usize * size + sx as usize;
                     let there = &pixels[j];
-                    if there.object <= 0.0 {
-                        continue;
-                    }
                     let (u, v) = (dx as f32 / REACH as f32, dy as f32 / REACH as f32);
                     let turn = there.mixed - here.mixed;
                     let depth = ((there.depth - here.depth) * deep).clamp(-3.0, 3.0);
-                    let same = there.object * fade(u * u + v * v + 3.0 * turn.length_squared());
+                    let same = fade(u * u + v * v + 3.0 * turn.length_squared());
                     let causes = [1.0, turn.x, turn.y, turn.z, depth, u, v, 0.0];
-                    for (layer, sum) in sums.iter_mut().enumerate() {
+                    for layer in (0..LAYERS).filter(|l| wanted[*l]) {
+                        let part = covered(there, layer);
                         let off = luminance(guide[j][layer].color) - brightness[layer];
-                        let weight = same * fade((off * scale[layer]).powi(2));
+                        let weight = same * part * fade((off * scale[layer]).powi(2));
                         if weight > 1e-4 {
-                            sum.add(weight, &causes, raw[j][layer].color);
+                            sums[layer].add(weight, &causes, raw[j][layer].color);
                         }
                     }
                 }
             }
-            for (light, sum) in result.iter_mut().zip(sums) {
-                light.color = sum.here().max(Vec3::ZERO);
+            for layer in (0..LAYERS).filter(|l| wanted[*l]) {
+                result[layer].color = sums[layer].here().max(Vec3::ZERO);
             }
             result
         });
@@ -204,16 +237,14 @@ fn smooth(
     slopes: &[f32],
     light: &[Layers],
     size: usize,
-    round: usize,
+    step: usize,
 ) -> Vec<Layers> {
-    let step = 1 << round;
     let rows: Vec<usize> = (0..size).collect();
     let rows = in_parallel(&rows, |y| {
         let row = (0..size).map(|x| {
             let i = y * size + x;
             let (here, own) = (&pixels[i], &light[i]);
-            let shown: [bool; LAYERS] =
-                std::array::from_fn(|l| round < ROUNDS[l] && covered(here, l) > 0.0);
+            let shown: [bool; LAYERS] = std::array::from_fn(|l| covered(here, l) > 0.0);
             if shown == [false; LAYERS] {
                 return *own;
             }

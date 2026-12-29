@@ -867,6 +867,29 @@ mod tests {
     }
 
     #[test]
+    fn denoising_smooths_shadows_on_the_floor() {
+        let ball = sphere(Vec3::ZERO, 0.5, Surface::default());
+        let stage = stage(&[ball], true, 96);
+        let develop = |film: Film, denoised: bool| {
+            let mut pixels = film.develop();
+            if denoised {
+                denoise::denoise(&mut pixels, 96);
+            }
+            pixels
+        };
+        let truth = develop(stage.expose(1000..3048), false);
+        let error = |denoised| {
+            let pixels = develop(stage.expose(0..8), denoised);
+            let floor = pixels.iter().zip(&truth).filter(|(_, t)| t.floor > 0.99);
+            floor
+                .map(|(p, t)| (p.shade.y - t.shade.y).powi(2))
+                .sum::<f32>()
+        };
+        let (grainy, smooth) = (error(false), error(true));
+        assert!(smooth < grainy * 0.06, "{smooth} {grainy}");
+    }
+
+    #[test]
     fn denoising_improves_edges_and_does_no_harm_with_many_samples() {
         let ball = |x: f32, y: f32| {
             let center = Vec3::new(x, y, (x * 7.0 + y * 3.0).sin() * 0.3);
