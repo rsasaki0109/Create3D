@@ -12,7 +12,7 @@ This repository is in **Beta (0.1.10-beta)**: open any project directory, export
 
 An agent has to look at its model again and again, so waiting for pictures adds up. On the same 4 CPU cores,
 Create3D goes from start to a finished picture **more than twice as fast as Blender's Cycles**, with 64 light paths
-per pixel each. Blender has the better denoiser, and with a GPU, which Create3D cannot use for this, Cycles is far
+per pixel each, and the picture has less noise left. With a GPU, which Create3D cannot use for this, Cycles is far
 faster. [All measurements, and how to repeat them](docs/render-comparison.md).
 
 ## Architecture

@@ -372,6 +372,8 @@ pub(crate) struct Developed {
     pub noise: [f32; 3],
     pub base: Vec3,
     pub normal: Vec3,
+    /// The average normal, which gets shorter where surfaces meet or bend.
+    pub mixed: Vec3,
     pub depth: f32,
     pub tint: Vec3,
     pub glow: Vec3,
@@ -410,6 +412,7 @@ impl Film {
                     ],
                     base: vec(15) * per_object,
                     normal: vec(18).normalize_or_zero(),
+                    mixed: vec(18) / hits.max(1.0),
                     depth: v[21] / hits.max(1.0),
                     tint: vec(22) * per_object,
                     glow: vec(25) * per_object,
@@ -861,5 +864,55 @@ mod tests {
         };
         let (grainy, smooth) = (error(false), error(true));
         assert!(smooth < grainy * 0.5, "{smooth} {grainy}");
+    }
+
+    #[test]
+    fn denoising_smooths_shadows_on_the_floor() {
+        let ball = sphere(Vec3::ZERO, 0.5, Surface::default());
+        let stage = stage(&[ball], true, 96);
+        let develop = |film: Film, denoised: bool| {
+            let mut pixels = film.develop();
+            if denoised {
+                denoise::denoise(&mut pixels, 96);
+            }
+            pixels
+        };
+        let truth = develop(stage.expose(1000..3048), false);
+        let error = |denoised| {
+            let pixels = develop(stage.expose(0..8), denoised);
+            let floor = pixels.iter().zip(&truth).filter(|(_, t)| t.floor > 0.99);
+            floor
+                .map(|(p, t)| (p.shade.y - t.shade.y).powi(2))
+                .sum::<f32>()
+        };
+        let (grainy, smooth) = (error(false), error(true));
+        assert!(smooth < grainy * 0.06, "{smooth} {grainy}");
+    }
+
+    #[test]
+    fn denoising_improves_edges_and_does_no_harm_with_many_samples() {
+        let ball = |x: f32, y: f32| {
+            let center = Vec3::new(x, y, (x * 7.0 + y * 3.0).sin() * 0.3);
+            sphere(center, 0.3, Surface::default())
+        };
+        let scene: Vec<_> = (0..25)
+            .map(|i| ball((i % 5) as f32 * 0.5, (i / 5) as f32 * 0.5))
+            .collect();
+        let stage = stage(&scene, false, 96);
+        let film = stage.expose(1000..3048);
+        let (truth, shown) = (stage.light(&film, false), film.develop());
+        for (samples, most) in [(16, 0.5), (128, 0.9)] {
+            let film = stage.expose(0..samples);
+            let error = |denoised| {
+                let light = stage.light(&film, denoised);
+                let edges = (0..light.len())
+                    .filter(|&i| shown[i].object > 0.99 && shown[i].mixed.length() < 0.99);
+                edges
+                    .map(|i| (light[i][1] - truth[i][1]).powi(2))
+                    .sum::<f32>()
+            };
+            let (grainy, smooth) = (error(false), error(true));
+            assert!(smooth < grainy * most, "{samples}: {smooth} {grainy}");
+        }
     }
 }
