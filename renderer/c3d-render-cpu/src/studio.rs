@@ -504,8 +504,18 @@ impl Stage {
 
     /// Turn a film into a picture.
     pub fn develop(&self, film: &Film) -> RgbImage {
+        self.print(film, false)
+    }
+
+    /// Like [`Stage::develop`], but sooner and with coarser edges and shadows, to show
+    /// while more light is collected.
+    pub fn preview(&self, film: &Film) -> RgbImage {
+        self.print(film, true)
+    }
+
+    fn print(&self, film: &Film, quick: bool) -> RgbImage {
         let mut pixels = film.develop();
-        denoise::denoise(&mut pixels, self.size as usize);
+        denoise::denoise(&mut pixels, self.size as usize, quick);
         let rows = (0..self.size).map(|y| background(y as f32 / self.size as f32));
         let rows: Vec<_> = rows
             .map(|c| Vec3::from(c.to_array().map(srgb_to_linear)))
@@ -526,7 +536,7 @@ impl Stage {
     pub fn light(&self, film: &Film, denoised: bool) -> Vec<[f32; 4]> {
         let mut pixels = film.develop();
         if denoised {
-            denoise::denoise(&mut pixels, self.size as usize);
+            denoise::denoise(&mut pixels, self.size as usize, false);
         }
         let light = pixels.iter().map(|p| {
             let c = p.light();
@@ -873,7 +883,7 @@ mod tests {
         let develop = |film: Film, denoised: bool| {
             let mut pixels = film.develop();
             if denoised {
-                denoise::denoise(&mut pixels, 96);
+                denoise::denoise(&mut pixels, 96, false);
             }
             pixels
         };

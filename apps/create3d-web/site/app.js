@@ -119,7 +119,7 @@ async function expose(of) {
       if (paths < due && paths < LIGHT_PATHS) continue;
       while (due <= paths) due *= 2;
       await adding;
-      const { output } = await lead.ask({ do: "develop" });
+      const { output } = await lead.ask({ do: "develop", quick: paths < LIGHT_PATHS });
       if (!current()) return;
       show(output);
       const seconds = ((performance.now() - start) / 1000).toFixed(1);

@@ -25,8 +25,11 @@ enum Request {
     Expose { from: u32, to: u32 },
     /// Add film values, exposed here or elsewhere, to the picture.
     Add,
-    /// Outputs the picture so far as RGBA pixels.
-    Develop,
+    /// Outputs the picture so far as RGBA pixels. `quick` is for pictures on the way.
+    Develop {
+        #[serde(default)]
+        quick: bool,
+    },
     /// Outputs the project as a file.
     Export { format: Format },
 }
@@ -145,10 +148,15 @@ impl Session {
                 }
                 Ok((Value::Null, Vec::new()))
             }
-            Request::Develop => {
+            Request::Develop { quick } => {
                 let picture = self.picture()?;
                 let film = picture.film.as_ref().ok_or("nothing exposed yet")?;
-                Ok((Value::Null, rgba(picture.stage.develop(film).as_raw())))
+                let image = if quick {
+                    picture.stage.preview(film)
+                } else {
+                    picture.stage.develop(film)
+                };
+                Ok((Value::Null, rgba(image.as_raw())))
             }
             Request::Export { format } => self.export(&format),
         }

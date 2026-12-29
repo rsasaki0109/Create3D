@@ -35,8 +35,11 @@ for (const file of readdirSync(recipes)) {
     helper.call({ do: "expose", from: 1, to: 2 }),
   ];
   for (const { output } of light) timed("add", () => builder.call({ do: "add" }, output));
+  const quick = timed("preview", () => builder.call({ do: "develop", quick: true })).output;
   const picture = timed("develop", () => builder.call({ do: "develop" })).output;
   assert.equal(picture.length, draft.length);
+  assert.equal(quick.length, picture.length);
+  assert.notDeepEqual(quick, picture);
   const glb = builder.call({ do: "export", format: "glb" }).output;
   assert.equal(new TextDecoder().decode(glb.subarray(0, 4)), "glTF");
   const usda = builder.call({ do: "export", format: "usda" }).output;
