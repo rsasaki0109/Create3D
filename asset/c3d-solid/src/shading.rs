@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use c3d_asset_mesh::MeshAssetData;
+use c3d_core::parallel::parallel_map;
 
-use crate::mesher::parallel_map;
 use crate::{Indexed, Shape, Texture, Vec3};
 
 /// Faces meeting at more than this angle get separate normals.

@@ -1,21 +1,57 @@
-// Runs the WebAssembly module on its own thread. It sees the files of one folder as "/".
+// Runs the modeler, a WebAssembly module, on threads of its own: one that answers, and
+// helpers that it shares its work with. All of them use the same memory.
 
-import { readFileSync } from "node:fs";
-import { parentPort, workerData } from "node:worker_threads";
-import { Wasi } from "./wasi.js";
+import { readFile } from "node:fs/promises";
+import { availableParallelism } from "node:os";
+import { Worker } from "node:worker_threads";
+import { STATE_SIZE } from "./thread.js";
 
-const wasi = new Wasi(workerData.folder);
-const { instance } = await WebAssembly.instantiate(readFileSync(new URL("create3d-mcp.wasm", import.meta.url)),
-  { wasi_snapshot_preview1: wasi.imports });
-const { memory, c3d_message, c3d_reply, c3d_answer } = instance.exports;
-wasi.memory = memory;
+const MOST_THREADS = 16;
+/** In pages of 64 KiB. The module declares the same sizes, see build.sh. */
+const MEMORY = { initial: 256, maximum: 65536, shared: true };
 
-/** Answers with JSON text, or with "" if there is nothing to answer. */
-parentPort.on("message", (text) => {
-  const bytes = new TextEncoder().encode(text);
-  const at = c3d_message(bytes.length);
-  // Memory may move whenever Rust runs, so look it up again each time.
-  new Uint8Array(memory.buffer, at, bytes.length).set(bytes);
-  const length = c3d_reply();
-  parentPort.postMessage(new TextDecoder().decode(new Uint8Array(memory.buffer, c3d_answer(), length)));
-});
+export class Engine {
+  #folder;
+  #module;
+  #threads = [];
+  /** The question being worked on. */
+  #waiting = null;
+
+  constructor(folder) { this.#folder = folder; }
+
+  /** Asks one question at a time, in JSON. Gives the answer, or "" if there is none. */
+  async ask(line) {
+    this.#module ??= await WebAssembly.compile(await readFile(new URL("create3d-mcp.wasm", import.meta.url)));
+    if (!this.#threads.length) this.#start();
+    return new Promise((resolve, reject) => {
+      this.#waiting = { resolve, reject };
+      this.#threads[0].postMessage(line);
+    });
+  }
+
+  #start() {
+    const count = Math.min(availableParallelism(), MOST_THREADS);
+    const shared = {
+      folder: this.#folder, module: this.#module, memory: new WebAssembly.Memory(MEMORY),
+      state: new Int32Array(new SharedArrayBuffer(4 * STATE_SIZE * count)),
+    };
+    const threads = this.#threads = Array.from({ length: count }, (_, number) =>
+      new Worker(new URL("thread.js", import.meta.url), { workerData: { ...shared, number } }));
+    threads[0].on("message", (text) => {
+      this.#waiting?.resolve(text);
+      this.#waiting = null;
+    });
+    // When one thread breaks down, the others would wait for it forever.
+    const stop = (error) => {
+      if (this.#threads !== threads) return;
+      this.#threads = [];
+      for (const thread of threads) thread.terminate();
+      this.#waiting?.reject(error);
+      this.#waiting = null;
+    };
+    for (const thread of threads) {
+      thread.on("error", stop);
+      thread.on("exit", () => stop(new Error("it ended")));
+    }
+  }
+}

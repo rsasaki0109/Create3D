@@ -13,8 +13,8 @@
 //! normal and depth as well as in its light, so it comes out right, too.
 
 use c3d_core::math::Vec3;
+use c3d_core::parallel::parallel_map;
 
-use crate::in_parallel;
 use crate::studio::{luminance, Developed};
 
 const ROUNDS: usize = 3;
@@ -140,7 +140,7 @@ fn fit(
     size: usize,
 ) -> Vec<Layers> {
     let rows: Vec<usize> = (0..size).collect();
-    let rows = in_parallel(&rows, |&y| {
+    let rows = parallel_map(&rows, |&y| {
         let row = (0..size).map(|x| {
             let i = y * size + x;
             let here = &pixels[i];
@@ -243,7 +243,7 @@ fn smooth(
     step: usize,
 ) -> Vec<Layers> {
     let rows: Vec<usize> = (0..size).collect();
-    let rows = in_parallel(&rows, |y| {
+    let rows = parallel_map(&rows, |y| {
         let row = (0..size).map(|x| {
             let i = y * size + x;
             let (here, own) = (&pixels[i], &light[i]);

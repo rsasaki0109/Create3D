@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use c3d_solid::parallel_map;
+use c3d_core::parallel::parallel_map;
 use color_quant::NeuQuant;
 use image::RgbImage;
 

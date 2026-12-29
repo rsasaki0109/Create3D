@@ -9,6 +9,7 @@ pub mod error;
 pub mod id;
 pub mod logging;
 pub mod math;
+pub mod parallel;
 pub mod version;
 
 pub use error::{C3dError, C3dResult};

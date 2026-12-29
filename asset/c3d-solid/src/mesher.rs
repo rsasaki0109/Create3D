@@ -5,6 +5,9 @@
 //! edge crossings so that sharp edges and corners land where they belong.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
+
+use c3d_core::parallel::parallel_map;
 
 use crate::{Indexed, Shape, Vec3};
 
@@ -164,39 +167,26 @@ impl Grid<'_> {
     /// Mark inside nodes, skipping blocks proven to be uniform by the distance bound.
     fn classify(&mut self) {
         let mut inside = std::mem::take(&mut self.inside);
-        let threads = threads();
-        // More slabs than threads would need a queue; interleaving balances well enough.
         let depth = 8;
         let slab = self.dims[0] * self.dims[1] * depth;
-        let mut work: Vec<Vec<(usize, &mut [bool])>> = (0..threads).map(|_| Vec::new()).collect();
-        for (i, chunk) in inside.chunks_mut(slab).enumerate() {
-            work[i % threads].push((i * depth, chunk));
-        }
+        let slabs: Vec<_> = inside.chunks_mut(slab).map(Mutex::new).collect();
+        let slabs: Vec<_> = slabs.iter().enumerate().collect();
         let grid = &*self;
-        let run = |jobs: Vec<(usize, &mut [bool])>| {
-            for (z0, chunk) in jobs {
-                let layers = chunk.len() / (grid.dims[0] * grid.dims[1]);
-                for y in (0..grid.dims[1]).step_by(depth) {
-                    for x in (0..grid.dims[0]).step_by(depth) {
-                        let high = [
-                            (x + depth).min(grid.dims[0]),
-                            (y + depth).min(grid.dims[1]),
-                            z0 + layers,
-                        ];
-                        grid.classify_block([x, y, z0], high, z0, chunk);
-                    }
+        parallel_map(&slabs, |(i, chunk)| {
+            let mut chunk = chunk.lock().expect("each slab is used once");
+            let z0 = i * depth;
+            let layers = chunk.len() / (grid.dims[0] * grid.dims[1]);
+            for y in (0..grid.dims[1]).step_by(depth) {
+                for x in (0..grid.dims[0]).step_by(depth) {
+                    let high = [
+                        (x + depth).min(grid.dims[0]),
+                        (y + depth).min(grid.dims[1]),
+                        z0 + layers,
+                    ];
+                    grid.classify_block([x, y, z0], high, z0, &mut chunk);
                 }
             }
-        };
-        if threads == 1 {
-            work.into_iter().for_each(run);
-        } else {
-            std::thread::scope(|scope| {
-                for jobs in work {
-                    scope.spawn(move || run(jobs));
-                }
-            });
-        }
+        });
         self.inside = inside;
     }
 
@@ -505,33 +495,6 @@ fn fan(mesh: &mut Indexed, ring: &[u32]) {
         mesh.triangles
             .push([id, ring[i], ring[(i + 1) % ring.len()]]);
     }
-}
-
-/// How many threads to use. In browsers there is only one, and starting more fails.
-fn threads() -> usize {
-    if cfg!(target_family = "wasm") {
-        return 1;
-    }
-    std::thread::available_parallelism().map_or(1, |n| n.get().min(16))
-}
-
-/// Order-preserving map over scoped threads.
-pub fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = threads();
-    if threads == 1 {
-        return items.iter().map(f).collect();
-    }
-    let chunk = items.len().div_ceil(threads).max(1);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = items
-            .chunks(chunk)
-            .map(|part| scope.spawn(|| part.iter().map(&f).collect::<Vec<_>>()))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("meshing thread panicked"))
-            .collect()
-    })
 }
 
 /// Eigenvalues and unit eigenvectors of a symmetric 3x3 matrix (cyclic Jacobi).

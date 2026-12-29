@@ -16,7 +16,7 @@ per pixel each, and the picture has less noise left. With a GPU, which Create3D 
 faster. [All measurements, and how to repeat them](docs/render-comparison.md).
 
 This was measured with the command-line program built from this repository. The packages for Claude Desktop and
-Claude Code (`create3d.mcpb`, `create3d-mcp.tgz`) use a single core so far and take about four times as long.
+Claude Code (`create3d.mcpb`, `create3d-mcp.tgz`) take up to a sixth longer. The web page is slower.
 
 ## Architecture
 
@@ -78,7 +78,7 @@ spending limit.
 To build the page into `target/web` (needs Node.js):
 
 ```bash
-rustup target add wasm32-wasip1
+rustup target add wasm32-wasip1 wasm32-wasip1-threads
 apps/create3d-web/build.sh
 python3 -m http.server -d target/web
 ```

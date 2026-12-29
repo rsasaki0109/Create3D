@@ -13,18 +13,19 @@ mod decimate;
 mod expr;
 mod field;
 mod mesher;
+mod polygon;
 mod recipe;
 mod shading;
 mod shape;
 
 use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;
+use c3d_core::parallel::parallel_map;
 use serde::Serialize;
 use thiserror::Error;
 
 pub use analyze::{analyze_mesh, MeshReport};
 pub use field::MeshField;
-pub use mesher::parallel_map;
 pub use recipe::{
     Joint, JointKind, Part, Recipe, Surface, Texture, TextureSource, DEFAULT_RESOLUTION,
     MAX_RESOLUTION, MIN_RESOLUTION,
@@ -98,7 +99,7 @@ pub struct BuiltModel {
 pub fn build_recipe(recipe: &Recipe, meshes: &MeshSource<'_>) -> Result<BuiltModel, SolidError> {
     let parts = recipe.parts(meshes)?;
     let animations = recipe.animations(&parts)?;
-    let parts = mesher::parallel_map(&parts, build_part)
+    let parts = parallel_map(&parts, build_part)
         .into_iter()
         .collect::<Result<_, _>>()?;
     Ok(BuiltModel { parts, animations })
@@ -111,19 +112,13 @@ fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
     let indexed = decimate::decimate(solid.mesh, cell_size * 0.2);
     let report = analyze::analyze_indexed(&indexed);
 
-    let max_deviation = indexed
-        .triangles
-        .iter()
-        .map(|t| {
-            let centroid = t
-                .iter()
-                .map(|&i| indexed.positions[i as usize])
-                .sum::<Vec3>()
-                / 3.0;
-            centroid
-        })
-        .chain(indexed.positions.iter().copied())
-        .map(|p| part.shape.distance(p).abs())
+    let centers = indexed.triangles.iter().map(|t| {
+        let corners = t.iter().map(|&i| indexed.positions[i as usize]);
+        corners.sum::<Vec3>() / 3.0
+    });
+    let points: Vec<Vec3> = centers.chain(indexed.positions.iter().copied()).collect();
+    let max_deviation = parallel_map(&points, |p| part.shape.distance(*p).abs())
+        .into_iter()
         .fold(0.0, f64::max);
 
     let mut warnings = Vec::new();

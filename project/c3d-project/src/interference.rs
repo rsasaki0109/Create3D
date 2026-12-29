@@ -3,10 +3,11 @@
 use c3d_animation::{Clip, Interpolation, Track};
 use c3d_asset_mesh::MeshAssetData;
 use c3d_core::math::{DMat4, DVec3, Mat4};
+use c3d_core::parallel::parallel_map;
 use c3d_core::EntityId;
 use c3d_scene_doc::SceneDoc;
 use c3d_scene_schema::{RobotJoint, RobotJointType};
-use c3d_solid::{parallel_map, MeshField};
+use c3d_solid::MeshField;
 use serde::Serialize;
 
 use crate::animation::moving_joint;
