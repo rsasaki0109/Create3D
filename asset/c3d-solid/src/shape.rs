@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::polygon::Polygon;
+use crate::tube::Tube;
 use crate::{MeshField, SolidError, Vec3};
 
 /// Finds an imported mesh by name; the error explains what is available.
@@ -50,6 +51,7 @@ enum Op {
         to: Vec3,
         radius: f64,
     },
+    Tube(Tube),
     Extrude {
         outline: Polygon,
         half: f64,
@@ -117,6 +119,15 @@ enum RawOp {
         to: [f64; 3],
         radius: f64,
     },
+    Tube {
+        points: Vec<[f64; 3]>,
+        radius: Radius,
+        #[serde(default = "yes")]
+        curved: bool,
+        wall: Option<f64>,
+        #[serde(default)]
+        ends: Ends,
+    },
     Extrude {
         points: Vec<[f64; 2]>,
         height: f64,
@@ -176,6 +187,26 @@ enum Axis {
     #[default]
     Y,
     Z,
+}
+
+/// One radius for all of a tube, or one for each of its points.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Radius {
+    Same(f64),
+    Each(Vec<f64>),
+}
+
+#[derive(Deserialize, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Ends {
+    Round,
+    #[default]
+    Flat,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn full_turn() -> f64 {
@@ -252,6 +283,7 @@ impl Shape {
             Op::Torus { tube, .. } => tube * 2.0,
             Op::Capsule { radius, .. } => radius * 2.0,
             Op::Extrude { half, .. } => half * 2.0,
+            Op::Tube(tube) => tube.smallest_feature(),
             // Lost mesh detail is measured after the build instead.
             Op::Revolve { .. } | Op::Mesh { .. } => f64::INFINITY,
             Op::Union { children, .. }
@@ -319,6 +351,7 @@ impl Shape {
                 to: flip(*to),
                 radius: *radius,
             },
+            Op::Tube(tube) => Op::Tube(tube.map(flip)),
             Op::Extrude { outline, half } => Op::Extrude {
                 outline: outline.map(|p| {
                     let f = flip(Vec3::new(p.x, p.y, 0.0));
@@ -393,6 +426,7 @@ impl Op {
                 let t = ((p - *from).dot(axis) / axis.length_squared()).clamp(0.0, 1.0);
                 (p - *from - axis * t).length() - radius
             }
+            Op::Tube(tube) => tube.distance(p),
             Op::Extrude { outline, half } => {
                 let q = DVec2::new(
                     outline.distance(DVec2::new(p.x, p.y), false),
@@ -448,6 +482,7 @@ impl Op {
                 from.min(*to) - Vec3::splat(*radius),
                 from.max(*to) + Vec3::splat(*radius),
             ),
+            Op::Tube(tube) => tube.bounds(),
             Op::Extrude { outline, half } => {
                 let (lo, hi) = polygon(outline);
                 (lo.extend(-half), hi.extend(*half))
@@ -650,6 +685,49 @@ fn parse(
                 to: to.into(),
                 radius,
             }
+        }
+        RawOp::Tube {
+            points,
+            radius,
+            curved,
+            wall,
+            ends,
+        } => {
+            spend(context, points.len(), path)?;
+            let points: Vec<Vec3> = points.into_iter().map(Vec3::from).collect();
+            if points.len() < 2 {
+                return Err(fail("`points` needs at least 2 points".into()));
+            }
+            if let Some(i) = points.windows(2).position(|w| w[0] == w[1]) {
+                return Err(fail(format!("`points` {i} and {} are equal", i + 1)));
+            }
+            let radii = match radius {
+                Radius::Same(radius) => vec![radius; points.len()],
+                Radius::Each(radii) => radii,
+            };
+            if radii.len() != points.len() {
+                return Err(fail(format!(
+                    "`radius` must be one number or one for each of the {} points, got {}",
+                    points.len(),
+                    radii.len()
+                )));
+            }
+            let thinnest = radii.iter().copied().fold(f64::INFINITY, f64::min);
+            positive(&[("radius", thinnest)])?;
+            if let Some(wall) = wall {
+                positive(&[("wall", wall)])?;
+                if wall >= thinnest {
+                    return Err(fail(format!(
+                        "`wall` must be less than the smallest radius {thinnest}, got {wall}"
+                    )));
+                }
+                if ends == Ends::Round {
+                    return Err(fail(
+                        "a tube with a `wall` is open and has flat ends".into(),
+                    ));
+                }
+            }
+            Op::Tube(Tube::new(&points, &radii, curved, wall, ends == Ends::Flat))
         }
         RawOp::Extrude { points, height } => {
             positive(&[("height", height)])?;

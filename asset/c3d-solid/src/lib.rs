@@ -17,6 +17,7 @@ mod polygon;
 mod recipe;
 mod shading;
 mod shape;
+mod tube;
 
 use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;

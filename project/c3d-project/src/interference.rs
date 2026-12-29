@@ -130,12 +130,12 @@ pub struct Overlap {
 }
 
 /// A mesh in the world coordinates of the rest pose.
-struct Body {
-    entity: EntityId,
-    name: String,
+pub(crate) struct Body {
+    pub(crate) entity: EntityId,
+    pub(crate) name: String,
     rest: DMat4,
-    field: MeshField,
-    points: Vec<DVec3>,
+    pub(crate) field: MeshField,
+    pub(crate) points: Vec<DVec3>,
 }
 
 /// Deepest new penetration of a pair at one moment.
@@ -290,7 +290,7 @@ impl Project {
         Ok(scene)
     }
 
-    fn bodies(&self, rest: &SceneDoc) -> ProjectResult<(Vec<Body>, Vec<String>)> {
+    pub(crate) fn bodies(&self, rest: &SceneDoc) -> ProjectResult<(Vec<Body>, Vec<String>)> {
         let mut meshes = Vec::new();
         for entity in rest.entities() {
             let Some(mesh_ref) = &entity.mesh_ref else {
@@ -439,7 +439,7 @@ impl Project {
 }
 
 /// Motion of each body since the rest pose.
-fn motions(bodies: &[Body], scene: &SceneDoc) -> Vec<DMat4> {
+pub(crate) fn motions(bodies: &[Body], scene: &SceneDoc) -> Vec<DMat4> {
     let motion = |body: &Body| {
         let world: Mat4 = world_matrix(scene, body.entity);
         world.as_dmat4() * body.rest.inverse()
@@ -583,7 +583,7 @@ fn deepest(hits: &[Hit]) -> usize {
 }
 
 /// Steps to check a clip in, and the largest turn between two of them.
-fn steps(scene: &SceneDoc, clip: &Clip) -> (usize, f64) {
+pub(crate) fn steps(scene: &SceneDoc, clip: &Clip) -> (usize, f64) {
     let frames = (clip.duration * 30.0).ceil().max(24.0);
     let fine = clip.duration / (frames * 4.0);
     let fastest = clip

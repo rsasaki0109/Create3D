@@ -51,6 +51,7 @@ Neither version makes network connections of its own. The agent sees the picture
 | `scene_list`, `entity_transform`, `entity_delete` | Arrange the scene |
 | `render` | Look from any angle, zoom in with `focus`, or see an animation at several times |
 | `check_motion` | Find parts that collide when joints move, and how far each joint can go |
+| `measure` | Smallest gap between parts, also during an animation; thinnest wall; material along a line; how much a vessel holds |
 | `animation_set` | Animate joints that did not come from a recipe, such as a URDF robot's |
 | `mesh_import` | Bring in GLB/glTF, STL, or Collada (or a scene entity) to cut, join, or hollow in recipes |
 | `image_import` | Make a PNG or JPEG usable as a part's texture |

@@ -684,3 +684,70 @@ fn broken_mechanisms_are_explained() {
         "{message}"
     );
 }
+
+#[test]
+fn flat_faces_stay_flat_beside_a_small_chamfer() {
+    let shaft = json!({ "op": "revolve", "rotate": [90, 0, 0], "points":
+        [[0, -0.012], [0.004, -0.012], [0.004, 0.0074], [0.0034, 0.008], [0, 0.008]] });
+    let mesh = build_at(shaft, 160).mesh;
+    let ends = mesh.indices.iter().map(|i| *i as usize).collect::<Vec<_>>();
+    let mut area = 0.0;
+    for t in ends.chunks_exact(3) {
+        let [a, b, c] = [t[0], t[1], t[2]].map(|i| Vec3::from(mesh.positions[i].map(f64::from)));
+        let size = (b - a).cross(c - a);
+        let facing = size.normalize_or_zero();
+        let bent = |i: &usize| Vec3::from(mesh.normals[*i].map(f64::from)).dot(facing) < 0.999;
+        if facing.z.abs() > 0.99999 && t.iter().any(bent) {
+            area += size.length() * 0.5;
+        }
+    }
+    // Of 87 square millimeters.
+    assert!(area < 1e-7, "{area}");
+}
+
+#[test]
+fn tubes_follow_their_points() {
+    use std::f64::consts::PI;
+    let tube = |more: Value| {
+        let mut tube = json!({ "op": "tube", "points": [[0, 0, 0], [0, 1, 0]], "radius": 0.2 });
+        for (key, value) in more.as_object().expect("fields") {
+            tube[key] = value.clone();
+        }
+        tube
+    };
+    let volume = |shape: Value| build_at(shape, 96).report.mesh.volume;
+    close(volume(tube(json!({}))), PI * 0.04, 0.01);
+    let round = PI * 0.04 + 4.0 / 3.0 * PI * 0.008;
+    close(volume(tube(json!({ "ends": "round" }))), round, 0.01);
+    let pipe = PI * (0.04 - 0.0256);
+    close(volume(tube(json!({ "wall": 0.04 }))), pipe, 0.01);
+    let cone = PI / 3.0 * (0.04 + 0.02 + 0.01);
+    close(volume(tube(json!({ "radius": [0.2, 0.1] }))), cone, 0.01);
+    // Seven points on a half circle: length close to that of the arc, and no kinks.
+    let arc: Vec<[f64; 3]> = (0..7)
+        .map(|i| (f64::from(i) * PI / 6.0).sin_cos())
+        .map(|(sin, cos)| [cos, sin, 0.0])
+        .collect();
+    let bent = json!({ "op": "tube", "points": arc, "radius": 0.1 });
+    let bent_volume = volume(bent.clone());
+    close(bent_volume, PI * PI * 0.01, 0.015);
+    let turned = json!({ "op": "difference", "children": [
+        { "op": "mirror", "axis": "x", "child": { "op": "union", "at": [2, 0, 0], "rotate": [0, 40, 0], "children": [bent] } },
+        { "op": "box", "size": [4, 9, 9], "at": [-2, 0, 0] }] });
+    close(volume(turned), bent_volume, 0.02);
+
+    let explain = |more: Value| {
+        error(json!({ "name": "t", "parts": [{ "name": "t", "shape": tube(more) }] }))
+    };
+    for (more, expected) in [
+        (json!({ "points": [[0, 0, 0]] }), "at least 2"),
+        (json!({ "points": [[0, 0, 0], [0, 0, 0]] }), "equal"),
+        (json!({ "radius": [1] }), "one for each of the 2 points"),
+        (json!({ "radius": [1, 0] }), "radius"),
+        (json!({ "wall": 0.3 }), "smallest radius"),
+        (json!({ "wall": 0.1, "ends": "round" }), "flat ends"),
+    ] {
+        let message = explain(more);
+        assert!(message.contains(expected), "{message}");
+    }
+}
