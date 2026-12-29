@@ -200,7 +200,7 @@ pub fn definitions() -> Value {
                     "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
                     "description": "Pairs of part names. Returns `gap`, 0 with `overlap` as the depth if they overlap, and the closest points" },
                 "animation": { "type": "string",
-                    "description": "For `gaps`: find the smallest gap at any time, and when" },
+                    "description": "For `gaps`: find the smallest gap at any time, and when. `largest_gap` is how far apart they get" },
                 "thickness": { "type": "array", "items": {
                     "type": "object", "required": ["part"], "additionalProperties": false,
                     "properties": { "part": { "type": "string" },

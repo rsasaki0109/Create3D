@@ -35,6 +35,9 @@ pub struct GapReport {
     /// When they are closest, in seconds, for an animation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<f64>,
+    /// The gap at the moment when it is largest, for an animation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub largest_gap: Option<f64>,
 }
 
 /// Thickness of the walls of a part.
@@ -157,7 +160,7 @@ impl Measure<'_> {
                 .min_by(|i, j| found[*i].gap.total_cmp(&found[*j].gap))
                 .unwrap_or(0)
         };
-        let (found, time) = if let Some(clip) = clip {
+        let (found, time, largest) = if let Some(clip) = clip {
             let steps = steps(self.project.scene(), clip).0;
             let step = clip.duration / steps as f64;
             let times: Vec<f64> = (0..=steps).map(|i| step * i as f64).collect();
@@ -169,9 +172,13 @@ impl Measure<'_> {
                 .collect();
             let fine = at(&times, clip)?;
             let best = least(&fine);
-            (fine[best], Some(times[best]))
+            let all = coarse
+                .iter()
+                .chain(&fine)
+                .map(|closest| closest.gap.max(0.0));
+            (fine[best], Some(times[best]), all.reduce(f64::max))
         } else {
-            (closest(a, b, DMat4::IDENTITY, DMat4::IDENTITY), None)
+            (closest(a, b, DMat4::IDENTITY, DMat4::IDENTITY), None, None)
         };
         Ok(GapReport {
             parts: [a.name.clone(), b.name.clone()],
@@ -179,6 +186,7 @@ impl Measure<'_> {
             overlap: (found.gap < 0.0).then_some(-found.gap),
             at: found.at.map(|p| p.to_array()),
             time,
+            largest_gap: largest,
         })
     }
 
@@ -637,6 +645,7 @@ mod tests {
         let moving = measure.gap(["b", "a"], clip.as_ref()).expect("gap");
         near(moving.gap, 0.3 - diagonal, 1e-4);
         near(moving.time.expect("time"), 0.4, 0.01);
+        near(moving.largest_gap.expect("largest"), 1.0 - diagonal, 1e-4);
         assert!(moving.overlap.is_none());
         let message = measure.gap(["a", "c"], None).expect_err("name").to_string();
         assert!(message.contains("no part `c`"), "{message}");

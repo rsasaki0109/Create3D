@@ -7,8 +7,6 @@ use crate::{Indexed, Shape, Texture, Vec3};
 
 /// Faces meeting at more than this angle get separate normals.
 const CREASE_COS: f64 = 0.85;
-/// Normals this far, 20 degrees, from those of a flat face are clearly visible.
-const MISSHADED_COS: f64 = 0.94;
 /// Faces are flat when the exact normal is within 0.1 degrees of their own.
 const FLAT_COS: f64 = 1.0 - 1.5e-6;
 
@@ -73,25 +71,6 @@ pub fn render_mesh(
         }
     }
     out
-}
-
-/// Share of the surface that looks bent though it is flat, as normals from beside it reach in.
-pub fn misshaded(mesh: &MeshAssetData, shape: &Shape, cell: f64) -> f64 {
-    let point = |i: u32| Vec3::from(mesh.positions[i as usize].map(f64::from));
-    let normal = |i: u32| Vec3::from(mesh.normals[i as usize].map(f64::from));
-    let triangles: Vec<&[u32]> = mesh.indices.chunks_exact(3).collect();
-    let areas = parallel_map(&triangles, |t| {
-        let [a, b, c] = [t[0], t[1], t[2]].map(point);
-        let area = (b - a).cross(c - a);
-        let facing = area.normalize_or_zero();
-        let bent = t.iter().any(|i| normal(*i).dot(facing) < MISSHADED_COS)
-            && shape.normal((a + b + c) / 3.0, cell * 1e-3).dot(facing) > 0.999;
-        (area.length(), if bent { area.length() } else { 0.0 })
-    });
-    let (all, bent) = areas
-        .into_iter()
-        .fold((0.0, 0.0), |sum, area| (sum.0 + area.0, sum.1 + area.1));
-    bent / all
 }
 
 /// A (face, slot) reference to one triangle corner.
