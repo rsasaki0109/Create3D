@@ -195,11 +195,13 @@ impl Grid<'_> {
     fn classify_block(&self, low: [usize; 3], high: [usize; 3], z0: usize, out: &mut [bool]) {
         let last = [high[0] - 1, high[1] - 1, high[2] - 1];
         let (a, b) = (self.point(low), self.point(last));
-        let d = self.shape.distance((a + b) * 0.5);
+        let center = (a + b) * 0.5;
         let extent = [high[0] - low[0], high[1] - low[1], high[2] - low[2]];
-        let uniform = d.abs() > (b - a).length() * 0.5 * (1.0 + 1e-9);
-        if uniform || extent == [1, 1, 1] {
-            if d < 0.0 {
+        let radius = (b - a).length() * 0.5 * (1.0 + 1e-9);
+        let (least, most) = self.shape.range(center);
+        let single = extent == [1, 1, 1];
+        if least > radius || most < -radius || single {
+            if most < -radius || single && self.shape.distance(center) < 0.0 {
                 for z in low[2]..high[2] {
                     for y in low[1]..high[1] {
                         let row = self.dims[0] * (y + self.dims[1] * (z - z0));

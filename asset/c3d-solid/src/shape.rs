@@ -4,7 +4,9 @@ use c3d_core::math::{DQuat, DVec2};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::outline::{trace, OutlinePoint};
 use crate::polygon::Polygon;
+use crate::seam::Seam;
 use crate::tube::Tube;
 use crate::{MeshField, SolidError, Vec3};
 
@@ -17,8 +19,8 @@ const MAX_NODES: usize = 4096;
 
 /// A solid: an operation placed in its parent's space.
 ///
-/// Every operation keeps the field 1-Lipschitz (it never overestimates the
-/// distance to the surface), which lets the mesher skip empty space safely.
+/// Every operation also bounds the distance to the surface, see `range`. That lets the
+/// mesher skip empty space safely.
 #[derive(Debug, Clone)]
 pub struct Shape {
     at: Vec3,
@@ -61,15 +63,15 @@ enum Op {
     },
     Union {
         children: Vec<Shape>,
-        smooth: f64,
+        smooth: Blend,
     },
     Difference {
         children: Vec<Shape>,
-        smooth: f64,
+        smooth: Blend,
     },
     Intersect {
         children: Vec<Shape>,
-        smooth: f64,
+        smooth: Blend,
     },
     Shell {
         child: Box<Shape>,
@@ -84,6 +86,39 @@ enum Op {
         field: Arc<MeshField>,
         flip: Vec3,
     },
+}
+
+/// How neighbors in a list of children are joined.
+#[derive(Debug, Clone, Default)]
+struct Blend {
+    width: f64,
+    /// For each child but the first: where it crosses the ones before it. The blend stays
+    /// there. Without a crossing it is wherever they come close.
+    seams: Vec<Option<Seam>>,
+}
+
+impl Blend {
+    /// Smooth minimum of two values at `p`, the second one from child `index`.
+    fn min(&self, a: f64, b: f64, index: usize, p: Vec3) -> f64 {
+        if (a - b).abs() >= self.width {
+            return a.min(b);
+        }
+        let share = match &self.seams[index - 1] {
+            Some(seam) => seam.share(p, self.width),
+            None => 1.0,
+        };
+        smooth_min(a, b, self.width * share)
+    }
+
+    fn map(&self, change: impl Fn(Vec3) -> Vec3) -> Self {
+        let seams = self.seams.iter();
+        Self {
+            width: self.width,
+            seams: seams
+                .map(|seam| seam.as_ref().map(|seam| seam.map(&change)))
+                .collect(),
+        }
+    }
 }
 
 /// JSON form of an operation, after `at`, `rotate` and `scale` are taken off.
@@ -129,11 +164,11 @@ enum RawOp {
         ends: Ends,
     },
     Extrude {
-        points: Vec<[f64; 2]>,
+        points: Vec<OutlinePoint>,
         height: f64,
     },
     Revolve {
-        points: Vec<[f64; 2]>,
+        points: Vec<OutlinePoint>,
     },
     Union {
         children: Vec<Value>,
@@ -233,7 +268,8 @@ impl Shape {
         parse(value, path, 0, &mut context)
     }
 
-    /// Lower bound on the signed distance to the surface; negative inside.
+    /// Signed distance to the surface, or a value closer to 0; negative inside. Where
+    /// blends run out it can be somewhat too large; `range` never is.
     pub fn distance(&self, point: Vec3) -> f64 {
         let p = self.inverse_rotation * (point - self.at) / self.scale;
         self.op.distance(p) * self.scale
@@ -272,6 +308,14 @@ impl Shape {
             out = (out.0.min(p), out.1.max(p));
         }
         out
+    }
+
+    /// Lowest and highest value that `distance` could have here if blends ran out elsewhere.
+    /// Both are bounds: no surface is within the first outside, or the second inside.
+    pub(crate) fn range(&self, point: Vec3) -> (f64, f64) {
+        let p = self.inverse_rotation * (point - self.at) / self.scale;
+        let (low, high) = self.op.range(p);
+        (low * self.scale, high * self.scale)
     }
 
     /// Smallest declared dimension, used to warn about under-sampling.
@@ -364,15 +408,15 @@ impl Shape {
             },
             Op::Union { children, smooth } => Op::Union {
                 children: all(children),
-                smooth: *smooth,
+                smooth: smooth.map(flip),
             },
             Op::Difference { children, smooth } => Op::Difference {
                 children: all(children),
-                smooth: *smooth,
+                smooth: smooth.map(flip),
             },
             Op::Intersect { children, smooth } => Op::Intersect {
                 children: all(children),
-                smooth: *smooth,
+                smooth: smooth.map(flip),
             },
             Op::Shell { child, thickness } => Op::Shell {
                 child: Box::new(child.mirrored(axis)),
@@ -438,28 +482,39 @@ impl Op {
                 let q = DVec2::new(DVec2::new(p.x, p.z).length(), p.y);
                 outline.distance(q, true)
             }
-            Op::Union { children, smooth } => children
-                .iter()
-                .map(|c| c.distance(p))
-                .reduce(|a, b| smooth_min(a, b, *smooth))
-                .unwrap_or(f64::INFINITY),
-            Op::Intersect { children, smooth } => children
-                .iter()
-                .map(|c| c.distance(p))
-                .reduce(|a, b| -smooth_min(-a, -b, *smooth))
-                .unwrap_or(f64::INFINITY),
-            Op::Difference { children, smooth } => {
-                let base = children[0].distance(p);
-                children[1..]
-                    .iter()
-                    .fold(base, |a, c| -smooth_min(-a, c.distance(p), *smooth))
-            }
+            Op::Union { children, smooth } => joined(children, smooth, Join::Union, p),
+            Op::Intersect { children, smooth } => joined(children, smooth, Join::Intersect, p),
+            Op::Difference { children, smooth } => joined(children, smooth, Join::Difference, p),
             Op::Shell { child, thickness } => {
                 let d = child.distance(p);
                 d.max(-(d + thickness))
             }
             Op::Offset { child, distance } => child.distance(p) - distance,
             Op::Mesh { field, flip } => field.distance(p * *flip),
+        }
+    }
+
+    fn range(&self, p: Vec3) -> (f64, f64) {
+        match self {
+            Op::Union { children, smooth } => range_of(children, smooth.width, Join::Union, p),
+            Op::Intersect { children, smooth } => {
+                range_of(children, smooth.width, Join::Intersect, p)
+            }
+            Op::Difference { children, smooth } => {
+                range_of(children, smooth.width, Join::Difference, p)
+            }
+            Op::Shell { child, thickness } => {
+                let (low, high) = child.range(p);
+                (low.max(-(high + thickness)), high.max(-(low + thickness)))
+            }
+            Op::Offset { child, distance } => {
+                let (low, high) = child.range(p);
+                (low - distance, high - distance)
+            }
+            _ => {
+                let distance = self.distance(p);
+                (distance, distance)
+            }
         }
     }
 
@@ -503,7 +558,7 @@ impl Op {
                     },
                 );
                 // A smooth union bulges by at most smooth/4 per blend.
-                let grow = Vec3::splat(smooth * 0.25 * (children.len() - 1) as f64);
+                let grow = Vec3::splat(smooth.width * 0.25 * (children.len() - 1) as f64);
                 (lo - grow, hi + grow)
             }
             Op::Difference { children, .. } => children[0].bounds(),
@@ -527,6 +582,74 @@ impl Op {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Join {
+    Union,
+    Difference,
+    Intersect,
+}
+
+/// Distance to the first children taken together, as many as there are.
+fn joined(children: &[Shape], blend: &Blend, join: Join, p: Vec3) -> f64 {
+    let Some((first, others)) = children.split_first() else {
+        return f64::INFINITY;
+    };
+    let start = first.distance(p);
+    others.iter().enumerate().fold(start, |a, (i, child)| {
+        let b = child.distance(p);
+        match join {
+            Join::Union => blend.min(a, b, i + 1, p),
+            Join::Intersect => -blend.min(-a, -b, i + 1, p),
+            Join::Difference => -blend.min(-a, b, i + 1, p),
+        }
+    })
+}
+
+/// See `Shape::range`.
+fn range_of(children: &[Shape], width: f64, join: Join, p: Vec3) -> (f64, f64) {
+    let (first, others) = children.split_first().expect("at least one child");
+    let least = |a: f64, b: f64| smooth_min(a, b, width);
+    others.iter().fold(first.range(p), |(low, high), child| {
+        let (child_low, child_high) = child.range(p);
+        match join {
+            Join::Union => (least(low, child_low), high.min(child_high)),
+            Join::Intersect => (low.max(child_low), -least(-high, -child_high)),
+            Join::Difference => (low.max(-child_high), -least(-high, child_low)),
+        }
+    })
+}
+
+/// Find out where a blend belongs.
+fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
+    let mut blend = Blend {
+        width,
+        seams: Vec::new(),
+    };
+    if width <= 0.0 {
+        return blend;
+    }
+    let mut around = children[0].bounds();
+    for (i, child) in children.iter().enumerate().skip(1) {
+        let (low, high) = child.bounds();
+        let grow = Vec3::splat(width * 0.25);
+        let seam = Seam::find(
+            (&|p| joined(&children[..i], &blend, join, p), &|p| {
+                child.distance(p)
+            }),
+            (&|p| range_of(&children[..i], width, join, p), &|p| {
+                child.range(p)
+            }),
+            (around.0.max(low - grow), around.1.min(high + grow)),
+            width,
+        );
+        blend.seams.push(seam);
+        if join == Join::Union {
+            around = (around.0.min(low) - grow, around.1.max(high) + grow);
+        }
+    }
+    blend
 }
 
 /// Quadratic polynomial smooth minimum; exact `min` when `k` is zero.
@@ -731,40 +854,40 @@ fn parse(
         }
         RawOp::Extrude { points, height } => {
             positive(&[("height", height)])?;
+            spend(context, points.len(), path)?;
             Op::Extrude {
-                outline: outline(points, path, context)?,
+                outline: trace(&points, false).map_err(fail)?,
                 half: height * 0.5,
             }
         }
         RawOp::Revolve { points } => {
-            if points.iter().any(|p| p[0] < 0.0) {
-                return Err(fail(
-                    "revolve points are [radius, y]; radius must not be negative".into(),
-                ));
-            }
+            spend(context, points.len(), path)?;
             Op::Revolve {
-                outline: outline(points, path, context)?,
+                outline: trace(&points, true).map_err(fail)?,
             }
         }
         RawOp::Union { children, smooth } => {
             blend(smooth)?;
+            let children = list(children, 1)?;
             Op::Union {
-                children: list(children, 1)?,
-                smooth,
+                smooth: blended(&children, smooth, Join::Union),
+                children,
             }
         }
         RawOp::Difference { children, smooth } => {
             blend(smooth)?;
+            let children = list(children, 2)?;
             Op::Difference {
-                children: list(children, 2)?,
-                smooth,
+                smooth: blended(&children, smooth, Join::Difference),
+                children,
             }
         }
         RawOp::Intersect { children, smooth } => {
             blend(smooth)?;
+            let children = list(children, 2)?;
             Op::Intersect {
-                children: list(children, 2)?,
-                smooth,
+                smooth: blended(&children, smooth, Join::Intersect),
+                children,
             }
         }
         RawOp::Shell { child, thickness } => {
@@ -788,7 +911,7 @@ fn parse(
             spend(context, before - context.budget, path)?;
             Op::Union {
                 children: vec![child.mirrored(axis), child],
-                smooth: 0.0,
+                smooth: Blend::default(),
             }
         }
         RawOp::LinearArray { child, count, step } => {
@@ -855,12 +978,12 @@ fn copies(
                 let mut copy = place(i);
                 copy.op = Op::Union {
                     children: vec![child.clone()],
-                    smooth: 0.0,
+                    smooth: Blend::default(),
                 };
                 copy
             })
             .collect(),
-        smooth: 0.0,
+        smooth: Blend::default(),
     })
 }
 
@@ -872,27 +995,4 @@ fn spend(context: &mut Context<'_>, amount: usize, path: &str) -> Result<(), Sol
         )
     })?;
     Ok(())
-}
-
-fn outline(
-    points: Vec<[f64; 2]>,
-    path: &str,
-    context: &mut Context<'_>,
-) -> Result<Polygon, SolidError> {
-    spend(context, points.len(), path)?;
-    let mut points: Vec<DVec2> = points.into_iter().map(DVec2::from).collect();
-    points.dedup();
-    if points.len() > 1 && points.first() == points.last() {
-        points.pop();
-    }
-    let area: f64 = (0..points.len())
-        .map(|i| points[i].perp_dot(points[(i + 1) % points.len()]))
-        .sum();
-    if points.len() < 3 || area == 0.0 {
-        return Err(SolidError::new(
-            path,
-            "`points` must outline an area with at least 3 distinct points",
-        ));
-    }
-    Ok(Polygon::new(points))
 }

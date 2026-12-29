@@ -39,8 +39,26 @@ shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
 | `torus` | `radius` (ring), `tube` (thickness radius); lies flat, axis Y |
 | `capsule` | `from: [x,y,z]`, `to: [x,y,z]`, `radius` |
 | `tube` | `points: [[x,y,z],...]` its center line passes through, `radius` or a list with one per point, `wall`, `ends`, `curved`; see Tubes |
-| `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
-| `revolve` | `points: [[radius,y],...]` closed outline spun around Y. Sides are straight, so give curves 20 or more points |
+| `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered; see Outlines |
+| `revolve` | `points: [[radius,y],...]` closed outline spun around Y; see Outlines |
+
+### Outlines: curves and rounded corners
+
+```json
+{ "op": "revolve", "points": [[0, 0], [0.042, 0, 0.002], [0.062, 0.012, "curve"],
+  [0.075, 0.045, "curve"], [0.066, 0.073, "curve"], [0.045, 0.09, 0.0015], [0, 0.09]] }
+```
+
+- `[x, y]` is a sharp corner, `[x, y, 0.002]` a corner rounded with that radius, and
+  `[x, y, "curve"]` a point that a smooth curve passes through.
+- Sides are straight between corners. Next to a `"curve"` point they bend: one curve runs from
+  the last corner through all such points to the next corner. About one point per 45 degrees of
+  turn is enough; many close points make it wavy.
+- A `revolve` point `[0, y, "curve"]` closes a dome or a bowl smoothly at the axis.
+- With all points `"curve"`, the outline is one closed smooth loop.
+- To hollow a pot out evenly, subtract `offset` with a negative `distance` of the same solid
+  outline: `-0.004` leaves walls and floor 4 mm thick. It leaves a lid of 4 mm as well, so
+  subtract a cylinder for the opening too.
 
 ### Tubes: handles, spouts, pipes, wires
 
@@ -189,7 +207,11 @@ anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `r
 | `linear_array` | `child`, `count`, `step: [x,y,z]` |
 | `polar_array` | `child`, `count`, `axis` (default `"y"`), `angle` (default 360) |
 
-`smooth` is a blend width in meters; 0 keeps hard edges. Flush and coplanar cutters are fine.
+`smooth` is a blend width in meters; 0 keeps hard edges. It fills or rounds where children cross,
+fading out between one and two widths from there, and leaves the rest as it is. Children that
+only come close are bridged. Flush and coplanar cutters are fine. A wide blend that starts close
+to a rim or base reaches it: trim it flat afterwards, by subtracting a cylinder or box beyond it
+in an outer `difference` without `smooth`.
 `shell` walls can come out thicker than asked where booleans meet underneath.
 
 ## Reading the result
