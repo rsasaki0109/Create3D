@@ -40,7 +40,8 @@ fn covered(pixel: &Developed, layer: usize) -> f32 {
     }
 }
 
-pub(crate) fn denoise(pixels: &mut [Developed], size: usize) {
+/// With `quick`, only the first step runs, in about a third of the time.
+pub(crate) fn denoise(pixels: &mut [Developed], size: usize, quick: bool) {
     let slopes = slopes(pixels, size);
     let mut light: Vec<Layers> = pixels
         .iter()
@@ -57,7 +58,9 @@ pub(crate) fn denoise(pixels: &mut [Developed], size: usize) {
     for round in 0..ROUNDS {
         light = smooth(pixels, &slopes, &light, size, 1 << round);
     }
-    let light = fit(pixels, &slopes, &raw, &light, size);
+    if !quick {
+        light = fit(pixels, &slopes, &raw, &light, size);
+    }
     for (pixel, light) in pixels.iter_mut().zip(light) {
         [pixel.matte, pixel.glossy, pixel.shade] = light.map(|l| l.color);
     }
