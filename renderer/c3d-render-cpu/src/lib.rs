@@ -342,7 +342,25 @@ fn world_triangles(instances: &[Instance]) -> Vec<Triangle> {
         let normal_matrix = instance.transform.inverse().transpose();
         let mirrored = instance.transform.determinant() < 0.0;
         let smooth = mesh.normals.len() == mesh.positions.len();
-        for t in mesh.indices.chunks_exact(3) {
+        let mut looks = mesh.looks().into_iter().map(|(area, range)| {
+            let surface = area.map_or(instance.surface.clone(), |area| {
+                let [r, g, b, opacity] = area.color;
+                Arc::new(Surface {
+                    color: [r, g, b],
+                    metallic: area.metallic,
+                    roughness: area.roughness,
+                    emissive: area.emissive,
+                    opacity,
+                    texture: None,
+                })
+            });
+            (surface, range.end)
+        });
+        let (mut surface, mut end) = (instance.surface.clone(), 0);
+        for (index, t) in mesh.indices.chunks_exact(3).enumerate() {
+            if index >= end {
+                (surface, end) = looks.next().unwrap_or((surface, usize::MAX));
+            }
             let mut t = [t[0] as usize, t[1] as usize, t[2] as usize];
             if mirrored {
                 t.swap(1, 2);
@@ -373,7 +391,7 @@ fn world_triangles(instances: &[Instance]) -> Vec<Triangle> {
                 points,
                 normals,
                 uvs,
-                surface: instance.surface.clone(),
+                surface: surface.clone(),
             });
         }
     }

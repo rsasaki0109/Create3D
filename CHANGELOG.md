@@ -6,6 +6,7 @@ AI agents can model without Blender.
 - **`c3d-solid`** — JSON recipes with expressions, primitives, booleans, blends, shells, arrays; closed manifold meshes with sharp edges
 - **Imported meshes in booleans** — GLB, STL, Collada, or scene entities become recipe shapes; leaky, inverted, and overlapping meshes are handled
 - **Surfaces** — recipe parts take metallic, roughness, emissive, and textures: nine seamless patterns with real-world tile sizes, or imported images
+- **Several colors on one part** — shapes inside a part take a `color`, for cut faces, bands, and grips, and `paint` lists shapes that only color, for marks and labels. Borders are sharp at any resolution. GLB, USD, and GLB import keep them. GLB meshes made of several primitives are now imported as one mesh, unless a further one has a texture
 - **Transparent parts** — a fourth number in `color` is the opacity, for glass and clear plastic. Drafts, the studio look, the view in the chat, GLB, and USD show what is behind; shadows get lighter
 - **Joints and animation** — recipe parts take a `parent` and a `joint`, `repeat` builds copies that move on their own, and `animations` move them by keyframes or waves. GLB and USD exports play; URDF robots can be animated too
 - **Pick and place** — `held` in recipe animations and `animation_set` lets a part be taken, carried, handed over, and put down; `check_motion` measures whether it was really touched and set down on something
@@ -18,6 +19,7 @@ AI agents can model without Blender.
 - **Curved outlines** — points of `revolve` and `extrude` outlines can be rounded corners or lie on a smooth curve, so that a pot takes 7 points instead of 100. Outlines that cross themselves are refused, with the place
 - **Blends stay local** — `smooth` changes only the surroundings of where shapes cross. It used to thin floors and raise faces that merely had another surface close behind them. It fills corners only: faces that shapes share stay flat, also with rounded rims, while an L of two plates used to come out a third too thick
 - **Fewer refusals** — booleans take a single child, `geared` takes joint names without `ratio`, tips on the axis of `revolve` can be rounded, expressions know `asin`, `acos`, `atan`, and `atan2`, and errors in a shape name the part
+- **Better advice** — a rounded corner that does not fit says which radius would, and tubes that fold in tight bends are reported, with the place
 - **Less to read** — `recipe_reference` starts with the basics, a bit more than a third of the text, and gives details on motion, gears, linkages, and so on when asked
 - **Several motions of one part** — `joint` takes a list, so that a lid turns while it rises and a wheel steers and rolls. Parts without a `shape` are invisible and carry others
 - **Quick rebuilds** — building a model again computes only the parts whose shape changed: a toy car of 22 parts takes 2 s instead of 21 s after a change of color. The first build takes about 40% less time. Empty shapes are reported right away, all at once, instead of after meshing everything else

@@ -168,6 +168,7 @@ mod tests {
             normals: Vec::new(),
             uvs: Vec::new(),
             indices: vec![0, 1, 99],
+            areas: Vec::new(),
             tangents: Vec::new(),
         };
         let err = AuthoringMesh::from_render_mesh(mesh).expect_err("invalid mesh");

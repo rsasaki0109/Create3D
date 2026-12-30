@@ -1084,4 +1084,60 @@ mod tests {
             .expect_err("unknown image");
         assert!(error.to_string().contains("available: [label]"), "{error}");
     }
+
+    #[test]
+    fn colored_areas_survive_exports_and_rebuilds() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path().join("p"), "t").expect("project");
+        let recipe = |roughness: f32, texture: Option<&str>| {
+            let mut part = json!({ "name": "die", "roughness": roughness, "color": [1, 1, 0.5],
+                "shape": { "op": "difference", "children": [
+                    { "op": "box", "size": [1, 1, 1] },
+                    { "op": "sphere", "radius": 0.2, "at": [0, 0, 0.5], "color": [1, 0, 0] }] },
+                "paint": [{ "op": "box", "size": [0.3, 0.3, 0.1], "at": [0, 0.5, 0],
+                            "color": [0, 0, 1, 0.5], "metallic": 1 }] });
+            if let Some(pattern) = texture {
+                part["texture"] = json!({ "pattern": pattern });
+            }
+            Recipe::from_value(json!({ "name": "m", "resolution": 16, "parts": [part] }))
+                .expect("recipe")
+        };
+        let mesh = |project: &Project| {
+            let mut parts = project
+                .scene()
+                .entities()
+                .filter_map(|e| e.mesh_ref.clone());
+            let mesh = parts.next().expect("mesh");
+            assert!(parts.next().is_none(), "one mesh");
+            project.mesh_asset(mesh.asset_id).expect("mesh")
+        };
+        for texture in [None, Some("wood")] {
+            project
+                .build_model(&mut ids, &recipe(0.3, texture))
+                .expect("build");
+            let glb = temp.path().join("m.glb");
+            project.export_gltf(&glb).expect("export");
+            let root = temp.path().join(format!("copy-{texture:?}"));
+            let mut copy = Project::create(root, "c").expect("project");
+            copy.import_gltf(&glb, &mut ids).expect("import");
+            assert_eq!(mesh(&copy), mesh(&project));
+        }
+        assert_eq!(mesh(&project).areas[1].metallic, 1.0);
+
+        let usd = temp.path().join("m.usda");
+        project.export_usd(&usd).expect("export");
+        let text = fs::read_to_string(&usd).expect("read");
+        assert_eq!(text.matches("def GeomSubset").count(), 2);
+        assert_eq!(text.matches("def Material").count(), 3);
+
+        // Areas share what they do not say themselves, so that has to arrive there.
+        project
+            .build_model(&mut ids, &recipe(0.9, None))
+            .expect("rebuild");
+        assert!(mesh(&project)
+            .areas
+            .iter()
+            .all(|area| area.roughness == 0.9));
+    }
 }

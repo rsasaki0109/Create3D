@@ -164,6 +164,13 @@ fn bake_vertices(
     texture: Option<&DecodedTexture>,
     shading_mode: ViewportShadingMode,
 ) -> Vec<Vertex> {
+    // Areas with a look of their own do not share vertices with others.
+    let mut areas = vec![None; mesh.positions.len()];
+    for (area, range) in mesh.looks() {
+        for index in &mesh.indices[range.start * 3..range.end * 3] {
+            areas[*index as usize] = area;
+        }
+    }
     mesh.positions
         .iter()
         .enumerate()
@@ -176,6 +183,12 @@ fn bake_vertices(
                 }
                 ViewportShadingMode::Wireframe => [0.9, 0.9, 0.9, 1.0],
                 ViewportShadingMode::Material => {
+                    if let Some(area) = areas[index] {
+                        return Vertex {
+                            position: *position,
+                            color: area.color,
+                        };
+                    }
                     let uv = mesh.uvs.get(index).copied().unwrap_or([0.0, 0.0]);
                     let mut color = material.base_color;
                     if let Some(texture) = texture {

@@ -1,11 +1,14 @@
 //! Quadric edge collapse that never changes topology.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 use c3d_core::math::DVec4;
 
 use crate::{Indexed, Vec3};
+
+/// Lines between different labels may move by a quarter of what the surface may.
+const BORDER_WEIGHT: f64 = 16.0;
 
 /// Symmetric 4x4 quadric: sum of squared distances to a set of planes.
 #[derive(Clone, Copy, Default)]
@@ -104,6 +107,7 @@ impl Queue {
 
 struct Work {
     positions: Vec<Vec3>,
+    labels: Vec<u32>,
     triangles: Vec<Option<[u32; 3]>>,
     faces: Vec<Vec<u32>>,
     quadrics: Vec<Quadric>,
@@ -119,6 +123,7 @@ pub fn decimate(mesh: Indexed, tolerance: f64) -> Indexed {
     let count = mesh.positions.len();
     let mut work = Work {
         positions: mesh.positions.iter().map(|p| *p - center).collect(),
+        labels: mesh.labels.clone(),
         triangles: mesh.triangles.iter().copied().map(Some).collect(),
         faces: vec![Vec::new(); count],
         quadrics: vec![Quadric::default(); count],
@@ -133,6 +138,8 @@ pub fn decimate(mesh: Indexed, tolerance: f64) -> Indexed {
             work.quadrics[*v as usize].add(&quadric);
         }
     }
+
+    work.keep_borders(&mesh);
 
     let limit = tolerance * tolerance;
     let mut queue = Queue::default();
@@ -156,7 +163,11 @@ pub fn decimate(mesh: Indexed, tolerance: f64) -> Indexed {
 
     let mut remap = vec![u32::MAX; count];
     let mut out = Indexed::default();
-    for t in work.triangles.into_iter().flatten() {
+    for (i, t) in work.triangles.into_iter().enumerate() {
+        let Some(t) = t else {
+            continue;
+        };
+        out.labels.extend(mesh.labels.get(i));
         out.triangles.push(t.map(|v| {
             let slot = &mut remap[v as usize];
             if *slot == u32::MAX {
@@ -211,7 +222,50 @@ impl Work {
         }
     }
 
+    /// Give the lines between different labels a price to move, higher than for the surface.
+    fn keep_borders(&mut self, mesh: &Indexed) {
+        let mut sides = HashMap::new();
+        for (i, t) in mesh.triangles.iter().enumerate().take(self.labels.len()) {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let Some(other) = sides.insert((a.min(b), a.max(b)), i) else {
+                    continue;
+                };
+                if self.labels[i] == self.labels[other] {
+                    continue;
+                }
+                let corners = t.map(|v| self.positions[v as usize]);
+                let (p, q) = (self.positions[a as usize], self.positions[b as usize]);
+                let across = unit_normal(corners).cross(q - p).normalize_or_zero();
+                let mut quadric = Quadric::plane(across, -across.dot(p));
+                quadric.0.iter_mut().for_each(|v| *v *= BORDER_WEIGHT);
+                self.quadrics[a as usize].add(&quadric);
+                self.quadrics[b as usize].add(&quadric);
+            }
+        }
+    }
+
+    /// Vertices that lines between different labels lead to from here.
+    fn border(&self, v: u32) -> Vec<u32> {
+        let mut ends: Vec<(u32, u32)> = Vec::new();
+        for f in &self.faces[v as usize] {
+            let t = self.triangles[*f as usize].expect("live face");
+            let label = self.labels[*f as usize];
+            ends.extend(t.into_iter().filter(|n| *n != v).map(|n| (n, label)));
+        }
+        ends.sort_unstable();
+        let pairs = ends.chunk_by(|a, b| a.0 == b.0);
+        let borders = pairs.filter(|pair| pair.iter().any(|(_, label)| *label != pair[0].1));
+        borders.map(|pair| pair[0].0).collect()
+    }
+
     fn allowed(&self, from: u32, to: u32) -> bool {
+        if !self.labels.is_empty() {
+            // Lines may only get shorter along themselves, and not lose their ends.
+            let border = self.border(from);
+            if !border.is_empty() && (border.len() != 2 || !border.contains(&to)) {
+                return false;
+            }
+        }
         // Link condition: anything but two shared neighbors would pinch the surface.
         let (a, b) = (self.neighbors(from), self.neighbors(to));
         if a.iter().filter(|v| b.binary_search(v).is_ok()).count() != 2 || a.len() + b.len() <= 6 {

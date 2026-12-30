@@ -2,7 +2,7 @@ use std::path::Path;
 
 use c3d_animation::{Channel, Values};
 use c3d_asset_material::MaterialAssetData;
-use c3d_asset_mesh::MeshAssetData;
+use c3d_asset_mesh::{MeshArea, MeshAssetData};
 use c3d_core::math::{Quat, Vec3, Vec4};
 use c3d_scene_schema::Transform;
 use gltf::animation::util::ReadOutputs;
@@ -150,10 +150,12 @@ pub fn import_gltf_bytes(bytes: &[u8]) -> ImportResult<GltfImportResult> {
     }
 
     let mut meshes = Vec::new();
-    // glTF meshes hold several primitives; each becomes a mesh of its own.
+    // glTF meshes hold several primitives. Together they are one mesh with areas of different
+    // looks. Only where several have a texture, each becomes a mesh of its own.
     let mut primitives_of = Vec::new();
     for (mesh_index, mesh) in document.meshes().enumerate() {
-        primitives_of.push(meshes.len()..meshes.len() + mesh.primitives().len());
+        let first = meshes.len();
+        let mut shared = Vec::new();
         for (primitive_index, primitive) in mesh.primitives().enumerate() {
             let reader = primitive.reader(|buffer| Some(&buffer_data[buffer.index()].0));
             let positions: Vec<[f32; 3]> = reader
@@ -190,10 +192,29 @@ pub fn import_gltf_bytes(bytes: &[u8]) -> ImportResult<GltfImportResult> {
                     uvs,
                     tangents: Vec::new(),
                     indices,
+                    areas: Vec::new(),
                 },
                 material_index: primitive.material().index(),
             });
+            let mut attributes: Vec<_> = primitive
+                .attributes()
+                .map(|(semantic, accessor)| (semantic.to_string(), accessor.index()))
+                .collect();
+            attributes.sort();
+            shared.push(attributes);
         }
+        let own = meshes.split_off(first);
+        let same = shared.windows(2).all(|w| w[0] == w[1]);
+        match join(&own, &materials, same) {
+            Some(mut whole) => {
+                if let Some(name) = mesh.name() {
+                    whole.name = name.into();
+                }
+                meshes.push(whole);
+            }
+            None => meshes.extend(own),
+        }
+        primitives_of.push(first..meshes.len());
     }
 
     let default_scene = document
@@ -243,6 +264,54 @@ pub fn import_gltf_bytes(bytes: &[u8]) -> ImportResult<GltfImportResult> {
         meshes,
         root_nodes,
     })
+}
+
+/// One mesh from several primitives, the first of which gives the material. `same` tells that
+/// they use the same vertices.
+fn join(
+    primitives: &[ImportedMesh],
+    materials: &[ImportedMaterial],
+    same: bool,
+) -> Option<ImportedMesh> {
+    let (first, others) = primitives.split_first()?;
+    let mut whole = first.clone();
+    let vertices = |mesh: &MeshAssetData| mesh.positions.len();
+    let flags = |mesh: &MeshAssetData| mesh.normals.len() == vertices(mesh);
+    for other in others {
+        let default = MaterialAssetData::default();
+        let look = match other.material_index.and_then(|index| materials.get(index)) {
+            Some(material) if material.texture_index.is_some() => return None,
+            Some(material) => &material.data,
+            None => &default,
+        };
+        let data = &other.data;
+        if flags(data) != flags(&first.data) {
+            return None;
+        }
+        let mut offset = 0;
+        if !same {
+            offset = u32::try_from(vertices(&whole.data)).ok()?;
+            whole.data.positions.extend(&data.positions);
+            whole.data.normals.extend(&data.normals);
+            if !whole.data.uvs.is_empty() {
+                let mut uvs = data.uvs.clone();
+                uvs.resize(vertices(data), [0.0; 2]);
+                whole.data.uvs.extend(uvs);
+            }
+        }
+        whole
+            .data
+            .indices
+            .extend(data.indices.iter().map(|i| i + offset));
+        whole.data.areas.push(MeshArea {
+            triangles: (data.indices.len() / 3) as u32,
+            color: look.base_color,
+            metallic: look.metallic,
+            roughness: look.roughness,
+            emissive: look.emissive,
+        });
+    }
+    Some(whole)
 }
 
 /// Samples per second between the keys of splines.
@@ -446,26 +515,28 @@ mod tests {
         assert!(matches!(err, ImportError::Gltf(_)));
     }
 
-    #[test]
-    fn every_primitive_is_imported_under_its_own_node() {
-        // Mesh 0 has two primitives, so mesh 1 is the third imported mesh.
-        let primitive = |material: u32| {
-            format!(r#"{{"attributes":{{"POSITION":0}},"indices":1,"material":{material}}}"#)
+    /// Two nodes with a mesh each. The first has two primitives, the second of which has
+    /// normals too if asked for.
+    fn two_primitives(normals: bool) -> GltfImportResult {
+        let primitive = |material: u32, normals: &str| {
+            format!(
+                r#"{{"attributes":{{"POSITION":0{normals}}},"indices":1,"material":{material}}}"#
+            )
         };
         let json = format!(
             r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,1]}}],
             "nodes":[{{"mesh":0,"translation":[1,0,0]}},{{"mesh":1}}],
             "meshes":[{{"primitives":[{},{}]}},{{"primitives":[{}]}}],
             "materials":[{{"pbrMetallicRoughness":{{"metallicFactor":0.5,"roughnessFactor":0.25}}}},
-            {{"pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,0.25]}}}},
+            {{"pbrMetallicRoughness":{{"baseColorFactor":[1,0,1,0.25]}}}},
             {{"pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,0.25]}},"alphaMode":"BLEND"}}],
             "buffers":[{{"byteLength":48}}],
             "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":12}}],
             "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
             {{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}}]}}"#,
-            primitive(0),
-            primitive(1),
-            primitive(2)
+            primitive(0, ""),
+            primitive(1, if normals { r#","NORMAL":0"# } else { "" }),
+            primitive(2, "")
         );
         let mut bin = Vec::new();
         for value in [0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
@@ -474,7 +545,31 @@ mod tests {
         for index in [0u32, 1, 2] {
             bin.extend(index.to_le_bytes());
         }
-        let import = import_gltf_bytes(&glb(json, &bin)).expect("import");
+        import_gltf_bytes(&glb(json, &bin)).expect("import")
+    }
+
+    #[test]
+    fn primitives_become_areas_of_one_mesh() {
+        let import = two_primitives(false);
+        assert_eq!(import.meshes.len(), 2);
+        assert_eq!(import.root_nodes[0].mesh_index, Some(0));
+        assert!(import.root_nodes[0].children.is_empty());
+        assert_eq!(import.root_nodes[1].mesh_index, Some(1));
+        assert_eq!(import.meshes[1].material_index, Some(2));
+        let mesh = &import.meshes[0];
+        assert_eq!(mesh.material_index, Some(0));
+        // They use the same vertices, which stay shared.
+        assert_eq!(mesh.data.positions.len(), 3);
+        assert_eq!(mesh.data.indices, [0, 1, 2, 0, 1, 2]);
+        assert_eq!(mesh.data.areas.len(), 1);
+        assert_eq!(mesh.data.areas[0].triangles, 1);
+        assert_eq!(mesh.data.areas[0].color, [1.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn primitives_that_do_not_go_together_have_their_own_node() {
+        // Mesh 0 has two primitives, so mesh 1 is the third imported mesh.
+        let import = two_primitives(true);
         assert_eq!(import.meshes.len(), 3);
         assert_eq!(import.root_nodes[0].mesh_index, Some(0));
         assert_eq!(import.root_nodes[0].children[0].mesh_index, Some(1));

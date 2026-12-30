@@ -33,6 +33,26 @@ pub struct MeshAssetData {
     pub tangents: Vec<[f32; 4]>,
     /// Triangle indices.
     pub indices: Vec<u32>,
+    /// Looks of the last triangles: those of the first area come first, and those of the last
+    /// one end the list. All before them look as the entity's material says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub areas: Vec<MeshArea>,
+}
+
+/// Part of a mesh with a look of its own instead of the entity's material.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeshArea {
+    /// Number of triangles.
+    pub triangles: u32,
+    /// Linear RGBA base color, without a texture.
+    pub color: [f32; 4],
+    /// 0 for plastic, wood, paint; 1 for bare metal.
+    pub metallic: f32,
+    /// 0 for mirror-like, 1 for matte.
+    pub roughness: f32,
+    /// Linear RGB light given off.
+    #[serde(default)]
+    pub emissive: [f32; 3],
 }
 
 impl Default for MeshAssetData {
@@ -44,11 +64,26 @@ impl Default for MeshAssetData {
             uvs: Vec::new(),
             tangents: Vec::new(),
             indices: Vec::new(),
+            areas: Vec::new(),
         }
     }
 }
 
 impl MeshAssetData {
+    /// Triangles that look as the entity's material says, and those of each area.
+    pub fn looks(&self) -> Vec<(Option<&MeshArea>, std::ops::Range<usize>)> {
+        let count = |area: &MeshArea| area.triangles as usize;
+        let colored: usize = self.areas.iter().map(count).sum();
+        let mut start = (self.indices.len() / 3).saturating_sub(colored);
+        let mut looks = vec![(None, 0..start)];
+        for area in &self.areas {
+            looks.push((Some(area), start..start + count(area)));
+            start += count(area);
+        }
+        looks.retain(|(_, range)| !range.is_empty());
+        looks
+    }
+
     /// Validate mesh topology and attribute lengths.
     pub fn validate(&self) -> MeshAssetResult<()> {
         if self.positions.is_empty() {
@@ -72,6 +107,16 @@ impl MeshAssetData {
         if !self.indices.len().is_multiple_of(3) {
             return Err(MeshAssetError::Invalid(
                 "index count must be a multiple of three".into(),
+            ));
+        }
+        let colored: u64 = self
+            .areas
+            .iter()
+            .map(|area| u64::from(area.triangles))
+            .sum();
+        if colored > (self.indices.len() / 3) as u64 {
+            return Err(MeshAssetError::Invalid(
+                "areas have more triangles than the mesh".into(),
             ));
         }
         let vertex_count = self.positions.len() as u32;
@@ -154,6 +199,7 @@ mod tests {
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             tangents: Vec::new(),
             indices: vec![0, 1, 2],
+            areas: Vec::new(),
         };
         let bytes = MeshAsset::encode(&mesh).expect("encode mesh");
         let restored = MeshAsset::decode(&bytes).expect("decode mesh");
@@ -169,6 +215,7 @@ mod tests {
             uvs: Vec::new(),
             tangents: Vec::new(),
             indices: vec![0, 1, 99],
+            areas: Vec::new(),
         };
         assert!(mesh.validate().is_err());
     }

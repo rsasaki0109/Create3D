@@ -134,7 +134,7 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
 
 - Curves are approximated on a grid; check `max_deviation`. Millimeter detail on a large part
   needs a higher `resolution` or its own part.
-- One surface look per part: color with opacity, metallic, roughness, emissive, and one base color texture.
+- Each part has one base color texture at most. Areas with a `color` of their own have none.
   Textures are projected from six sides; there is no hand-made UV layout and there are no normal maps.
 - No bevel-by-edge or sculpting.
 - Animation moves rigid parts by joints and grips. Let go in mid-air, things float; nothing falls or slips. No skinning or physics.

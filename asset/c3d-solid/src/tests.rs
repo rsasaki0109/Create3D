@@ -1473,3 +1473,153 @@ fn flat_faces_with_rounded_rims_are_shaded_flat() {
     }
     assert!(found > 5, "{found}");
 }
+
+/// Size of the surface with the part's own look, and of each area.
+fn painted(part: &Built) -> Vec<f64> {
+    let mesh = &part.mesh;
+    let corner = |i: u32| Vec3::from(mesh.positions[i as usize].map(f64::from));
+    let size = |t: &[u32]| {
+        let [a, b, c] = [t[0], t[1], t[2]].map(corner);
+        (b - a).cross(c - a).length() * 0.5
+    };
+    let sizes = mesh.looks().into_iter().map(|(_, range)| {
+        let indices = &mesh.indices[range.start * 3..range.end * 3];
+        indices.chunks(3).map(size).sum()
+    });
+    sizes.collect()
+}
+
+fn assert_sizes(shape: Value, paint: Value, expected: &[f64]) -> Built {
+    let part = build_painted(shape, paint);
+    let sizes = painted(&part);
+    assert_eq!(sizes.len(), expected.len(), "{sizes:?}");
+    for (size, expected) in sizes.iter().zip(expected) {
+        assert!((size - expected).abs() < 2e-3, "{sizes:?} {expected:?}");
+    }
+    part
+}
+
+fn build_painted(shape: Value, paint: Value) -> Built {
+    let recipe = Recipe::from_value(json!({ "name": "test", "resolution": 32,
+        "parts": [{ "name": "part", "metallic": 0.5, "shape": shape, "paint": paint }] }))
+    .expect("recipe");
+    let part: Built = build_recipe(&recipe, &no_meshes)
+        .expect("build")
+        .parts
+        .remove(0)
+        .into();
+    part.mesh.validate().expect("valid asset");
+    assert!(analyze_mesh(&part.mesh).watertight, "{:?}", part.report);
+    part
+}
+
+#[test]
+fn shapes_color_the_surface_in_or_on_them() {
+    let red = json!([1, 0, 0]);
+    let cube = json!({ "op": "box", "size": [1, 1, 1] });
+    // A small mark that is no multiple of the grid, turned, and one around an edge.
+    let part = assert_sizes(
+        cube.clone(),
+        json!([
+            { "op": "box", "size": [0.21, 0.034, 0.1], "at": [0.1, 0.13, 0.5],
+              "rotate": [0, 0, 33], "color": red },
+            { "op": "box", "size": [0.2, 0.2, 0.2], "at": [0.5, 0, -0.5], "color": [0, 0, 1, 0.5],
+              "metallic": 0.1, "emissive": [0, 0, 0.2] }
+        ]),
+        &[6.0 - 0.21 * 0.034 - 0.04, 0.21 * 0.034, 0.04],
+    );
+    let areas = &part.mesh.areas;
+    assert_eq!((areas[0].metallic, areas[1].metallic), (0.5, 0.1));
+    assert_eq!(areas[1].color, [0.0, 0.0, 1.0, 0.5]);
+    assert_eq!(areas[1].emissive, [0.0, 0.0, 0.2]);
+    // Later ones cover earlier ones, and the same look is one area.
+    assert_sizes(
+        cube.clone(),
+        json!([
+            { "op": "box", "size": [0.4, 0.4, 0.1], "at": [0, 0, 0.5], "color": red },
+            { "op": "box", "size": [0.2, 0.2, 0.1], "at": [0, 0, 0.5], "color": [0, 1, 0] },
+            { "op": "box", "size": [0.1, 0.1, 0.1], "at": [0.4, 0.4, 0.5], "color": red }
+        ]),
+        &[6.0 - 0.17, 0.13, 0.04],
+    );
+    // What cuts colors the faces that it cuts, but not the inside of a hole that it crosses.
+    let hole = json!({ "op": "box", "size": [0.5, 0.5, 2] });
+    let cut = json!({ "op": "box", "size": [2, 2, 1], "at": [0, 0, 0.75], "color": red });
+    assert_sizes(
+        json!({ "op": "difference", "children": [cube.clone(), hole.clone(), cut] }),
+        json!([]),
+        &[0.75 + 3.0 + 1.5, 0.75],
+    );
+    let keep = json!({ "op": "box", "size": [2, 2, 1], "at": [0, 0, -0.25], "color": red });
+    let drilled = json!({ "op": "difference", "children": [cube.clone(), hole] });
+    assert_sizes(
+        json!({ "op": "intersect", "children": [drilled, keep] }),
+        json!([]),
+        &[0.75 + 3.0 + 1.5, 0.75],
+    );
+    // A joined shape keeps its color, also where its faces are flush with others.
+    let slab = json!({ "op": "box", "size": [1, 0.5, 1], "at": [1, -0.25, 0], "color": red });
+    assert_sizes(
+        json!({ "op": "union", "children": [cube, slab] }),
+        json!([]),
+        &[5.5, 2.0 + 2.0 * 0.5 + 0.5],
+    );
+}
+
+#[test]
+fn borders_that_nearly_coincide_leave_a_sound_mesh() {
+    // One after the other cuts off a bit of what the one before has left.
+    let marks = (0..8).map(|i| {
+        let size = 0.5 + 1e-5 * f64::from(i % 5);
+        json!({ "op": "cylinder", "radius": size * 0.6, "height": 3, "at": [0.1, 0, 0],
+                "rotate": [30, 0, 40.0 + 1e-4 * f64::from(i)],
+                "color": [f64::from(i) * 0.1, 0, 0] })
+    });
+    let part = build_painted(json!({ "op": "box", "size": [1, 1, 1] }), marks.collect());
+    assert_eq!(part.report.mesh.shells, 1);
+    let mesh = &part.mesh;
+    let corner = |i: &u32| mesh.positions[*i as usize];
+    for t in mesh.indices.chunks(3) {
+        let [a, b, c] = [&t[0], &t[1], &t[2]].map(corner);
+        assert!(a != b && b != c && c != a);
+    }
+}
+
+#[test]
+fn colors_that_cannot_be_seen_or_read_are_reported() {
+    let cube = json!({ "op": "box", "size": [1, 1, 1] });
+    let inside = json!([{ "op": "sphere", "radius": 0.2, "color": [1, 0, 0] }]);
+    let part = build_painted(cube.clone(), inside);
+    assert!(part.report.warnings[0].contains("`parts[0].paint[0]` is not seen"));
+    assert!(part.mesh.areas.is_empty());
+    let fault = |shape: Value, paint: Value| {
+        error(json!({ "name": "t", "parts": [{ "name": "p", "shape": shape, "paint": paint }] }))
+    };
+    assert!(fault(cube.clone(), json!([cube.clone()])).contains("paint[0]: needs a `color`"));
+    let shiny = json!({ "op": "box", "size": [1, 1, 1], "metallic": 1 });
+    assert!(fault(shiny, json!([])).contains("needs a `color` too"));
+    let bright = json!({ "op": "box", "size": [1, 1, 1], "color": [255, 0, 0] });
+    assert!(fault(bright, json!([])).contains("not 0..255"));
+}
+
+#[test]
+fn tubes_that_fold_are_reported() {
+    let tube = |radius: f64| {
+        json!({ "op": "tube", "radius": radius,
+                "points": [[0, 0, 0], [0.5, 1, 0], [1, 0, 0]] })
+    };
+    let folds = |shape: Value| {
+        let warnings = build(shape).report.warnings;
+        warnings.iter().filter(|w| w.contains("folds")).count()
+    };
+    assert_eq!(folds(tube(0.2)), 1);
+    assert_eq!(folds(tube(0.03)), 0);
+    // Reported once for all copies, in the coordinates of the points.
+    let pair = json!({ "op": "mirror", "axis": "z", "child":
+        { "op": "union", "children": [tube(0.2)], "at": [0, 0, 1], "scale": 2 } });
+    assert_eq!(folds(pair), 1);
+    // Out of sight.
+    let hidden = json!({ "op": "union", "children": [tube(0.2),
+        { "op": "box", "size": [0.4, 0.9, 0.5], "at": [0.5, 0.5, 0] }] });
+    assert_eq!(folds(hidden), 0);
+}

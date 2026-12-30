@@ -9,6 +9,8 @@ const GROUP: usize = 8;
 /// Largest turn from one segment to the next, in radians. Less cannot be seen.
 const TURN: f64 = 0.02;
 const MOST_STEPS: usize = 64;
+/// Smallest turn, in radians, that a fold has to take away to be reported.
+const FOLD: f64 = 0.2;
 
 /// The space swept by a disc that moves along a curve, square to it.
 #[derive(Debug, Clone)]
@@ -22,6 +24,19 @@ pub(crate) struct Tube {
     slope: f64,
     /// Box around each group of segments, and the largest radius in it.
     boxes: Vec<(Vec3, Vec3, f64)>,
+    folds: Vec<Fold>,
+}
+
+/// Bend that is tighter than the tube is thick.
+#[derive(Debug, Clone)]
+struct Fold {
+    /// On the center line, as written in the recipe.
+    at: Vec3,
+    /// Where the inside of the bend has a crease, if it has not grown together.
+    crease: Option<Vec3>,
+    radius: f64,
+    /// Radius of the bend.
+    bend: f64,
 }
 
 impl Tube {
@@ -33,12 +48,17 @@ impl Tube {
         wall: Option<f64>,
         flat_ends: bool,
     ) -> Self {
-        let line = if curved && points.len() > 2 {
+        let curved = curved && points.len() > 2;
+        let line = if curved {
             curve(points, radii)
         } else {
             points.iter().copied().zip(radii.iter().copied()).collect()
         };
-        Self::along(line, wall, flat_ends)
+        let mut tube = Self::along(line, wall, flat_ends);
+        if curved {
+            tube.folds = tube.find_folds();
+        }
+        tube
     }
 
     fn along(line: Vec<(Vec3, f64)>, wall: Option<f64>, flat_ends: bool) -> Self {
@@ -64,13 +84,77 @@ impl Tube {
             // On the inside of a bend the radius changes faster than along the center line.
             slope: (1.0 + 4.0 * steepest * steepest).sqrt().recip(),
             boxes,
+            folds: Vec::new(),
         }
+    }
+
+    /// Look for places where the inside of a bend folds by more than can be overlooked.
+    fn find_folds(&self) -> Vec<Fold> {
+        let bends: Vec<(f64, f64)> = self
+            .line
+            .windows(3)
+            .map(|w| {
+                let (a, b) = (w[1].0 - w[0].0, w[2].0 - w[1].0);
+                let turn = a.angle_between(b);
+                (turn, (a.size() + b.size()) * 0.5 / turn.max(1e-12))
+            })
+            .collect();
+        let radius = |i: usize| self.line[i + 1].1;
+        let mut folds = Vec::new();
+        let mut i = 0;
+        while i < bends.len() {
+            let start = i;
+            while i < bends.len() && bends[i].1 < radius(i) {
+                i += 1;
+            }
+            let turn: f64 = bends[start..i].iter().map(|(turn, _)| turn).sum();
+            if turn > FOLD {
+                let room = |i: &usize| bends[*i].1 / radius(*i);
+                let tightest = (start..i).min_by(|a, b| room(a).total_cmp(&room(b)));
+                let k = tightest.unwrap_or(start);
+                let [before, here, after] = [k, k + 1, k + 2].map(|i| self.line[i].0);
+                let inward = (after - here).unit() - (here - before).unit();
+                let inward = inward.unit_or(Vec3::ZERO);
+                let steps = (1..=80).map(|s| here + inward * (radius(k) * f64::from(s) * 0.05));
+                folds.push(Fold {
+                    at: here,
+                    crease: steps.into_iter().find(|p| self.distance(*p) >= 0.0),
+                    radius: radius(k),
+                    bend: bends[k].1,
+                });
+            }
+            i = i.max(start + 1);
+        }
+        folds
+    }
+
+    /// Folds that can be seen, in words.
+    pub(crate) fn folds(&self, visible: &dyn Fn(Vec3, f64) -> bool) -> Vec<String> {
+        let seen = |fold: &&Fold| fold.crease.is_none_or(|p| visible(p, fold.radius * 0.1));
+        let folds = self.folds.iter().filter(seen);
+        folds
+            .map(|fold| {
+                let [x, y, z] = fold.at.to_array();
+                format!(
+                    "a tube folds into itself on the inside of the bend at [{x:.4}, {y:.4}, \
+                     {z:.4}] of its `points`: its radius is {:.5} m there, but that of the bend \
+                     only {:.5} m. Make the tube thinner or the bend wider, with points \
+                     farther apart.",
+                    fold.radius, fold.bend
+                )
+            })
+            .collect()
     }
 
     /// The same tube with every point moved, by something that keeps lengths.
     pub(crate) fn map(&self, change: impl Fn(Vec3) -> Vec3) -> Self {
         let line = self.line.iter().map(|(p, radius)| (change(*p), *radius));
-        Self::along(line.collect(), self.wall, self.flat_ends)
+        let mut tube = Self::along(line.collect(), self.wall, self.flat_ends);
+        tube.folds = self.folds.clone();
+        for fold in &mut tube.folds {
+            fold.crease = fold.crease.map(&change);
+        }
+        tube
     }
 
     pub(crate) fn bounds(&self) -> (Vec3, Vec3) {

@@ -149,6 +149,7 @@ mod tests {
             uvs: Vec::new(),
             tangents: Vec::new(),
             indices: vec![0, 1, 2],
+            areas: Vec::new(),
         };
         let material = MaterialAssetData {
             version: 1,
