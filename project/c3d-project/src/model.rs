@@ -8,7 +8,7 @@ use c3d_animation::{Clip, Hold, Track};
 use c3d_asset_db::{AssetKind, ContentHash};
 use c3d_asset_material::{MaterialAsset, MaterialAssetData, MaterialGraphData};
 use c3d_asset_mesh::MeshAsset;
-use c3d_core::math::{Mat4, Vec3};
+use c3d_core::math::{DVec3, Mat4, Vec3};
 use c3d_core::{AssetId, EntityId, UlidGenerator};
 use c3d_mesh_authoring::AuthoringMesh;
 use c3d_render_cpu::{render_png, Focus, Instance, Look, Surface, TextureImage, View};
@@ -25,6 +25,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::error::{ProjectError, ProjectResult};
 use crate::solid_source::matrix as local_matrix;
 use crate::Project;
+
+/// Two pinned entities, the point, and the direction it may slide in.
+pub(crate) type EntityPin = ([EntityId; 2], DVec3, Option<DVec3>);
 
 /// Result of building a parametric model.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -62,6 +65,19 @@ struct ModelDocument {
     /// Meshes by `Part::key`, so that building again can leave alone what did not change.
     #[serde(default, deserialize_with = "readable")]
     meshes: BTreeMap<String, StoredMesh>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pins: Vec<StoredPin>,
+}
+
+/// A point where two parts of a model stay together while they move.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredPin {
+    parts: [EntityId; 2],
+    /// Relative to the model's root, with every joint at 0, as is the direction in which
+    /// it may slide.
+    at: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slide: Option<[f64; 3]>,
 }
 
 /// A mesh as it was stored, relative to its pivot.
@@ -312,6 +328,15 @@ impl Project {
                 })
             })
             .collect();
+        let pins = built
+            .iter()
+            .flat_map(|part| part.pins.iter().map(move |pin| (part, pin)))
+            .map(|(part, pin)| StoredPin {
+                parts: [ids_by_name[&part.name], ids_by_name[&pin.to]],
+                at: pin.at.to_array(),
+                slide: pin.slide.map(|slide| slide.to_array()),
+            })
+            .collect();
         let parts = ids_by_name;
 
         let document = ModelDocument {
@@ -320,6 +345,7 @@ impl Project {
             root,
             parts,
             meshes,
+            pins,
         };
         let json = serde_json::to_string_pretty(&document)
             .map_err(|err| ProjectError::Recipe(err.to_string()))?;
@@ -332,6 +358,29 @@ impl Project {
             parts: reports,
             animations: clip_names,
         })
+    }
+
+    /// Where parts of models are pinned to each other, as pairs of entities, with the point
+    /// and the direction it may slide in, in the world with every joint at 0.
+    pub(crate) fn pins(&self, rest: &SceneDoc) -> ProjectResult<Vec<EntityPin>> {
+        let mut pins = Vec::new();
+        for name in self.model_names()? {
+            let document = self.model_document(&name)?;
+            let place = world_matrix(rest, document.root).as_dmat4();
+            pins.extend(
+                document
+                    .pins
+                    .into_iter()
+                    .filter(|pin| pin.parts.iter().all(|part| rest.contains(*part)))
+                    .map(|pin| {
+                        let slide = pin
+                            .slide
+                            .map(|slide| place.transform_vector3(slide.into()).normalize_or_zero());
+                        (pin.parts, place.transform_point3(pin.at.into()), slide)
+                    }),
+            );
+        }
+        Ok(pins)
     }
 
     /// Check a recipe that is about to start a new project, before creating it.

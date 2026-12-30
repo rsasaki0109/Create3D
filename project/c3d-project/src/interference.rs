@@ -1,6 +1,6 @@
 //! Finds parts that run into each other when joints move.
 
-use c3d_animation::{Clip, Interpolation, Track};
+use c3d_animation::{drive, Clip, Interpolation, Pin, Track};
 use c3d_asset_mesh::MeshAssetData;
 use c3d_core::math::{DMat4, DVec3, Mat4};
 use c3d_core::parallel::parallel_map;
@@ -100,15 +100,19 @@ pub struct JointValue {
     pub value: f64,
 }
 
-/// Free travel of one joint while all others stay at 0.
+/// Free travel of one joint while all others stay at 0, or follow if pins make them.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RangeReport {
     /// Joint name.
     pub joint: String,
     /// Checked values, in degrees or meters: the limits, or a full turn.
     pub checked: [f64; 2],
-    /// Part of the checked values around 0 without collision.
+    /// Part of the checked values around 0 without collision, and without pins coming
+    /// apart.
     pub free: [f64; 2],
+    /// Joints that went along because of pins.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub along: Vec<String>,
 }
 
 /// Fit of one grip.
@@ -162,8 +166,8 @@ impl Project {
     /// Check for parts that motion pushes into each other.
     ///
     /// With a clip, the whole clip is checked. Without one, each joint is moved
-    /// alone through its limits, or a full turn if it has none; sliding joints
-    /// without limits are left out. Overlap that exists with every joint at 0 is
+    /// alone through its limits, or a full turn if it has none, taking along what pins
+    /// connect; sliding joints without limits are left out unless pins stop them. Overlap that exists with every joint at 0 is
     /// taken as intended, so only what motion adds is reported.
     pub fn check_interference(
         &self,
@@ -258,16 +262,19 @@ impl Project {
                 found.push((collision, clip.clone(), time));
             }
         } else {
-            for (joint, range) in ranges(&rest_scene) {
-                let clip = through(joint.0, range);
-                let values: Vec<f64> = (0..=RANGE_STEPS)
-                    .map(|i| range[0] + (range[1] - range[0]) * i as f64 / RANGE_STEPS as f64)
-                    .collect();
-                let scenes = values
-                    .iter()
-                    .map(|value| pose(&rest_scene, joint.0, *value))
-                    .collect::<ProjectResult<Vec<_>>>()?;
-                let mut free = range;
+            let linkage = Linkage::new(self, &rest_scene)?;
+            for (joint, range) in ranges(&rest_scene, &linkage, diagonal) {
+                let sweep = linkage.sweep(&rest_scene, joint.0, range)?;
+                let Sweep {
+                    values,
+                    scenes,
+                    clip,
+                    joints,
+                } = sweep;
+                let mut free = [
+                    values.first().copied().unwrap_or(0.0).max(range[0]),
+                    values.last().copied().unwrap_or(0.0).min(range[1]),
+                ];
                 for (pair, hits) in solids.collide(&scenes) {
                     for (value, hit) in values.iter().zip(&hits) {
                         if hit.depth > tolerance {
@@ -281,7 +288,7 @@ impl Project {
                     }
                     let worst = deepest(&hits);
                     if hits[worst].depth > tolerance {
-                        let time = worst as f64 / RANGE_STEPS as f64;
+                        let time = clip.duration * worst as f64 / (values.len() - 1).max(1) as f64;
                         let collision = self.describe(&bodies, pair, hits[worst], &clip, time);
                         found.push((collision, clip.clone(), time));
                     }
@@ -295,6 +302,11 @@ impl Project {
                         free[0].min(0.0).max(range[0]) / unit,
                         free[1].max(0.0).min(range[1]) / unit,
                     ],
+                    along: joints
+                        .iter()
+                        .map(|id| rest_scene.get(*id).and_then(|e| e.robot_joint.as_ref()))
+                        .filter_map(|joint| Some(joint?.joint_name.clone()))
+                        .collect(),
                 });
             }
         }
@@ -762,43 +774,137 @@ pub(crate) fn steps(scene: &SceneDoc, clip: &Clip) -> (usize, f64) {
 
 type NamedJoint<'a> = (EntityId, &'a RobotJoint);
 
+/// The skeleton of a scene, with pins that make joints move together.
+struct Linkage {
+    entities: Vec<EntityId>,
+    links: Vec<c3d_animation::Link>,
+    pins: Vec<Pin>,
+}
+
+/// Poses while one joint moves through its range.
+struct Sweep {
+    /// Values of that joint, increasing. Fewer than wanted if the linkage locks.
+    values: Vec<f64>,
+    scenes: Vec<SceneDoc>,
+    /// The same as an animation, for pictures.
+    clip: Clip,
+    /// Other joints that move.
+    joints: Vec<EntityId>,
+}
+
+impl Linkage {
+    fn new(project: &Project, rest: &SceneDoc) -> ProjectResult<Self> {
+        let entities: Vec<EntityId> = rest.entities().map(|entity| entity.id).collect();
+        let index_of = |id: EntityId| entities.iter().position(|other| *other == id);
+        let pins = project
+            .pins(rest)?
+            .into_iter()
+            .filter_map(|([a, b], at, slide)| {
+                let links = [index_of(a)?, index_of(b)?];
+                Some(Pin { links, at, slide })
+            })
+            .collect();
+        let mut links = project.links(rest);
+        for joint in links.iter_mut().filter_map(|link| link.joint.as_mut()) {
+            joint.position = 0.0;
+        }
+        Ok(Self {
+            links,
+            pins,
+            entities,
+        })
+    }
+
+    /// Values of all moving joints while one goes from 0 to `end`.
+    fn drive(&self, entity: EntityId, end: f64, steps: usize) -> Vec<Vec<(usize, f64)>> {
+        let link = self.entities.iter().position(|other| *other == entity);
+        let values: Vec<f64> = (0..=steps)
+            .map(|i| end * i as f64 / steps.max(1) as f64)
+            .collect();
+        link.map_or_else(Vec::new, |link| {
+            drive(&self.links, &self.pins, link, &values)
+        })
+    }
+
+    /// How far a joint without limits can slide each way before the linkage locks.
+    fn stroke(&self, entity: EntityId, far: f64) -> Option<[f64; 2]> {
+        let reach = |sign: f64| {
+            // Find about where it locks, then more closely.
+            let mut end = sign * far;
+            for _ in 0..3 {
+                let poses = self.drive(entity, end, RANGE_STEPS);
+                if poses.first()?.len() < 2 || poses.len() > RANGE_STEPS {
+                    return None;
+                }
+                end *= poses.len() as f64 / RANGE_STEPS as f64;
+            }
+            Some(end)
+        };
+        Some([reach(-1.0)?, reach(1.0)?])
+    }
+
+    fn sweep(&self, rest: &SceneDoc, entity: EntityId, range: [f64; 2]) -> ProjectResult<Sweep> {
+        let width = range[1] - range[0];
+        // Outward from 0, where the linkage is known to fit together.
+        let side = |end: f64| {
+            let steps = (RANGE_STEPS as f64 * end.abs() / width).ceil() as usize;
+            self.drive(entity, end, steps)
+        };
+        let (mut poses, up) = (side(range[0]), side(range[1]));
+        poses.reverse();
+        poses.extend(up.into_iter().skip(1));
+        let mut scenes = Vec::new();
+        for joints in &poses {
+            let mut scene = rest.clone();
+            for (link, value) in joints {
+                let id = self.entities[*link];
+                if let Some(mut joint) = moving_joint(&scene, id).cloned() {
+                    joint.position = *value;
+                    scene.set_transform(id, joint.motion_transform())?;
+                }
+            }
+            scenes.push(scene);
+        }
+        let duration = poses.len().max(2) as f64 - 1.0;
+        let count = poses.first().map_or(0, Vec::len);
+        let tracks = (0..count).map(|k| Track {
+            target: self.entities[poses[0][k].0],
+            interpolation: Interpolation::Linear,
+            keys: poses
+                .iter()
+                .enumerate()
+                .map(|(i, joints)| [i as f64, joints[k].1])
+                .collect(),
+        });
+        let tracks: Vec<Track> = tracks.collect();
+        Ok(Sweep {
+            values: poses.iter().map(|joints| joints[0].1).collect(),
+            scenes,
+            joints: tracks.iter().skip(1).map(|track| track.target).collect(),
+            clip: Clip {
+                name: "range".into(),
+                duration,
+                tracks,
+                holds: Vec::new(),
+            },
+        })
+    }
+}
+
 /// Joints with the values to move them through, in radians or meters.
-fn ranges(scene: &SceneDoc) -> Vec<(NamedJoint<'_>, [f64; 2])> {
+fn ranges<'a>(scene: &'a SceneDoc, linkage: &Linkage, far: f64) -> Vec<(NamedJoint<'a>, [f64; 2])> {
     scene
         .entities()
         .filter_map(|entity| {
             let joint = moving_joint(scene, entity.id)?;
             let range = match (joint.limits, joint.joint_type) {
                 (Some(limits), _) => [limits.lower, limits.upper],
-                (None, RobotJointType::Prismatic) => return None,
+                (None, RobotJointType::Prismatic) => linkage.stroke(entity.id, far)?,
                 (None, _) => [-std::f64::consts::PI, std::f64::consts::PI],
             };
             (range[0] < range[1]).then_some(((entity.id, joint), range))
         })
         .collect()
-}
-
-fn pose(scene: &SceneDoc, entity: EntityId, value: f64) -> ProjectResult<SceneDoc> {
-    let mut scene = scene.clone();
-    if let Some(mut joint) = moving_joint(&scene, entity).cloned() {
-        joint.position = value;
-        scene.set_transform(entity, joint.motion_transform())?;
-    }
-    Ok(scene)
-}
-
-/// Clip that moves one joint through a range in one second.
-fn through(target: EntityId, [low, high]: [f64; 2]) -> Clip {
-    Clip {
-        name: "range".into(),
-        duration: 1.0,
-        tracks: vec![Track {
-            target,
-            interpolation: Interpolation::Linear,
-            keys: vec![[0.0, low], [1.0, high]],
-        }],
-        holds: Vec::new(),
-    }
 }
 
 fn previous(values: &[f64], value: f64) -> f64 {
@@ -1082,5 +1188,60 @@ mod tests {
             (tray.gap_when_taken.expect("gap") - 0.5).abs() < 0.02,
             "{tray:?}"
         );
+    }
+
+    #[test]
+    fn pinned_joints_go_along_until_the_linkage_locks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut project = Project::create(temp.path().join("p"), "t").expect("project");
+        let bar =
+            |y: f64, z: f64| json!({ "op": "box", "size": [0.02, 0.1, 0.01], "at": [0, y, z] });
+        let recipe = Recipe::from_value(json!({
+            "name": "engine", "resolution": 16, "parts": [
+                { "name": "crank", "shape": bar(0.05, 0.0),
+                  "joint": { "type": "revolute", "axis": "z" } },
+                { "name": "rod", "parent": "crank", "pin": { "to": "piston", "at": [0, 0.4, 0] },
+                  "joint": { "type": "revolute", "axis": "z", "at": [0, 0.1, 0] },
+                  "shape": { "op": "box", "size": [0.02, 0.3, 0.01], "at": [0, 0.25, 0.02] } },
+                { "name": "piston", "joint": { "type": "prismatic", "axis": "y" },
+                  "shape": { "op": "box", "size": [0.06, 0.06, 0.06], "at": [0, 0.45, 0] } }
+            ],
+            "animations": [{ "name": "run", "duration": 2, "tracks": [
+                { "part": "crank", "keys": [[0, 0], [2, 720]], "ease": "linear" }] }]
+        }))
+        .expect("recipe");
+        project
+            .build_model(&mut UlidGenerator::new(), &recipe)
+            .expect("build");
+        // The model may stand anywhere.
+        let root = project.scene().entities().find(|e| e.parent.is_none());
+        let root = root.expect("root").id;
+        let place = c3d_scene_schema::Transform {
+            translation: c3d_core::math::Vec3::new(1.0, 2.0, 3.0),
+            rotation: c3d_core::math::Quat::from_rotation_x(0.7),
+            ..c3d_scene_schema::Transform::IDENTITY
+        };
+        project
+            .scene_mut()
+            .set_transform(root, place)
+            .expect("move");
+        let report = project.check_interference(None, None).expect("check");
+        let range = |name: &str| {
+            let mut ranges = report.joint_ranges.iter();
+            ranges.find(|r| r.joint.contains(name)).expect("joint")
+        };
+        assert_eq!(range("crank").along.len(), 2);
+        assert_eq!(range("crank").checked.map(f64::round), [-180.0, 180.0]);
+        // Without limits, the crank ends the stroke of the piston.
+        let piston = range("piston");
+        assert!((piston.free[0] + 0.2).abs() < 0.005, "{piston:?}");
+        assert!(piston.free[1].abs() < 0.005, "{piston:?}");
+
+        let clip = project.animation("run").expect("clip");
+        assert_eq!(clip.tracks.len(), 3);
+        let run = project
+            .check_interference(Some(&clip), None)
+            .expect("check");
+        assert_eq!(run.collisions, report.collisions);
     }
 }

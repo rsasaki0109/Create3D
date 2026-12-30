@@ -32,7 +32,7 @@ use thiserror::Error;
 pub use analyze::{analyze_mesh, MeshReport};
 pub use field::MeshField;
 pub use recipe::{
-    Joint, JointKind, Part, Recipe, Surface, Texture, TextureSource, DEFAULT_RESOLUTION,
+    Joint, JointKind, Part, PartPin, Recipe, Surface, Texture, TextureSource, DEFAULT_RESOLUTION,
     MAX_RESOLUTION, MIN_RESOLUTION,
 };
 pub use shape::{MeshSource, Shape};
@@ -67,6 +67,8 @@ pub struct BuiltPart {
     pub parent: Option<String>,
     /// How the part moves against its parent.
     pub joint: Option<Joint>,
+    /// Parts that it is pinned to.
+    pub pins: Vec<PartPin>,
     /// Point that the part moves around, see [`Part::pivot`].
     pub pivot: DVec3,
     /// None for an invisible part that only carries others.
@@ -173,6 +175,7 @@ fn build_part(part: &Part, key: &str, known: Option<&PartReport>) -> Result<Buil
         surface: part.surface.clone(),
         parent: part.parent.clone(),
         joint: part.joint.clone(),
+        pins: part.pins.clone(),
         pivot: part.pivot,
         solid,
     })

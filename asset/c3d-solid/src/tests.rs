@@ -631,6 +631,60 @@ fn copies_reach_their_own_targets() {
 }
 
 #[test]
+fn pins_make_copies_follow() {
+    // Two cylinders on one crank, half a turn apart.
+    let hinge = |y: &str| json!({ "type": "revolute", "axis": "z", "at": [0, y, 0] });
+    let parts = |to: &str, joint: Value| {
+        json!([
+            ball("crank", json!({ "joint": hinge("=0") })),
+            ball(
+                "rod",
+                json!({ "repeat": 2, "parent": "crank", "joint": hinge("=1 - 2 * i"),
+                        "pin": { "to": to, "at": [0, "=4 - 2 * i", 0] } })
+            ),
+            ball("piston", json!({ "repeat": 2, "joint": joint })),
+        ])
+    };
+    let slider = json!({ "type": "prismatic", "axis": "y" });
+    let run = json!([{ "name": "run", "duration": 1, "tracks": [
+        { "part": "crank", "keys": [[0, 0], [1, 180]], "ease": "linear" }] }]);
+    let model = jointed(parts("piston", slider.clone()), run.clone()).expect("build");
+    let tracks = &model.animations[0].tracks;
+    assert_eq!(tracks.len(), 5);
+    for (name, end) in [("piston_0", -2.0), ("piston_1", 2.0)] {
+        let track = tracks.iter().find(|t| t.target == name).expect("track");
+        close(track.keys.last().expect("key")[1], end, 1e-3);
+    }
+
+    let error = |parts: Value| jointed(parts, run.clone()).expect_err("fail").to_string();
+    let message = error(parts("pistn", slider));
+    assert!(
+        message.contains("parts[1](i=0).pin") && message.contains("no part `pistn`"),
+        "{message}"
+    );
+    let message = error(parts(
+        "piston",
+        json!({ "type": "prismatic", "axis": "y", "limits": [-0.5, 2] }),
+    ));
+    assert!(
+        message.contains("cannot stay pinned to `piston_0`")
+            && message.contains("limits: `piston_0`"),
+        "{message}"
+    );
+    let message = error(
+        parts("crank", json!({ "type": "prismatic", "axis": "y" }))
+            .as_array()
+            .map(|parts| {
+                let mut parts = parts.clone();
+                parts[1].as_object_mut().expect("part").remove("joint");
+                Value::Array(parts)
+            })
+            .expect("parts"),
+    );
+    assert!(message.contains("nothing to pin"), "{message}");
+}
+
+#[test]
 fn copies_are_held_one_after_another() {
     let parts = json!([
         ball(
