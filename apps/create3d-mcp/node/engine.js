@@ -7,8 +7,12 @@ import { Worker } from "node:worker_threads";
 import { STATE_SIZE } from "./thread.js";
 
 const MOST_THREADS = 16;
-/** In pages of 64 KiB. The module declares the same sizes, see build.sh. */
-const MEMORY = { initial: 256, maximum: 65536, shared: true };
+/** In pages of 64 KiB. The module declares the same sizes, see build.sh.
+
+    It starts with 1 GiB, more than most models need, because it must not grow while several threads work: V8 tells
+    the other threads late, and until then their `memory.copy` and `memory.fill` in the new part fail as "out of
+    bounds". Memory that is not used yet costs nothing but addresses. */
+const MEMORY = { initial: 16384, maximum: 65536, shared: true };
 
 export class Engine {
   #folder;
