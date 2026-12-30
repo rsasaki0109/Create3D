@@ -1,5 +1,7 @@
 //! Round tubes along a curve.
 
+use c3d_core::math::Length;
+
 use crate::Vec3;
 
 /// Segments per group, see `Polygon`.
@@ -86,7 +88,7 @@ impl Tube {
 
     /// Lower bound on the distance to the surface; negative inside.
     pub(crate) fn distance(&self, p: Vec3) -> f64 {
-        let bound = |(low, high, most): &(Vec3, Vec3, f64)| p.distance(p.clamp(*low, *high)) - most;
+        let bound = |(low, high, most): &(Vec3, Vec3, f64)| p.gap(p.clamp(*low, *high)) - most;
         let (mut first, mut closest) = (0, f64::INFINITY);
         for (group, around) in self.boxes.iter().enumerate() {
             let bound = bound(around);
@@ -117,9 +119,9 @@ impl Tube {
             let t = along(index);
             let ((a, ra), (b, rb)) = (self.line[index], self.line[index + 1]);
             if (0.0..=1.0).contains(&t) {
-                *best = best.min(p.distance(a.lerp(b, t)) - (ra + (rb - ra) * t));
+                *best = best.min(p.gap(a.lerp(b, t)) - (ra + (rb - ra) * t));
             } else if t < 0.0 && before.is_some_and(|before| before > 1.0) {
-                *best = best.min(p.distance(a) - ra);
+                *best = best.min(p.gap(a) - ra);
             }
             before = Some(t);
         }
@@ -132,9 +134,9 @@ impl Tube {
             let (center, radius) = self.line[end];
             let offset = p - center;
             // Positive on the side of the tube.
-            let height = offset.dot((self.line[next].0 - center).normalize());
+            let height = offset.dot((self.line[next].0 - center).unit());
             if !self.flat_ends {
-                return (height, offset.length() - radius);
+                return (height, offset.size() - radius);
             }
             let out = (offset.length_squared() - height * height).max(0.0).sqrt();
             let inner = self.wall.map_or(0.0, |wall| radius - wall);

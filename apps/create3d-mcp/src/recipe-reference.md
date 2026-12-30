@@ -17,19 +17,20 @@ Units are meters. +Y is up, +Z faces the viewer in the `front` view. Angles are 
 }
 ```
 
-- `name`: letters, digits, `-`, `_`. Building the same name again updates that model.
-  Only parts whose shape changed are computed again, so small steps are quick.
-- `parts`: each part is one mesh with one surface look, see Surfaces.
-- `resolution`: grid cells along the part's longest side, 8..320, default 96. Flat faces and
-  sharp edges are reproduced at any resolution; raise it for small holes, thin walls and fine
-  curves. A feature needs at least 2 cells.
-- Any number may be an expression string starting with `=`: parameters, `+ - * / ( )`, `pi`,
-  `sin cos tan` (degrees), `sqrt abs floor ceil round min max`.
+- `name`: letters, digits, `-`, `_`. Building the same name again updates that model, computing
+  only parts whose shape changed.
+- `parts`: each part is one mesh with one look, so anything of another color is a part of its own.
+- `resolution`: grid cells along the part's longest side, 8..320, default 96. Flat faces and sharp
+  edges are exact at any resolution; raise it for small holes, thin walls, and fine curves. A
+  feature, also a rounding, needs at least 2 cells. A small part of its own needs fewer cells.
+- `"repeat": 4` builds a part four times, named `leg_0` to `leg_3`, with `i` = 0..3 in expressions.
+- Any number may be an expression starting with `=`: parameters, `+ - * / ( )`, `pi`, `sin cos tan
+  asin acos atan atan2(y, x)` (degrees), `sqrt abs floor ceil round min max`.
 
 Every shape also accepts `at: [x,y,z]`, `rotate: [x,y,z]` (about X, then Y, then Z, around the
 shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
 
-## Primitives (centered on the origin)
+## Shapes (centered on the origin)
 
 | op | fields |
 |---|---|
@@ -39,70 +40,52 @@ shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
 | `cone` | `radius_bottom`, `radius_top` (default 0), `height` (along Y) |
 | `torus` | `radius` (ring), `tube` (thickness radius); lies flat, axis Y |
 | `capsule` | `from: [x,y,z]`, `to: [x,y,z]`, `radius` |
-| `tube` | `points: [[x,y,z],...]` its center line passes through, `radius` or a list with one per point, `wall`, `ends`, `curved`; see Tubes |
-| `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered; see Outlines |
-| `revolve` | `points: [[radius,y],...]` closed outline spun around Y; see Outlines |
-| `gear` | `teeth`, `module`, `height` (along the axis Y), `helix`, `ring`, `pressure_angle`, `backlash`; see Gears |
-| `rack` | `teeth`, `module`, `height` (along Y), `back`; see Gears |
+| `tube` | `points: [[x,y,z],...]` on its center line, `radius` or a list with one per point, `wall`, `ends`, `curved` |
+| `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
+| `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
+| `gear`, `rack` | see topic `gears`; do not draw teeth yourself |
+| `mesh` | an imported mesh, see topic `meshes` |
 
-### Outlines: curves and rounded corners
+| op | combines |
+|---|---|
+| `union`, `intersect` | `children`, `smooth` |
+| `difference` | `children`: first minus all others, `smooth` |
+| `shell` | `child`, `thickness`: hollow, walls grow inward. Subtract an opening to reach the inside |
+| `offset` | `child`, `distance`: grow (+) or shrink (-) |
+| `mirror` | `child`, `axis: "x"/"y"/"z"`: keeps the original and adds its reflection |
+| `linear_array` | `child`, `count`, `step: [x,y,z]` |
+| `polar_array` | `child`, `count`, `axis` (default `"y"`), `angle` (default 360, copies evenly around) |
+
+`smooth` is a blend width in meters; 0 keeps hard edges. It fills or rounds corners where children
+cross. Faces they share stay flat. Children that only come close are bridged. Flush and coplanar
+cutters are fine. `shell` walls can come out thicker where booleans meet underneath.
+
+**Outlines** of `extrude` and `revolve`:
 
 ```json
 { "op": "revolve", "points": [[0, 0], [0.042, 0, 0.002], [0.062, 0.012, "curve"],
   [0.075, 0.045, "curve"], [0.066, 0.073, "curve"], [0.045, 0.09, 0.0015], [0, 0.09]] }
 ```
 
-- `[x, y]` is a sharp corner, `[x, y, 0.002]` a corner rounded with that radius, and
-  `[x, y, "curve"]` a point that a smooth curve passes through.
-- Sides are straight between corners. Next to a `"curve"` point they bend: one curve runs from
-  the last corner through all such points to the next corner. About one point per 45 degrees of
-  turn is enough; many close points make it wavy.
-- A `revolve` point `[0, y, "curve"]` closes a dome or a bowl smoothly at the axis.
-- With all points `"curve"`, the outline is one closed smooth loop.
-- To hollow a pot out evenly, subtract `offset` with a negative `distance` of the same solid
-  outline: `-0.004` leaves walls and floor 4 mm thick. It leaves a lid of 4 mm as well, so
-  subtract a cylinder for the opening too.
+- `[x, y]` is a sharp corner, `[x, y, 0.002]` one rounded with that radius, `[x, y, "curve"]` a point
+  that a smooth curve passes through, from the last corner to the next. About one point per 45
+  degrees of turn is enough; many close points make it wavy. With all points `"curve"`, the
+  outline is a closed smooth loop.
+- A `revolve` point `[0, y, "curve"]` closes a dome or bowl smoothly at the axis.
+- To hollow a pot evenly, subtract `offset` with a negative `distance` of the same solid: `-0.004`
+  leaves walls 4 mm thick, and a lid as well, so subtract a cylinder for the opening too.
 
-### Tubes: handles, spouts, pipes, wires
+**Tubes** for handles, spouts, pipes, wires:
 
 ```json
 { "op": "tube", "points": [[0.05, 0.02, 0], [0.09, 0.04, 0], [0.11, 0.09, 0]], "radius": [0.014, 0.01, 0.007] }
 ```
 
-- The center line is a smooth curve through all points, and the radius changes smoothly between
-  them. Few points are enough: a handle takes about 5. `"curved": false` makes straight pieces
-  with round corners.
-- The ends are cut flat, square to the curve; `"ends": "round"` rounds them.
-- `wall` makes it a pipe, open at both ends, with walls growing inward.
-- A spout on a pot has to open into it. Join a full tube to the solid pot, then subtract the inside
-  of the pot, and a second tube with the same points and smaller radii. Let that one
-  reach a little farther at both ends, so that it cuts all the way through.
-- Keep bends wider than the radius. Where it bends more tightly, the tube runs into itself.
-
-### Gears
-
-```json
-{ "name": "pinion", "joint": { "type": "revolute", "axis": "z" },
-  "shape": { "op": "gear", "teeth": 12, "module": 0.002, "height": 0.01, "rotate": [90, 0, 0] } },
-{ "name": "wheel", "geared": { "to": "pinion" },
-  "joint": { "type": "revolute", "axis": "z", "at": ["=0.002 * (12 + 36) / 2", 0, 0] },
-  "shape": { "op": "gear", "teeth": 36, "module": 0.002, "height": 0.01, "rotate": [90, 0, 0],
-             "at": ["=0.002 * (12 + 36) / 2", 0, 0] } }
-```
-
-- Do not draw teeth yourself. Gears of the same `module` run together, whatever their numbers of
-  teeth. The pitch diameter is `module * teeth`; teeth reach one `module` beyond it, and gaps 1.25
-  below it. Centers are `module * (a + b) / 2` apart, and `(a - b)` inside a ring.
-- `ring: 0.06` makes a ring of that outer radius, with teeth inside.
-- `helix` slants the teeth, in degrees. Two gears side by side need opposite values, a gear in its
-  ring the same. For herringbone gears, stack two halves with opposite `helix`.
-- A `rack` is a straight bar along X with teeth toward -Z, upwards after `"rotate": [90, 0, 0]`. The
-  pitch line goes through its origin, `module * teeth / 2` from the center of its gear. `back` is
-  the thickness below the teeth.
-- `backlash` is the gap between teeth, by default 0.05 modules. For 3D printing, give each gear
-  about 0.0002. Cut holes and spokes with `difference`, and join a hub or a second gear with `union`.
-- A `resolution` of 4 per tooth is the least, 6 or more looks good. Make gears parts of their own.
-- `geared` turns the teeth to fit into each other and makes the gears move together, see Geared.
+- The center line is a smooth curve through all points; a handle takes about 5. `"curved": false`
+  makes straight pieces with round corners. Keep bends wider than the radius.
+- Ends are cut flat; `"ends": "round"` rounds them. `wall` makes a pipe, open at both ends.
+- A spout has to open into its pot: join a full tube to the solid pot, then subtract the inside of the
+  pot and a second tube with smaller radii that reaches a little farther at both ends.
 
 ## Surfaces
 
@@ -110,29 +93,41 @@ Fields of a part, next to `shape`. All colors are linear RGB in 0..1.
 
 | field | meaning |
 |---|---|
-| `color` | base color, `[r,g,b]` or `[r,g,b,opacity]`; multiplies the texture |
+| `color` | `[r,g,b]` or `[r,g,b,opacity]`; multiplies the texture |
 | `metallic` | 0 plastic, wood, paint (default); 1 bare metal |
 | `roughness` | 0 mirror to 1 matte, default 0.6 |
-| `emissive` | light given off, for lamps and screens; each 0..1 as well. Does not light other parts |
-| `texture` | `{ "pattern": "wood", "size": 0.3, "colors": [[r,g,b],[r,g,b]] }` or `{ "image": "label" }` |
+| `emissive` | light given off, `[r,g,b]`; does not light other parts |
+| `texture` | `{ "pattern": "wood", "size": 0.3, "colors": [[r,g,b],[r,g,b]] }` or `{ "image": "label" }` from `image_import` |
 
-- Opacity below 1 is glass: 0 to 0.1 for clear glass, 0.2 to 0.5 for tinted glass or colored
-  plastic. Reflections stay at full strength, so give it a low `roughness`. Light passes straight
-  through, without bending, and frosted glass does not blur. Bodies of glass should be hollow only
-  where the real thing is: every surface facing you covers a little more.
-- `size` is the width of one square tile in meters. Without it one tile covers each side, which
-  suits labels and screens. `turned: true` rotates the texture by 90 degrees.
-- One tile holds: `checker` 2x2 squares, `stripes` one band of each color, `dots` one dot, `grid`
-  one bordered square, `bricks` 6 rows, `wood` 4 planks, `weave` 8x8 threads, and `noise` and
-  `brushed` irregular texture. `colors` is optional.
-- Textures are projected straight from the six sides in the part's own axes, so slanted faces
-  stretch slightly. Images come from `image_import`.
+- Opacity: 0 to 0.1 for clear glass, 0.2 to 0.5 for tinted, with a low `roughness`. Nothing is bent or
+  blurred behind it. Hollow glass only where the real thing is hollow.
+- `size` is the width of one square tile; without it one tile covers each side, as for labels.
+  `turned: true` rotates by 90 degrees. Textures are projected from the six sides of the part.
+- One tile holds: `checker` 2x2 squares, `stripes` one band of each color, `dots` one dot, `grid` one
+  bordered square, `bricks` 6 rows, `wood` 4 planks, `weave` 8x8 threads; also `noise`, `brushed`.
 
-## Joints and animation
+## Reading the result
 
-Model everything assembled; that pose is 0 for every joint. Two part fields build the mechanism:
+- `watertight`, `bad_edges`: closed surface. `shells`: connected surfaces; more than expected means
+  floating pieces or sealed cavities. `max_deviation`: distance between mesh and exact shape.
+- Compare `size`, `min`, `max`, `volume` with what you intended. Coordinates are those of the model
+  with every joint at 0.
+- `measure` finds gaps between parts, boxes, the thinnest wall, material along a line, and what a
+  vessel holds. Prefer it to computing these.
+- `render` drafts are for checking shapes; magenta is the inside of a surface. `look: "studio"` shows
+  materials. It is denoised: the default `samples` are enough for most pictures.
 
-- `parent`: name of the part that carries this one. It follows whatever the parent does.
+## Moving parts
+
+Model everything assembled; that pose is 0 for every joint. `parent` names the part that carries this
+one, and `joint` says how it moves on it:
+`{ "type": "revolute", "axis": "x", "at": [x,y,z], "limits": [-90, 90] }`. The topics tell the rest.
+
+## Topic `motion`: joints and animation
+
+Joints, tracks, loops, checking for collisions. The other topics on moving parts build on it.
+
+- `parent`: the part that carries this one. It follows whatever the parent does.
 - `joint`: `{ "type": "revolute", "axis": "x", "at": [x,y,z], "limits": [-90, 90] }`. `at` is a
   point on the axis in model coordinates, `axis` is `"x"`, `"y"`, `"z"` or a vector. `revolute`
   turns in degrees, counterclockwise when the axis points at you; `prismatic` slides in meters.
@@ -150,11 +145,10 @@ Model everything assembled; that pose is 0 for every joint. Two part fields buil
 
   A front wheel has `steer` about a vertical axis first, then `roll`. All but the last joint get
   invisible parts of their own, here `lid_rise`.
-- A part without a `shape` is invisible. It can carry several parts on one `joint`.
-
-`"repeat": 4` builds a part four times, named `leg_0` to `leg_3`, with `i` = 0..3 in its
-expressions. Unlike `polar_array`, each copy moves on its own. A repeated part whose `parent` is
-also repeated goes with the copy of the same number.
+- A part without a `shape` is invisible. With a `joint`, it carries several parts that move as one
+  but keep their own names, colors, and nodes in exports: give them this `parent` and no `joint`.
+- Unlike copies of `polar_array`, those of `repeat` move on their own. If the `parent` is also
+  repeated, each goes with the copy of the same number.
 
 ```json
 "parts": [
@@ -176,20 +170,22 @@ also repeated goes with the copy of the same number.
   beyond the keys), `linear` (constant speed, for spinning), `step` (jumps).
 - `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
   as `center + swing * sin(...)`, with whole `cycles` per clip. It always loops cleanly.
-- `reach` moves a point and works out the joints itself, `pin` makes the joints of a crank
-  drive or any other linkage follow, and `geared` those of gears, belts, and screws; see below.
+- Do not compute keys that follow from others: `reach` moves a point and works out the joints,
+  `pin` makes linkages follow, `geared` gears, belts, and screws; each is a topic.
 - To loop with `keys`, end in the pose you start in, or on whole turns.
 - Check motion with `render` and `animation`; the image after a build shows the rest pose.
 - Tools call the animation `<recipe name>.<animation name>`.
-- Then call `check_motion`, with the animation and without. It lists parts that motion pushes
-  into each other, and how far each joint can go; set `limits` to that.
+- Then call `check_motion`, with the animation for collisions in it, and without for how far each
+  joint can go; set `limits` to that.
 - Parts may overlap where they turn on each other if one of them is round about the axis there,
   like a pin in a hole. A square peg turning in a block is a collision.
 - `overlaps_at_rest` lists parts that move against each other but overlap in the rest pose, with the
   depth and the place. Motion does not show that mistake. Where one is meant to turn or slide freely
   in the other, separate them; leave only pins that are drawn into their holes on purpose.
 
-### Reach: say where, not how far each joint turns
+## Topic `reach`: say where, not how far each joint turns
+
+Arms, legs, and tools that go to a place or walk.
 
 ```json
 { "part": "hand", "reach": { "point": [0, 0.14, 0.18], "aim": { "axis": [0, -1, 0] },
@@ -217,7 +213,9 @@ also repeated goes with the copy of the same number.
 - A build fails if a point is out of reach, saying how close it gets and which joints are at their
   limits, or if joints would have to jump, as when passing right over a turntable's axis.
 
-### Pin: linkages that move together
+## Topic `linkages`: `pin`
+
+Cranks, pistons, bar linkages, hydraulic cylinders, pins in slots.
 
 A part hangs off one `parent`. Where a mechanism closes a loop, `pin` ties it to a second part, and
 the joints in the loop follow whatever moves one of them. Do not compute their keys:
@@ -245,9 +243,34 @@ the joints in the loop follow whatever moves one of them. Do not compute their k
 - A build fails if the parts would come apart, saying when and by how much: a bar is too short, or a
   joint is at its limits. `check_motion` without an animation shows how far each joint of a
   linkage can go, with the others following (`along`).
-- See `samples/recipes/engine.json`.
 
-### Geared: gears, racks, belts, screws
+## Topic `gears`: `gear`, `rack`, `geared`
+
+Teeth and trains of gears, belts, chains, screws.
+
+```json
+{ "name": "pinion", "joint": { "type": "revolute", "axis": "z" },
+  "shape": { "op": "gear", "teeth": 12, "module": 0.002, "height": 0.01, "rotate": [90, 0, 0] } },
+{ "name": "wheel", "geared": { "to": "pinion" },
+  "joint": { "type": "revolute", "axis": "z", "at": ["=0.002 * (12 + 36) / 2", 0, 0] },
+  "shape": { "op": "gear", "teeth": 36, "module": 0.002, "height": 0.01, "rotate": [90, 0, 0],
+             "at": ["=0.002 * (12 + 36) / 2", 0, 0] } }
+```
+
+- Gears of the same `module` run together, whatever their numbers of
+  teeth. The pitch diameter is `module * teeth`; teeth reach one `module` beyond it, and gaps 1.25
+  below it. Centers are `module * (a + b) / 2` apart, and `(a - b)` inside a ring.
+- `ring: 0.06` makes a ring of that outer radius, with teeth inside.
+- `helix` slants the teeth, in degrees. Two gears side by side need opposite values, a gear in its
+  ring the same. For herringbone gears, stack two halves with opposite `helix`.
+- A `rack` is a straight bar along X with teeth toward -Z, upwards after `"rotate": [90, 0, 0]`. The
+  pitch line goes through its origin, `module * teeth / 2` from the center of its gear. `back` is
+  the thickness below the teeth.
+- `backlash` is the gap between teeth, by default 0.05 modules. For 3D printing, give each gear
+  about 0.0002. Cut holes and spokes with `difference`, and join a hub or a second gear with `union`.
+- A `resolution` of 4 per tooth is the least, 6 or more looks good. Make gears parts of their own.
+
+`geared` turns teeth until they fit into each other and makes joints move together:
 
 ```json
 { "name": "planet", "repeat": 3, "parent": "carrier", "geared": [{ "to": "sun" }, { "to": "ring" }], ... }
@@ -263,15 +286,17 @@ the joints in the loop follow whatever moves one of them. Do not compute their k
   still. Then give a track to one joint of the train, and the others follow. Do not compute their keys.
 - With `ratio`, for belts, chains, bevel and worm gears, screws, or two jaws, this joint moves by
   `ratio` times the value of the other, in degrees or meters. Negative turns the other way. Teeth
-  are not fitted then. For parts with a list of joints, `joint` and `to_joint` name them.
+  are not fitted then. For parts with a list of joints, `joint` (of this part) and
+  `to_joint` name them.
 - Planetary gears: put the planets on a carrier and gear them to sun and ring. Two of sun, carrier,
   and ring decide the third: leave out the `joint` of what stands still, or give it
   `"keys": [[0, 0]]`. The teeth of the ring are `sun + 2 * planet`, and for even spacing
   `sun + ring` must be divisible by the number of planets.
 - Gears drive linkages with `pin` and the other way round.
-- See `samples/recipes/planetary.json` and `clock.json`.
 
-### Held: pick up, carry, put down
+## Topic `held`: pick up, carry, put down
+
+Things that a hand or gripper takes along.
 
 ```json
 { "part": "cup", "held": [ { "by": "hand", "from": 0.7, "to": 2.1 } ] }
@@ -286,9 +311,10 @@ the joints in the loop follow whatever moves one of them. Do not compute their k
 - `check_motion` returns `grips`: `gap_when_taken` is the distance to the holder, `gap_when_left` to
   the closest other part. Both should be about 0, or the part jumps along at a distance or floats.
 - When a clip loops, things snap back to where they started, unless you bring them back.
-- See `samples/recipes/stacker.json`.
 
-## Imported meshes
+## Topic `meshes`: shapes from files
+
+STL, GLB, and Collada files, or things in the scene, to cut and join.
 
 `{ "op": "mesh", "name": "engine" }` uses a mesh brought in with `mesh_import`. It works
 anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `rotate`, `scale`.
@@ -298,38 +324,3 @@ anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `r
   from the result; start at `resolution` 160 or more for detailed meshes.
 - Materials, colors and UVs are not carried over. Leaky meshes work, but holes get capped.
 - To modify only one area, `intersect` and `difference` with boxes to split the mesh into parts.
-
-## Combining
-
-| op | fields |
-|---|---|
-| `union` | `children`, `smooth` |
-| `difference` | `children`: first minus all others, `smooth` |
-| `intersect` | `children`, `smooth` |
-| `shell` | `child`, `thickness`: hollow, walls grow inward. Subtract an opening to reach the inside |
-| `offset` | `child`, `distance`: grow (+) or shrink (-) |
-| `mirror` | `child`, `axis: "x"/"y"/"z"`: keeps the original and adds its reflection |
-| `linear_array` | `child`, `count`, `step: [x,y,z]` |
-| `polar_array` | `child`, `count`, `axis` (default `"y"`), `angle` (default 360) |
-
-`smooth` is a blend width in meters; 0 keeps hard edges. It fills or rounds where children cross,
-fading out between one and two widths from there, and leaves the rest as it is. Children that
-only come close are bridged. Flush and coplanar cutters are fine. A wide blend that starts close
-to a rim or base reaches it: trim it flat afterwards, by subtracting a cylinder or box beyond it
-in an outer `difference` without `smooth`.
-`shell` walls can come out thicker than asked where booleans meet underneath.
-
-## Reading the result
-
-- `watertight`, `bad_edges`: closed manifold surface.
-- `shells`: connected surfaces. More than expected means floating pieces or sealed cavities.
-- Measurements are in model coordinates with every joint at 0.
-- `size`, `min`, `max`, `volume`, `area`: check them against what you intended.
-- `measure` finds the smallest gap between parts, also during an animation, the box around parts,
-  the thinnest wall, the material along a line, and how much a vessel holds up to where it runs
-  over. Prefer it to computing these from the recipe. For gaps and boxes a part includes everything
-  attached to it without a joint, so one gap is enough for each two assemblies that move.
-- `max_detail_loss`: only with imported meshes, see above.
-- `max_deviation`: sampled distance between mesh and exact shape.
-- `render` with `look: "studio"` shows materials with shadows and reflections; use drafts for checking shapes.
-- In drafts, magenta means you are looking at the inside of a surface.

@@ -1,0 +1,137 @@
+//! Rounds the corners where shapes meet.
+//!
+//! A plain smooth minimum lifts surfaces wherever two shapes are close to each other, also
+//! where they share a face. There is only something to fill where their surfaces face
+//! different ways, so the blend is as wide as that calls for.
+
+use c3d_core::math::Length;
+
+use crate::seam::Seam;
+use crate::Vec3;
+
+/// Steps for directions, in widths.
+const STEP: f64 = 1e-3;
+
+/// How neighbors in a list of children are joined.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Blend {
+    pub(crate) width: f64,
+    /// For each child but the first: where it crosses the ones before it.
+    /// Children without a crossing are drawn toward the others wherever they come close.
+    pub(crate) seams: Vec<Option<Seam>>,
+}
+
+impl Blend {
+    /// How far around a place distances matter there.
+    pub(crate) fn reach(&self) -> f64 {
+        self.width * STEP * 2.0
+    }
+
+    pub(crate) fn map(&self, change: impl Fn(Vec3) -> Vec3) -> Self {
+        let seams = self.seams.iter();
+        Self {
+            width: self.width,
+            seams: seams
+                .map(|seam| seam.as_ref().map(|seam| seam.map(&change)))
+                .collect(),
+        }
+    }
+
+    /// Smallest of the distances to children at `p`, with corners between them filled.
+    ///
+    /// `children` are numbers of children, and `distance` is that to one of them at a place.
+    /// `outside` tells that corners are outside of all children, as in a union. Inside, the
+    /// direction to the closest surface jumps halfway between faces, so blends there cannot
+    /// depend on it.
+    pub(crate) fn least(
+        &self,
+        children: impl Iterator<Item = usize>,
+        distance: impl Fn(usize, Vec3) -> f64,
+        p: Vec3,
+        outside: bool,
+    ) -> f64 {
+        let width = self.width;
+        if width <= 0.0 {
+            return children.fold(f64::INFINITY, |least, i| least.min(distance(i, p)));
+        }
+        let facing = |child: usize| {
+            let slope = slope(|p| distance(child, p), p, width * STEP);
+            slope.unit_or(Vec3::ZERO)
+        };
+        let mut least = f64::INFINITY;
+        let mut side = Side::Of(usize::MAX);
+        for child in children {
+            let other = distance(child, p);
+            let seam = child.checked_sub(1).and_then(|i| self.seams[i].as_ref());
+            let share = if (least - other).abs() >= width {
+                0.0
+            } else {
+                seam.map_or(1.0, |seam| seam.share(p, width))
+            };
+            if share <= 0.0 {
+                if other < least {
+                    (least, side) = (other, Side::Of(child));
+                }
+                continue;
+            }
+            if !outside {
+                least = smooth_min(least, other, width * share);
+                continue;
+            }
+            let a = match side {
+                Side::Of(child) => facing(child),
+                Side::Facing(normal) => normal,
+            };
+            let b = facing(child);
+            // An arc between surfaces reaches as far as this from the corner. It is all of
+            // the width at a right angle. Farther inside, directions jump and do not count.
+            let share = if seam.is_some() {
+                let needed = (1.0 - a.dot(b)).clamp(0.0, 1.0);
+                let depth = (-least.min(other) / (width * 0.25)).clamp(0.0, 1.0);
+                share * (needed + (1.0 - needed) * depth)
+            } else {
+                share
+            };
+            let k = width * share;
+            // How much the closer one counts.
+            let near = if k > 0.0 {
+                (0.5 + 0.5 * (least - other).abs() / k).min(1.0)
+            } else {
+                1.0
+            };
+            let toward = if least <= other { near } else { 1.0 - near };
+            side = Side::Facing((a * toward + b * (1.0 - toward)).unit_or(a));
+            least = smooth_min(least, other, k);
+        }
+        least
+    }
+}
+
+/// Which way the surface of the children so far faces.
+#[derive(Clone, Copy)]
+enum Side {
+    /// As that of one child, not looked up so far.
+    Of(usize),
+    Facing(Vec3),
+}
+
+/// Slope of a field.
+fn slope(field: impl Fn(Vec3) -> f64, p: Vec3, step: f64) -> Vec3 {
+    let corners = [
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(1.0, -1.0, -1.0),
+        Vec3::new(-1.0, 1.0, -1.0),
+        Vec3::new(-1.0, -1.0, 1.0),
+    ];
+    let slopes = corners.map(|corner| corner * field(p + corner * step));
+    slopes.into_iter().sum::<Vec3>() / (step * 4.0)
+}
+
+/// Quadratic polynomial smooth minimum; exact `min` when `k` is zero.
+pub(crate) fn smooth_min(a: f64, b: f64, k: f64) -> f64 {
+    if k <= 0.0 {
+        return a.min(b);
+    }
+    let h = (k - (a - b).abs()).max(0.0) / k;
+    a.min(b) - h * h * k * 0.25
+}

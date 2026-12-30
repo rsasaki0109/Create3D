@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use c3d_asset_mesh::MeshAssetData;
+use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 
 use crate::local::Local;
@@ -25,7 +26,7 @@ pub fn render_mesh(
         .iter()
         .map(|t| {
             let [a, b, c] = t.map(|v| mesh.positions[v as usize]);
-            (b - a).cross(c - a).normalize_or_zero()
+            (b - a).cross(c - a).unit_or(Vec3::ZERO)
         })
         .collect();
     let mut corners: Vec<Vec<(usize, usize)>> = vec![Vec::new(); mesh.positions.len()];
@@ -113,7 +114,7 @@ fn split_vertex(
     // Reduce the shape to what the samples can see, once for those close by.
     let reach = around
         .iter()
-        .map(|(face, slot)| inward(*face, *slot).0.length());
+        .map(|(face, slot)| inward(*face, *slot).0.size());
     let reach = reach.fold(cell * 0.25, f64::max) + cell * 0.01;
     let shape = shape.within(p, reach).0;
     let close = shape.within(p, cell * 0.26).0;
@@ -128,20 +129,20 @@ fn split_vertex(
         for ((face, slot), _) in around.iter().zip(&group).filter(|(_, g)| **g == id) {
             // Sample just inside the face: at a crease the gradient is ambiguous.
             let (inward, a, b) = inward(*face, *slot);
-            let nudge = inward * (cell * 0.25 / inward.length()).min(0.5);
+            let nudge = inward * (cell * 0.25 / inward.size()).min(0.5);
             let exact = close.normal(p + nudge, cell * 1e-3);
             let facing = normals[*face];
             // Reject the gradient when it belongs to the surface beyond a crease.
             let usable = exact.dot(facing) >= CREASE_COS;
             // Slivers along rims have unreliable normals, but no area.
-            let area = a.cross(b).length();
+            let area = a.cross(b).size();
             normal += if usable { exact } else { facing } * a.angle_between(b) * area;
             // The vertex itself may already be a little way up the rounded edge.
             let is_flat = |share: f64| {
                 let exact = shape.normal(p + inward * share, cell * 1e-3);
                 exact.dot(facing) >= FLAT_COS
             };
-            let width = area / a.length().max(b.length()).max(a.distance(b));
+            let width = area / a.size().max(b.size()).max(a.distance(b));
             if width > cell * 0.05 && is_flat(0.5) && is_flat(1.0) {
                 // Finely divided outlines have flat facets, too, but several of them meet.
                 flats_agree &= flat.is_none_or(|flat| flat.dot(facing) >= FLAT_COS);
@@ -154,7 +155,7 @@ fn split_vertex(
             // Where a flat face runs into a rounded edge, anything but its own normal would
             // tint it far beyond the edge, as its triangles are large.
             let normal = flat.filter(|_| flats_agree && wide).unwrap_or(normal);
-            out.push((normal.normalize_or(Vec3::Y), users));
+            out.push((normal.unit_or(Vec3::Y), users));
         }
     }
     out

@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use c3d_core::math::{DQuat, DVec2};
+use c3d_core::math::{DQuat, DVec2, Length};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::blend::{smooth_min, Blend};
 use crate::gear::{Gear, Placed, Teeth};
 use crate::outline::{trace, OutlinePoint};
 use crate::polygon::Polygon;
@@ -88,39 +89,6 @@ pub(crate) enum Op {
         field: Arc<MeshField>,
         flip: Vec3,
     },
-}
-
-/// How neighbors in a list of children are joined.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Blend {
-    pub(crate) width: f64,
-    /// For each child but the first: where it crosses the ones before it. The blend stays
-    /// there. Without a crossing it is wherever they come close.
-    seams: Vec<Option<Seam>>,
-}
-
-impl Blend {
-    /// Smooth minimum of two values at `p`, the second one from child `index`.
-    fn min(&self, a: f64, b: f64, index: usize, p: Vec3) -> f64 {
-        if (a - b).abs() >= self.width {
-            return a.min(b);
-        }
-        let share = match &self.seams[index - 1] {
-            Some(seam) => seam.share(p, self.width),
-            None => 1.0,
-        };
-        smooth_min(a, b, self.width * share)
-    }
-
-    fn map(&self, change: impl Fn(Vec3) -> Vec3) -> Self {
-        let seams = self.seams.iter();
-        Self {
-            width: self.width,
-            seams: seams
-                .map(|seam| seam.as_ref().map(|seam| seam.map(&change)))
-                .collect(),
-        }
-    }
 }
 
 /// JSON form of an operation, after `at`, `rotate` and `scale` are taken off.
@@ -517,27 +485,27 @@ impl Op {
         match self {
             Op::Box { half, round } => {
                 let q = p.abs() - (*half - Vec3::splat(*round));
-                q.max(Vec3::ZERO).length() + q.max_element().min(0.0) - round
+                q.max(Vec3::ZERO).size() + q.max_element().min(0.0) - round
             }
-            Op::Sphere { radius } => p.length() - radius,
+            Op::Sphere { radius } => p.size() - radius,
             Op::Cylinder {
                 radius,
                 half,
                 round,
             } => {
                 let q = DVec2::new(
-                    DVec2::new(p.x, p.z).length() - (radius - round),
+                    DVec2::new(p.x, p.z).size() - (radius - round),
                     p.y.abs() - (half - round),
                 );
-                q.max(DVec2::ZERO).length() + q.max_element().min(0.0) - round
+                q.max(DVec2::ZERO).size() + q.max_element().min(0.0) - round
             }
             Op::Torus { radius, tube } => {
-                DVec2::new(DVec2::new(p.x, p.z).length() - radius, p.y).length() - tube
+                DVec2::new(DVec2::new(p.x, p.z).size() - radius, p.y).size() - tube
             }
             Op::Capsule { from, to, radius } => {
                 let axis = *to - *from;
                 let t = ((p - *from).dot(axis) / axis.length_squared()).clamp(0.0, 1.0);
-                (p - *from - axis * t).length() - radius
+                (p - *from - axis * t).size() - radius
             }
             Op::Tube(tube) => tube.distance(p),
             Op::Extrude { outline, half } => {
@@ -545,10 +513,10 @@ impl Op {
                     outline.distance(DVec2::new(p.x, p.y), false),
                     p.z.abs() - half,
                 );
-                q.max(DVec2::ZERO).length() + q.max_element().min(0.0)
+                q.max(DVec2::ZERO).size() + q.max_element().min(0.0)
             }
             Op::Revolve { outline } => {
-                let q = DVec2::new(DVec2::new(p.x, p.z).length(), p.y);
+                let q = DVec2::new(DVec2::new(p.x, p.z).size(), p.y);
                 outline.distance(q, true)
             }
             Op::Gear(gear) => gear.distance(p),
@@ -628,7 +596,7 @@ impl Op {
                         }
                     },
                 );
-                // A smooth union bulges by at most smooth/4 per blend.
+                // Blends bulge by at most this much each.
                 let grow = Vec3::splat(smooth.width * 0.25 * (children.len() - 1) as f64);
                 (lo - grow, hi + grow)
             }
@@ -666,7 +634,7 @@ pub(crate) fn normal(distance: impl Fn(Vec3) -> f64, p: Vec3, step: f64) -> Vec3
     .into_iter()
     .map(|d| d * distance(p + d * step))
     .sum::<Vec3>()
-    .normalize_or_zero()
+    .unit_or(Vec3::ZERO)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -677,25 +645,43 @@ pub(crate) enum Join {
 }
 
 impl Join {
-    /// Join the distances to the children so far and to child `index`.
-    pub(crate) fn apply(self, blend: &Blend, a: f64, b: f64, index: usize, p: Vec3) -> f64 {
+    /// Whether child `index` counts with its inside out, for all to be joined as a union.
+    fn turns(self, index: usize) -> bool {
         match self {
-            Join::Union => blend.min(a, b, index, p),
-            Join::Intersect => -blend.min(-a, -b, index, p),
-            Join::Difference => -blend.min(-a, b, index, p),
+            Join::Union => false,
+            Join::Intersect => true,
+            Join::Difference => index == 0,
+        }
+    }
+
+    /// Join children, given their numbers and the distance to one of them at a place.
+    pub(crate) fn all(
+        self,
+        blend: &Blend,
+        children: impl Iterator<Item = usize>,
+        distance: impl Fn(usize, Vec3) -> f64,
+        p: Vec3,
+    ) -> f64 {
+        let turned = |i: usize, p: Vec3| {
+            let distance = distance(i, p);
+            if self.turns(i) {
+                -distance
+            } else {
+                distance
+            }
+        };
+        let least = blend.least(children, turned, p, self == Join::Union);
+        if self == Join::Union {
+            least
+        } else {
+            -least
         }
     }
 }
 
-/// Distance to the first children taken together, as many as there are.
+/// Distance to children taken together.
 fn joined(children: &[Shape], blend: &Blend, join: Join, p: Vec3) -> f64 {
-    let Some((first, others)) = children.split_first() else {
-        return f64::INFINITY;
-    };
-    let start = first.distance(p);
-    others.iter().enumerate().fold(start, |a, (i, child)| {
-        join.apply(blend, a, child.distance(p), i + 1, p)
-    })
+    join.all(blend, 0..children.len(), |i, p| children[i].distance(p), p)
 }
 
 /// See `Shape::range`.
@@ -721,35 +707,26 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
     if width <= 0.0 {
         return blend;
     }
+    let sharp = Blend::default();
     let mut around = children[0].bounds();
     for (i, child) in children.iter().enumerate().skip(1) {
         let (low, high) = child.bounds();
-        let grow = Vec3::splat(width * 0.25);
         let seam = Seam::find(
-            (&|p| joined(&children[..i], &blend, join, p), &|p| {
+            (&|p| joined(&children[..i], &sharp, join, p), &|p| {
                 child.distance(p)
             }),
-            (&|p| range_of(&children[..i], width, join, p), &|p| {
+            (&|p| range_of(&children[..i], 0.0, join, p), &|p| {
                 child.range(p)
             }),
-            (around.0.max(low - grow), around.1.min(high + grow)),
+            (around.0.max(low), around.1.min(high)),
             width,
         );
         blend.seams.push(seam);
         if join == Join::Union {
-            around = (around.0.min(low) - grow, around.1.max(high) + grow);
+            around = (around.0.min(low), around.1.max(high));
         }
     }
     blend
-}
-
-/// Quadratic polynomial smooth minimum; exact `min` when `k` is zero.
-pub(crate) fn smooth_min(a: f64, b: f64, k: f64) -> f64 {
-    if k <= 0.0 {
-        return a.min(b);
-    }
-    let h = (k - (a - b).abs()).max(0.0) / k;
-    a.min(b) - h * h * k * 0.25
 }
 
 struct Context<'a> {
@@ -817,12 +794,9 @@ fn parse(
             Err(SolidError::new(path, "`smooth` must not be negative"))
         }
     };
-    let mut list = |children: Vec<Value>, least: usize| -> Result<Vec<Shape>, SolidError> {
-        if children.len() < least {
-            return Err(SolidError::new(
-                path,
-                format!("needs at least {least} children, got {}", children.len()),
-            ));
+    let mut list = |children: Vec<Value>| -> Result<Vec<Shape>, SolidError> {
+        if children.is_empty() {
+            return Err(SolidError::new(path, "`children` is empty"));
         }
         children
             .into_iter()
@@ -998,7 +972,7 @@ fn parse(
         }
         RawOp::Union { children, smooth } => {
             blend(smooth)?;
-            let children = list(children, 1)?;
+            let children = list(children)?;
             Op::Union {
                 smooth: blended(&children, smooth, Join::Union),
                 children,
@@ -1006,7 +980,7 @@ fn parse(
         }
         RawOp::Difference { children, smooth } => {
             blend(smooth)?;
-            let children = list(children, 2)?;
+            let children = list(children)?;
             Op::Difference {
                 smooth: blended(&children, smooth, Join::Difference),
                 children,
@@ -1014,7 +988,7 @@ fn parse(
         }
         RawOp::Intersect { children, smooth } => {
             blend(smooth)?;
-            let children = list(children, 2)?;
+            let children = list(children)?;
             Op::Intersect {
                 smooth: blended(&children, smooth, Join::Intersect),
                 children,

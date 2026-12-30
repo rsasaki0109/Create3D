@@ -14,9 +14,56 @@ use serde_json::{json, Map, Value};
 
 const REFERENCE: &str = include_str!("recipe-reference.md");
 
+/// The part of the reference that every recipe needs, and the topics: name, text.
+fn reference() -> (&'static str, Vec<(&'static str, &'static str)>) {
+    let mut pieces = REFERENCE.split("\n## Topic `");
+    let basics = pieces.next().unwrap_or_default();
+    let topics = pieces.filter_map(|piece| piece.split_once('`')).collect();
+    (basics, topics)
+}
+
+#[derive(Deserialize)]
+struct RecipeReference {
+    #[serde(default)]
+    topics: Vec<String>,
+}
+
+fn recipe_reference(args: RecipeReference) -> ToolResult {
+    let (basics, topics) = reference();
+    if args.topics.is_empty() {
+        let mut answer = format!("{basics}\n## Topics: read those you need before using them\n\n");
+        answer +=
+            "Call `recipe_reference` with, for example, `\"topics\": [\"motion\", \"gears\"]`.\n\n";
+        for (name, content) in &topics {
+            // Title, then a paragraph on what it is about.
+            let mut paragraphs = content.split("\n\n");
+            let title = paragraphs
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches(':');
+            let about = paragraphs.next().unwrap_or_default().replace('\n', " ");
+            answer += &format!("- `{name}`:{title}. {about}\n");
+        }
+        return Ok(vec![text(answer)]);
+    }
+    let known = |name: &String| topics.iter().any(|(topic, _)| topic == name);
+    if let Some(name) = args.topics.iter().find(|name| !known(name)) {
+        let names: Vec<_> = topics.iter().map(|(name, _)| *name).collect();
+        return Err(format!(
+            "no topic `{name}`; there are: {}",
+            names.join(", ")
+        ));
+    }
+    let wanted = topics
+        .iter()
+        .filter(|(topic, _)| args.topics.iter().any(|name| name == topic))
+        .map(|(name, content)| format!("## `{name}`{}\n", content.trim_end()));
+    Ok(vec![text(wanted.collect::<Vec<_>>().join("\n"))])
+}
+
 pub const INSTRUCTIONS: &str = "\
-Create3D models 3D objects from JSON recipes. Work in a loop: call `recipe_reference` once, \
-`model_build` a recipe, look at the returned image and measurements, then correct it with \
+Create3D models 3D objects from JSON recipes. Work in a loop: call `recipe_reference` once, and \
+again with the topics a model needs, `model_build` a recipe, look at the returned image and measurements, then correct it with \
 `model_set_parameters` or another `model_build` under the same name. `measure` finds gaps, wall thickness, and capacity. `render` shows other \
 angles, or an animation at several times; `mesh_import` brings in existing meshes to modify; `export` writes GLB, USD, or an animated GIF. `project` is a directory path, created on first build.";
 
@@ -39,6 +86,9 @@ pub fn definitions() -> Value {
         "type": "integer", "minimum": 64, "maximum": 2048,
         "description": "Pixels per view, default 384"
     });
+    let views_too = json!({
+        "type": "array", "items": { "type": "string" }, "description": "As in render"
+    });
     let vec3 = |text: &str| {
         json!({
             "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3,
@@ -60,9 +110,11 @@ pub fn definitions() -> Value {
     json!([
         tool(
             "recipe_reference",
-            "Recipe format: primitives, booleans, arrays, expressions. Read before modeling.",
+            "Recipe format. Read before modeling: without `topics` the basics and what topics \
+             there are, with `topics` only those.",
             true,
-            json!({}),
+            json!({ "topics": { "type": "array", "items": { "type": "string", "enum":
+                reference().1.iter().map(|(name, _)| *name).collect::<Vec<_>>() } } }),
             &[]
         ),
         tool(
@@ -74,7 +126,7 @@ pub fn definitions() -> Value {
             json!({
                 "project": project,
                 "recipe": { "type": "object", "description": "See recipe_reference" },
-                "views": views, "size": size
+                "views": views_too, "size": size
             }),
             &["project", "recipe"]
         ),
@@ -89,7 +141,7 @@ pub fn definitions() -> Value {
                     "type": "object",
                     "description": "Parameter names to new numbers or \"=expressions\""
                 },
-                "views": views, "size": size
+                "views": views_too, "size": size
             }),
             &["project", "model", "parameters"]
         ),
@@ -145,7 +197,7 @@ pub fn definitions() -> Value {
                 "draft (default): instant, outlined, back faces in magenta; best for checking shapes. \
                  studio: soft shadows, reflections, and bounced light, some seconds per image; for \
                  judging materials and for final pictures" },
-            "samples": { "type": "integer", "description": "Light paths per pixel in studio. Default 32" },
+            "samples": { "type": "integer", "description": "Light paths per pixel in studio, at most. The default, 32, is denoised and enough for most pictures; time grows with it" },
             "floor": { "type": "boolean", "description":
                 "Stand the scene on a floor that takes its shadow in studio. Default true" } }),
             &["project"]
@@ -175,9 +227,9 @@ pub fn definitions() -> Value {
             "check_motion",
             "Find parts that run into each other when joints move, with depth, place, time, and \
              joint values, plus a close-up of the worst case. With `animation`, checks all of it; \
-             without, moves each joint alone, with what is pinned or geared to it, and returns how far it can go. Parts that move \
-             against each other but overlap already with every joint at 0 are listed apart, in \
-             `overlaps_at_rest`: right for a pin drawn into its hole, else a mistake.",
+             without, moves each joint alone, with what is pinned or geared to it, and returns \
+             how far it can go. `overlaps_at_rest`: parts that move against each other but \
+             overlap with every joint at 0, right only for a pin drawn into its hole.",
             true,
             json!({
                 "project": project,
@@ -190,18 +242,17 @@ pub fn definitions() -> Value {
         ),
         tool(
             "measure",
-            "Measure what is there, instead of computing it: the smallest gap between two parts \
-             (over a whole `animation`, if given), the box around parts, the thinnest wall of a part, the material \
-             along a line, and how much a vessel holds before it runs over, and where. Uses \
-             world coordinates with every joint at 0. Ask for several things at once.",
+            "Measure what is there, instead of computing it: gaps between parts, also over a whole \
+             `animation`, boxes, the thinnest wall, the material along a line, and what a vessel \
+             holds. World coordinates with every joint at 0. Ask for several things at once.",
             true,
             json!({
                 "project": project,
                 "gaps": { "type": "array", "items": {
                     "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
-                    "description": "Pairs of part names, each measured with everything attached to it that does not move against it; no need to list those pieces, `pieces` names the closest ones. To measure a piece alone, name it. Returns `gap`, 0 with `overlap` as the depth if they overlap, and the closest points" },
+                    "description": "Pairs of part names, each with everything attached to it that does not move against it; `pieces` names the closest ones. Name such a piece to measure it alone. Returns `gap`, or 0 and the depth as `overlap`, and the closest points" },
                 "animation": { "type": "string",
-                    "description": "For `gaps`: find the smallest gap at any time, and when. `largest_gap` is how far apart they get. Also for `boxes` with a `time`" },
+                    "description": "For `gaps`: the smallest at any time, and when, and `largest_gap`. For `boxes`: with `time`" },
                 "boxes": { "type": "array", "items": {
                     "type": "object", "additionalProperties": false,
                     "properties": {
@@ -288,7 +339,7 @@ pub fn definitions() -> Value {
 /// Run a tool. `None` means there is no tool with that name.
 pub fn call(name: &str, arguments: Value) -> Option<ToolResult> {
     Some(match name {
-        "recipe_reference" => Ok(vec![text(REFERENCE)]),
+        "recipe_reference" => parse(arguments).and_then(recipe_reference),
         "model_build" => parse(arguments).and_then(model_build),
         "model_set_parameters" => parse(arguments).and_then(model_set_parameters),
         "model_get" => parse(arguments).and_then(model_get),

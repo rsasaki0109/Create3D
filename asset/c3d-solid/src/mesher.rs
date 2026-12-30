@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 
 use crate::local::Local;
@@ -230,7 +231,7 @@ impl<'a> Grid<'a> {
         let (a, b) = (self.point(low), self.point(last));
         let center = (a + b) * 0.5;
         let extent = [high[0] - low[0], high[1] - low[1], high[2] - low[2]];
-        let radius = (b - a).length() * 0.5 * (1.0 + 1e-9);
+        let radius = (b - a).size() * 0.5 * (1.0 + 1e-9);
         let single = extent == [1, 1, 1];
         let (local, (least, most)) = if single {
             (None, (0.0, 0.0))
@@ -572,7 +573,7 @@ fn offset(cell: [usize; 3], corner: usize) -> [usize; 3] {
 
 fn fan(mesh: &mut Indexed, ring: &[u32]) {
     let p = |i: usize| mesh.positions[ring[i] as usize];
-    let area = |a: usize, b: usize, c: usize| (p(b) - p(a)).cross(p(c) - p(a)).length();
+    let area = |a: usize, b: usize, c: usize| (p(b) - p(a)).cross(p(c) - p(a)).size();
     if ring.len() == 4 {
         // Take the diagonal whose worse triangle is better.
         if area(0, 1, 2).min(area(0, 2, 3)) >= area(1, 2, 3).min(area(1, 3, 0)) {

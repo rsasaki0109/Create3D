@@ -5,7 +5,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use c3d_core::math::DVec2;
+use c3d_core::math::{DVec2, Length};
 
 use crate::polygon::Polygon;
 use crate::Vec3;
@@ -83,7 +83,7 @@ impl HalfTooth {
         let step = TAU / f64::from(self.teeth);
         let angle = p.y.atan2(p.x);
         let beside = (angle - (angle / step).round() * step).abs();
-        let p = DVec2::from_angle(beside) * p.length();
+        let p = DVec2::from_angle(beside) * p.size();
         let edges = self.line.windows(2).map(|edge| {
             let along = edge[1] - edge[0];
             let t = ((p - edge[0]).dot(along) / along.length_squared()).clamp(0.0, 1.0);
@@ -226,7 +226,7 @@ impl Gear {
         let teeth = self.outline.distance(flat, turn);
         let side = match self.form {
             Form::Wheel | Form::Rack(_) => teeth,
-            Form::Ring(radius) => (flat.length() - radius).max(-teeth),
+            Form::Ring(radius) => (flat.size() - radius).max(-teeth),
         };
         // Slanted teeth are closer than they look at one height.
         let side = if self.helix == 0.0 {
@@ -236,7 +236,7 @@ impl Gear {
             side / (1.0 + (self.helix * around).powi(2)).sqrt()
         };
         let q = DVec2::new(side, p.y.abs() - self.half);
-        q.max(DVec2::ZERO).length() + q.max_element().min(0.0)
+        q.max(DVec2::ZERO).size() + q.max_element().min(0.0)
     }
 
     pub(crate) fn bounds(&self) -> (Vec3, Vec3) {
@@ -312,7 +312,7 @@ fn wheel_outline(teeth: &Teeth) -> Outline {
     let lowest = if undercut {
         base
     } else {
-        DVec2::new(root, ROOT * m / angle.tan()).length()
+        DVec2::new(root, ROOT * m / angle.tan()).size()
     };
     let gap = |r: f64| {
         if r < lowest {
@@ -497,8 +497,8 @@ impl Placed {
                         format!("the ring needs more teeth than what turns in it: {what}"),
                     ));
                 }
-                let direction = flat.normalize_or_zero();
-                (inside.map(|s| direction * s), wanted, flat.length())
+                let direction = flat.unit_or(Vec3::ZERO);
+                (inside.map(|s| direction * s), wanted, flat.size())
             }
         };
         // Inside a ring, teeth hit each other when the centers are too close to the ring's.

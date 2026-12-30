@@ -451,7 +451,7 @@ fn render_view(
         Look::Draft => render_draft(&triangles, &camera, framing, size),
         Look::Studio { samples, floor } => {
             let stage = Stage::with_camera(triangles, camera, framing, floor, size);
-            stage.develop(&stage.expose(0..samples))
+            stage.develop(&stage.expose_up_to(samples))
         }
     }
 }

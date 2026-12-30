@@ -16,11 +16,14 @@ AI agents can model without Blender.
 - **Measuring** — `measure` finds the smallest gap between parts, also during an animation, the thinnest wall, the material along a line, and how much a vessel holds before it runs over, and where
 - **Tubes** — the `tube` shape follows a smooth curve through a few points, with a radius that may change along it, for handles, spouts, and pipes
 - **Curved outlines** — points of `revolve` and `extrude` outlines can be rounded corners or lie on a smooth curve, so that a pot takes 7 points instead of 100. Outlines that cross themselves are refused, with the place
-- **Blends stay local** — `smooth` changes only the surroundings of where shapes cross. It used to thin floors and raise faces that merely had another surface close behind them
+- **Blends stay local** — `smooth` changes only the surroundings of where shapes cross. It used to thin floors and raise faces that merely had another surface close behind them It fills corners only: faces that shapes share stay flat, while an L of two plates used to come out a third too thick
+- **Fewer refusals** — booleans take a single child, `geared` takes joint names without `ratio`, tips on the axis of `revolve` can be rounded, expressions know `asin`, `acos`, `atan`, and `atan2`, and errors in a shape name the part
+- **Less to read** — `recipe_reference` starts with the basics, a bit more than a third of the text, and gives details on motion, gears, linkages, and so on when asked
 - **Several motions of one part** — `joint` takes a list, so that a lid turns while it rises and a wheel steers and rolls. Parts without a `shape` are invisible and carry others
 - **Quick rebuilds** — building a model again computes only the parts whose shape changed: a toy car of 22 parts takes 2 s instead of 21 s after a change of color. The first build takes about 40% less time. Empty shapes are reported right away, all at once, instead of after meshing everything else
 - **Overlaps at rest** — `check_motion` warns about parts that move against each other but are stuck in each other from the start, with the place. Parts attached to each other are left out of that list
 - **Whole assemblies measured** — gaps from `measure` include everything attached to the two parts and name the closest pieces; `boxes` gives the outer size of parts, also at a moment of an animation
+- Gaps between complex parts such as gears are found two to three times faster, and long studio exposures take about a third less time, as light is collected only where a picture is still grainy
 - Repeated poses of an animation are checked once. `check_motion` on an engine takes 3 s instead of 20 s; gaps during an animation take 25 to 70% less time than before, and about a third of what they took at first
 - **Fix** — the MCP package broke down in rare cases with "memory access out of bounds", because of a fault in Node.js when memory grows while several threads work
 - **Fix** — slanted sharp edges and round rims were cut short by up to half a grid cell in places, which looked ragged

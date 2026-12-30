@@ -345,7 +345,10 @@ impl Recipe {
                 let shape = raw
                     .shape
                     .map(|shape| Shape::parse(shape, &format!("{path}.shape"), meshes))
-                    .transpose()?;
+                    .transpose()
+                    .map_err(|err| {
+                        SolidError::new(err.path, format!("part `{}`: {}", raw.name, err.message))
+                    })?;
                 let mut part = Part {
                     name: raw.name,
                     surface: Surface {
@@ -952,6 +955,8 @@ fn mesh_gears(parts: &mut [Part]) -> Result<(), SolidError> {
         part: usize,
         to: usize,
         path: String,
+        /// Parts whose joints are named, though the gears tell which ones move.
+        named: Vec<usize>,
     }
     let mut waiting: Vec<Mesh> = Vec::new();
     for index in 0..parts.len() {
@@ -963,18 +968,23 @@ fn mesh_gears(parts: &mut [Part]) -> Result<(), SolidError> {
                 find_part(parts, part, &geared.to).map_err(|err| fail(format!("`to`: {err}")))?;
             let name = parts[to].name.clone();
             let Some(ratio) = geared.ratio else {
-                if geared.joint.is_some() || geared.to_joint.is_some() {
-                    return Err(fail("`joint` and `to_joint` only go with `ratio`".into()));
-                }
                 if to == index {
                     return Err(fail(
                         "a part cannot be geared to itself without `ratio`".into(),
                     ));
                 }
+                let mut named = Vec::new();
+                for (wanted, part) in [(&geared.joint, index), (&geared.to_joint, to)] {
+                    if wanted.is_some() {
+                        let mover = parts[part].moved_by(wanted.as_ref(), parts, part);
+                        named.push(mover.map_err(&fail)?);
+                    }
+                }
                 waiting.push(Mesh {
                     part: index,
                     to,
                     path,
+                    named,
                 });
                 continue;
             };
@@ -1046,6 +1056,15 @@ fn mesh_gears(parts: &mut [Part]) -> Result<(), SolidError> {
             )));
         };
         let terms = gear_terms(parts, [mesh.part, mesh.to], contact).map_err(fail)?;
+        for part in &mesh.named {
+            let name = &parts[*part].name;
+            if !terms.iter().any(|(moved, _)| moved == name) {
+                return Err(fail(format!(
+                    "the joint of `{name}` does not turn these gears against each other; leave \
+                     out `joint` and `to_joint`, or give `ratio`"
+                )));
+            }
+        }
         for (i, k, _) in &contacts {
             // The gears may have been turned since, by an earlier contact.
             let gear = |part: usize, index: usize| {

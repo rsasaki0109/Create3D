@@ -1,7 +1,7 @@
 use std::f32::consts::PI;
 use std::sync::Arc;
 
-use c3d_core::math::{Vec2, Vec3};
+use c3d_core::math::{Length, Vec2, Vec3};
 use c3d_texture::srgb_to_linear;
 use image::RgbImage;
 
@@ -165,7 +165,7 @@ pub(crate) fn shade(
 
 /// GGX microfacet highlight without the Fresnel factor.
 fn highlight(normal: Vec3, to_eye: Vec3, to_light: Vec3, roughness: f32) -> f32 {
-    let half = (to_eye + to_light).normalize_or_zero();
+    let half = (to_eye + to_light).unit_or(Vec3::ZERO);
     let alpha = roughness * roughness;
     let a2 = alpha * alpha;
     let nh = normal.dot(half).max(0.0);

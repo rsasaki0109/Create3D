@@ -3,7 +3,8 @@
 //! Most of a part is far from any one place on its surface. Values stay exactly the same,
 //! as only children are left out that cannot have a say there.
 
-use crate::shape::{smooth_min, Blend, Join, Op, Shape};
+use crate::blend::{smooth_min, Blend};
+use crate::shape::{Join, Op, Shape};
 use crate::Vec3;
 
 /// A shape as seen from inside a ball.
@@ -49,18 +50,11 @@ impl<'a> Local<'a> {
             (Op::Offset { distance, .. }, Parts::One(child)) => child.distance(p) - distance,
             (op, Parts::Some(children)) => {
                 let (blend, join) = joint(op);
-                let mut children = children.iter();
-                let (index, first) = children.next().expect("at least one child matters");
-                let start = first.distance(p);
-                // What is cut away has its inside out.
-                let start = if join == Join::Difference && *index > 0 {
-                    -start
-                } else {
-                    start
+                let distance = |index: usize, p: Vec3| {
+                    let place = children.binary_search_by_key(&index, |(i, _)| *i);
+                    children[place.expect("one of them")].1.distance(p)
                 };
-                children.fold(start, |a, (index, child)| {
-                    join.apply(blend, a, child.distance(p), *index, p)
-                })
+                join.all(blend, children.iter().map(|(i, _)| *i), distance, p)
             }
             (op, _) => op.distance(p),
         };
@@ -92,7 +86,7 @@ impl<'a> Local<'a> {
             }
             (op, Parts::Some(children)) => {
                 let (blend, join) = joint(op);
-                let (parts, range) = chosen(children, blend.width, join, center, radius);
+                let (parts, range) = chosen(children, blend, join, center, radius);
                 (Parts::Some(parts), range)
             }
             (op, _) => (Parts::All, op.range(center)),
@@ -114,24 +108,25 @@ fn joint(op: &Op) -> (&Blend, Join) {
 /// Children that matter near a place, and the range of all together, as `range_of`.
 fn chosen<'a>(
     children: &[(usize, Local<'a>)],
-    width: f64,
+    blend: &Blend,
     join: Join,
     center: Vec3,
     radius: f64,
 ) -> (Vec<(usize, Local<'a>)>, (f64, f64)) {
+    let width = blend.width;
     let mut kept: Vec<(usize, Local<'a>)> = Vec::new();
     // As if everything were a union: the range of the smallest value so far.
     let mut range = (f64::INFINITY, f64::INFINITY);
     for (index, child) in children {
-        let (local, (low, high)) = child.within(center, radius);
+        let (local, (low, high)) = child.within(center, radius + blend.reach());
         let turned = match join {
             Join::Union => false,
             Join::Intersect => true,
             Join::Difference => *index == 0,
         };
         let (low, high) = if turned { (-high, -low) } else { (low, high) };
-        // On the way through the ball, both sides can change by its radius. The smooth
-        // minimum is exactly the smaller one when they are at least the width apart.
+        // On the way through the ball, both sides can change by its radius. Corners are
+        // only filled between shapes less than the width apart.
         let apart = width + radius * 2.0;
         let apart = apart + (apart + range.1.abs().min(f64::MAX) + high.abs()) * 1e-9;
         if low - range.1 >= apart {
