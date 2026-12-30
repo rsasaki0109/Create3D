@@ -1,0 +1,49 @@
+{
+  "name": "planetary",
+  "parameters": { "m": 0.002, "sun": 12, "planet": 18, "ring": "=sun + 2 * planet", "r": "=m * (sun + planet) / 2" },
+  "resolution": 128,
+  "parts": [
+    {
+      "name": "ring", "color": [0.08, 0.16, 0.3], "roughness": 0.35,
+      "shape": { "op": "difference", "children": [
+        { "op": "gear", "teeth": "=ring", "module": "=m", "height": 0.014, "ring": "=m * ring / 2 + 0.012", "rotate": [90, 0, 0] },
+        { "op": "polar_array", "count": 6, "axis": "z",
+          "child": { "op": "cylinder", "radius": 0.002, "height": 0.02, "rotate": [90, 0, 0], "at": [0, "=m * ring / 2 + 0.0075", 0] } }
+      ] }
+    },
+    {
+      "name": "sun", "color": [0.83, 0.58, 0.24], "metallic": 1, "roughness": 0.3,
+      "joint": { "type": "revolute", "axis": "z" },
+      "shape": { "op": "union", "rotate": [90, 0, 0], "children": [
+        { "op": "gear", "teeth": "=sun", "module": "=m", "height": 0.012 },
+        { "op": "cylinder", "radius": 0.005, "height": 0.02, "round": 0.0005, "at": [0, 0.012, 0] }
+      ] }
+    },
+    {
+      "name": "carrier", "color": [0.5, 0.06, 0.04], "roughness": 0.4,
+      "joint": { "type": "revolute", "axis": "z" },
+      "shape": { "op": "union", "children": [
+        { "op": "intersect", "smooth": 0.004, "children": [
+          { "op": "cylinder", "radius": 0.043, "height": 0.005, "rotate": [90, 0, 0], "at": [0, 0, -0.0105] },
+          { "op": "extrude", "height": 0.02, "at": [0, 0, -0.0105],
+            "points": [["=0.075 * sin(60)", -0.0375, 0.012], [0, 0.075, 0.012], ["=-0.075 * sin(60)", -0.0375, 0.012]] }
+        ] },
+        { "op": "polar_array", "count": 3, "axis": "z",
+          "child": { "op": "cylinder", "radius": 0.004, "height": 0.02, "round": 0.0005, "rotate": [90, 0, 0], "at": [0, "=r", -0.001] } }
+      ] }
+    },
+    {
+      "name": "planet", "repeat": 3, "parent": "carrier", "color": [0.55, 0.57, 0.6], "metallic": 1, "roughness": 0.3,
+      "joint": { "type": "revolute", "axis": "z", "at": ["=r * cos(90 + 120 * i)", "=r * sin(90 + 120 * i)", 0] },
+      "geared": [ { "to": "sun" }, { "to": "ring" } ],
+      "shape": { "op": "difference", "at": ["=r * cos(90 + 120 * i)", "=r * sin(90 + 120 * i)", 0], "rotate": [90, 0, 0], "children": [
+        { "op": "gear", "teeth": "=planet", "module": "=m", "height": 0.012 },
+        { "op": "cylinder", "radius": 0.0045, "height": 0.02 }
+      ] }
+    }
+  ],
+  "animations": [
+    { "name": "run", "duration": 5, "tracks": [
+      { "part": "sun", "keys": [[0, 0], [5, 1800]], "ease": "linear" } ] }
+  ]
+}

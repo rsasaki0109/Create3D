@@ -175,7 +175,7 @@ pub fn definitions() -> Value {
             "check_motion",
             "Find parts that run into each other when joints move, with depth, place, time, and \
              joint values, plus a close-up of the worst case. With `animation`, checks all of it; \
-             without, moves each joint alone, with what is pinned to it, and returns how far it can go. Parts that move \
+             without, moves each joint alone, with what is pinned or geared to it, and returns how far it can go. Parts that move \
              against each other but overlap already with every joint at 0 are listed apart, in \
              `overlaps_at_rest`: right for a pin drawn into its hole, else a mistake.",
             true,

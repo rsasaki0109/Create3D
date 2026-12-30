@@ -2,7 +2,7 @@ import { setUpChat } from "./chat.js";
 import { pack, unpack } from "./link.js";
 import { Live } from "./live.js";
 
-const SAMPLES = { radio: "Radio", walker: "Walker", engine: "Engine", stacker: "Stacker", quadcopter: "Quadcopter", arm: "Arm", "bored-cube": "Bored cube" };
+const SAMPLES = { radio: "Radio", walker: "Walker", engine: "Engine", planetary: "Planetary gear", clock: "Clock", stacker: "Stacker", quadcopter: "Quadcopter", arm: "Arm", "bored-cube": "Bored cube" };
 const SIZE = 512;
 const LIGHT_PATHS = 128;
 /** Resolution while a slider moves. */

@@ -3,6 +3,7 @@ use std::f64::consts::{PI, TAU};
 use c3d_core::math::{DMat4, DQuat, DVec3};
 use serde::Deserialize;
 
+use crate::gearing::{check, engage, off, Gearing};
 use crate::{Interpolation, Track, MAX_DURATION};
 
 /// Accepted miss as a share of the chain's reach, and in radians for `aim`.
@@ -267,15 +268,66 @@ impl Goal {
 ///
 /// Joints with a track in `tracks` follow it; the others on the way from a
 /// goal's link up to its `from` are free. So are those between two pinned links, if
-/// anything there moves. Goals and pins that share joints are met together.
-/// Fails if a goal is out of reach, a pin comes apart, or joints would have to jump.
+/// anything there moves. Goals and pins that share joints are met together. Joints in
+/// `gearings` go along with what moves them, before and after.
+/// Fails if a goal is out of reach, a pin comes apart, gears would slip, or joints would
+/// have to jump.
 pub fn solve(
+    links: &[Link],
+    tracks: &[Track<usize>],
+    goals: &[Goal],
+    pins: &[Pin],
+    gearings: &[Gearing],
+    duration: f64,
+) -> Result<Vec<Track<usize>>, String> {
+    let mut all = tracks.to_vec();
+    let mut goals = goals;
+    let mut pins = pins.to_vec();
+    engage(gearings, &mut all, duration, false);
+    loop {
+        all.extend(solve_free(links, &all, goals, &pins, duration)?);
+        goals = &[];
+        let known = all.len();
+        leave_waiting(links, &mut pins, &all)?;
+        engage(gearings, &mut all, duration, false);
+        if all.len() == known || pins.is_empty() {
+            break;
+        }
+    }
+    check(links, gearings, &all, duration)?;
+    all.drain(..tracks.len());
+    Ok(all)
+}
+
+/// Keep only the pins of loops in which nothing moves so far.
+fn leave_waiting(
+    links: &[Link],
+    pins: &mut Vec<Pin>,
+    tracks: &[Track<usize>],
+) -> Result<(), String> {
+    let mut waiting = Vec::new();
+    for pin in pins.drain(..) {
+        let [a, b] = pin.links;
+        let (a, b) = (carriers(links, a)?, carriers(links, b)?);
+        if !between(links, &a, &b).any(|link| tracks.iter().any(|t| t.target == link)) {
+            waiting.push(pin);
+        }
+    }
+    *pins = waiting;
+    Ok(())
+}
+
+/// [`solve`] for what goals and pins move.
+fn solve_free(
     links: &[Link],
     tracks: &[Track<usize>],
     goals: &[Goal],
     pins: &[Pin],
     duration: f64,
 ) -> Result<Vec<Track<usize>>, String> {
+    if goals.is_empty() && pins.is_empty() {
+        return Ok(Vec::new());
+    }
     let chain = Chain::new(links, tracks, goals, pins, duration)?;
     chain.check_rest()?;
     let mut times: Vec<f64> = {
@@ -322,34 +374,79 @@ pub fn solve(
     Ok(tracks.collect())
 }
 
-/// Poses of a linkage while one joint moves away from 0 and pins make others follow.
+/// Poses while one joint moves away from 0 and takes along what is pinned or geared to it.
 ///
-/// `values` start at 0. Each pose lists links and the values of their joints. The list ends
-/// early where the linkage locks.
-pub fn drive(links: &[Link], pins: &[Pin], link: usize, values: &[f64]) -> Vec<Vec<(usize, f64)>> {
-    let track = [Track {
-        target: link,
+/// `values` start at 0. Each pose lists links and the values of their joints, `link` first.
+/// The list ends early where the mechanism locks.
+pub fn drive(
+    links: &[Link],
+    pins: &[Pin],
+    gearings: &[Gearing],
+    link: usize,
+    values: &[f64],
+) -> Vec<Vec<(usize, f64)>> {
+    let track = |target: usize, values: &mut dyn Iterator<Item = f64>| Track {
+        target,
         interpolation: Interpolation::Linear,
         keys: values
-            .iter()
             .enumerate()
-            .map(|(i, value)| [i as f64, *value])
+            .map(|(i, value)| [i as f64, value])
             .collect(),
-    }];
-    let mut poses = Vec::new();
-    let Ok(chain) = Chain::new(links, &track, &[], pins, values.len() as f64) else {
-        return poses;
     };
-    let mut frames: Frames = vec![(0.0, vec![0.0; chain.free.len()])];
-    for (i, value) in values.iter().enumerate() {
-        if i > 0 && chain.advance(&mut frames, i as f64).is_err() {
+    let duration = values.len() as f64;
+    let mut count = values.len();
+    let mut all = vec![track(link, &mut values.iter().copied())];
+    let mut pins = pins.to_vec();
+    engage(gearings, &mut all, duration, true);
+    loop {
+        let Ok(chain) = Chain::new(links, &all, &[], &pins, duration) else {
+            return Vec::new();
+        };
+        let mut frames: Frames = vec![(0.0, vec![0.0; chain.free.len()])];
+        let mut poses = vec![frames[0].1.clone()];
+        for i in 1..count {
+            if chain.advance(&mut frames, i as f64).is_err() {
+                break;
+            }
+            poses.push(frames.last().expect("frames").1.clone());
+        }
+        count = count.min(poses.len());
+        let solved = chain.free.iter().enumerate();
+        let solved: Vec<_> = solved
+            .map(|(k, link)| track(*link, &mut poses.iter().map(|pose| pose[k])))
+            .collect();
+        all.extend(solved);
+        let known = all.len();
+        if leave_waiting(links, &mut pins, &all).is_err() {
+            return Vec::new();
+        }
+        engage(gearings, &mut all, duration, true);
+        if all.len() == known || pins.is_empty() {
             break;
         }
-        let pose = &frames.last().expect("frames").1;
-        let others = chain.free.iter().copied().zip(pose.iter().copied());
-        poses.push(std::iter::once((link, *value)).chain(others).collect());
     }
-    poses
+    let fits = |time: f64| {
+        let slips = gearings.iter().any(|gearing| {
+            let (off, accepted) = off(gearing, &all, time, duration);
+            off.abs() > accepted
+        });
+        let beyond = all[1..].iter().any(|track| {
+            let joint = links[track.target].joint.as_ref();
+            joint.and_then(|j| j.limits).is_some_and(|[low, high]| {
+                let (value, slack) = (track.sample(time, duration), 1e-6 * (high - low));
+                value < low - slack || value > high + slack
+            })
+        });
+        !slips && !beyond
+    };
+    (0..count)
+        .map(|i| i as f64)
+        .take_while(|time| *time == 0.0 || fits(*time))
+        .map(|time| {
+            let value = |track: &Track<usize>| (track.target, track.sample(time, duration));
+            all.iter().map(value).collect()
+        })
+        .collect()
 }
 
 /// Times and the values of all free joints then.
@@ -1165,7 +1262,7 @@ mod tests {
     fn a_straight_leg_bends_the_allowed_way() {
         let path = json!({ "keys": [[0, [0, -1.9, 0]], [1, [0, -1.2, 0.5]], [2, [0, -1.9, 0]]] });
         let goal = goal(2, [0.0, -2.0, 0.0], path, 2.0);
-        let tracks = solve(&leg(), &[], std::slice::from_ref(&goal), &[], 2.0).expect("solve");
+        let tracks = solve(&leg(), &[], std::slice::from_ref(&goal), &[], &[], 2.0).expect("solve");
         assert_eq!(tracks.len(), 2);
         assert!(worst(&leg(), &tracks, &goal, 2.0) < 5e-3);
         // Law of cosines for the half-way pose, 1.3 from the hip.
@@ -1198,6 +1295,7 @@ mod tests {
             &links,
             std::slice::from_ref(&bob),
             std::slice::from_ref(&goal),
+            &[],
             &[],
             1.0,
         )
@@ -1235,7 +1333,7 @@ mod tests {
             "aim": { "axis": [0, 1, 0], "toward": [0, -1, 0] }
         });
         let goal = goal(4, [0.0, 2.0, 0.0], path, 3.0);
-        let tracks = solve(&links, &[], std::slice::from_ref(&goal), &[], 3.0).expect("solve");
+        let tracks = solve(&links, &[], std::slice::from_ref(&goal), &[], &[], 3.0).expect("solve");
         assert!(worst(&links, &tracks, &goal, 3.0) < 5e-3);
         for track in &tracks {
             assert_eq!(track.keys[0][1], track.keys.last().expect("keys")[1]);
@@ -1258,7 +1356,7 @@ mod tests {
             .collect();
         let path = json!({ "keys": keys, "ease": "linear" });
         let goal = goal(0, [1.0, 0.0, 0.0], path, 2.0);
-        let tracks = solve(&links, &[], &[goal], &[], 2.0).expect("solve");
+        let tracks = solve(&links, &[], &[goal], &[], &[], 2.0).expect("solve");
         let end = tracks[0].keys.last().expect("key")[1];
         assert!((end - 2.0 * TAU).abs() < 1e-2, "{end}");
     }
@@ -1282,7 +1380,7 @@ mod tests {
             goal(1, [0.0, 1.0, 0.0], json!({ "keys": [[0, [2, 1, 0]]] }), 1.0),
             goal(2, [1.0, 1.0, 0.0], json!({ "keys": [[0, [4, 0, 0]]] }), 1.0),
         ];
-        let tracks = solve(&links, &[], &goals, &[], 1.0).expect("solve");
+        let tracks = solve(&links, &[], &goals, &[], &[], 1.0).expect("solve");
         for goal in &goals {
             assert!(worst(&links, &tracks, goal, 1.0) < 2e-3);
         }
@@ -1292,7 +1390,7 @@ mod tests {
     fn failures_say_what_is_in_the_way() {
         let run = |to: [f64; 3]| {
             let goal = goal(2, [0.0, -2.0, 0.0], json!({ "keys": [[0, to]] }), 1.0);
-            solve(&leg(), &[], &[goal], &[], 1.0).expect_err("out of reach")
+            solve(&leg(), &[], &[goal], &[], &[], 1.0).expect_err("out of reach")
         };
         let far = run([0.0, -2.5, 0.0]);
         assert!(
@@ -1314,7 +1412,7 @@ mod tests {
             interpolation: Interpolation::Linear,
             keys: vec![[0.0, 0.0]],
         };
-        let error = solve(&leg(), &[track], &[goal], &[], 1.0).expect_err("no joint left");
+        let error = solve(&leg(), &[track], &[goal], &[], &[], 1.0).expect_err("no joint left");
         assert!(error.contains("nothing can move `thigh`"), "{error}");
     }
 
@@ -1335,7 +1433,7 @@ mod tests {
         ];
         let path = json!({ "keys": [[0, [1, 0, 0]], [1, [-1, 0, 0]]], "ease": "linear" });
         let goal = goal(1, [1.0, 0.0, 0.0], path, 1.0);
-        let error = solve(&links, &[], &[goal], &[], 1.0).expect_err("jump");
+        let error = solve(&links, &[], &[goal], &[], &[], 1.0).expect_err("jump");
         assert!(error.contains("jump at 0.5"), "{error}");
     }
 
@@ -1378,7 +1476,8 @@ mod tests {
         // Starting away from the rest pose, and through both dead centers.
         let crank = turning(0, 1.0, 1.0 + 3.0 * TAU);
         let pins = [pin];
-        let tracks = solve(&links, std::slice::from_ref(&crank), &[], &pins, 2.0).expect("solve");
+        let tracks =
+            solve(&links, std::slice::from_ref(&crank), &[], &pins, &[], 2.0).expect("solve");
         assert_eq!(tracks.len(), 2);
         let piston = tracks.iter().find(|t| t.target == 2).expect("piston");
         for i in 0..=1000 {
@@ -1395,15 +1494,15 @@ mod tests {
     fn a_piston_drives_its_crank_only_between_dead_centers() {
         let (links, pin) = engine();
         let pins = [pin];
-        let error = solve(&links, &[turning(2, 0.0, -1.0)], &[], &pins, 2.0);
+        let error = solve(&links, &[turning(2, 0.0, -1.0)], &[], &pins, &[], 2.0);
         let error = error.expect_err("either way");
         assert!(error.contains("dead center"), "{error}");
         // Moved alone, everything else follows until it locks.
         let down: Vec<f64> = (0..=90).map(|i| -0.05 * f64::from(i)).collect();
-        let locked = drive(&links, &pins, 2, &down).len();
+        let locked = drive(&links, &pins, &[], 2, &down).len();
         assert!((40..=42).contains(&locked), "{locked}");
         let turn: Vec<f64> = (0..=90).map(|i| 0.05 * f64::from(i)).collect();
-        assert_eq!(drive(&links, &pins, 0, &turn).len(), 91);
+        assert_eq!(drive(&links, &pins, &[], 0, &turn).len(), 91);
 
         // Modeled half-way, it can be pushed, but not beyond its stroke.
         let height = 8f64.sqrt();
@@ -1417,7 +1516,7 @@ mod tests {
             at: DVec3::Y * height,
             slide: None,
         }];
-        let push = |to: f64| solve(&links, &[turning(2, 0.0, to)], &[], &pins, 2.0);
+        let push = |to: f64| solve(&links, &[turning(2, 0.0, to)], &[], &pins, &[], 2.0);
         assert!(push(1.1).is_ok());
         let error = push(1.3).expect_err("beyond the stroke");
         assert!(
@@ -1446,7 +1545,7 @@ mod tests {
             let pins = [pin([1, 2], b.to_array(), None)];
             let track = turning(0, 0.0, -2.0 * TAU);
             let tracks =
-                solve(&links, std::slice::from_ref(&track), &[], &pins, 2.0).expect("solve");
+                solve(&links, std::slice::from_ref(&track), &[], &pins, &[], 2.0).expect("solve");
             let rocker = tracks.iter().find(|t| t.target == 2).expect("rocker");
             for i in 0..=400 {
                 let time = f64::from(i) * 0.005;
@@ -1469,7 +1568,7 @@ mod tests {
             link("yoke", None, slider(DVec3::X)),
         ];
         let pins = [pin([0, 1], [0.0, 1.0, 0.0], Some(DVec3::Y))];
-        let tracks = solve(&links, &[turning(0, 0.0, TAU)], &[], &pins, 2.0).expect("solve");
+        let tracks = solve(&links, &[turning(0, 0.0, TAU)], &[], &pins, &[], 2.0).expect("solve");
         for i in 0..=100 {
             let time = f64::from(i) * 0.02;
             let off = tracks[0].sample(time, 2.0) + (time * PI).sin();
@@ -1486,16 +1585,16 @@ mod tests {
         let pins = [pin([2, 0], [1.0, 0.0, 0.0], None)];
         let path = json!({ "keys": [[0, [3, 0, 0]], [1, [1.8, 2.4, 0]]] });
         let goal = goal(0, [3.0, 0.0, 0.0], path, 1.0);
-        let straight = solve(&links, &[], &[goal], &pins, 1.0);
+        let straight = solve(&links, &[], &[goal], &pins, &[], 1.0);
         assert!(straight.is_err(), "a single hinge moves in arcs only");
         let track = turning(0, 0.0, 1.0);
-        let tracks = solve(&links, &[track], &[], &pins, 2.0).expect("solve");
+        let tracks = solve(&links, &[track], &[], &pins, &[], 2.0).expect("solve");
         assert_eq!(tracks.len(), 2, "what is not in the loop stays out of it");
         let rod = tracks.iter().find(|t| t.target == 2).expect("rod");
         let end = DVec3::new(1f64.cos(), 1f64.sin(), 0.0);
         let length = end.distance(DVec3::new(1.0, -1.0, 0.0));
         assert!((rod.sample(2.0, 2.0) - (length - 1.0)).abs() < 1e-3);
-        assert!(solve(&links, &[turning(3, 0.0, 1.0)], &[], &pins, 2.0)
+        assert!(solve(&links, &[turning(3, 0.0, 1.0)], &[], &pins, &[], 2.0)
             .expect("nothing to do")
             .is_empty());
     }
@@ -1508,7 +1607,7 @@ mod tests {
             turning(1, 0.0, 0.0),
             turning(2, 0.0, 0.0),
         ];
-        let error = solve(&links, &all, &[], &[pin], 2.0).expect_err("apart");
+        let error = solve(&links, &all, &[], &[pin], &[], 2.0).expect_err("apart");
         assert!(error.contains("track of its own"), "{error}");
     }
 }

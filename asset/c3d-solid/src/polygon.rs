@@ -74,6 +74,22 @@ impl Polygon {
         }
     }
 
+    /// Whether a point is inside, a little faster than the distance.
+    pub(crate) fn contains(&self, p: DVec2) -> bool {
+        let mut previous = self.points[self.points.len() - 1];
+        let mut inside = false;
+        for &current in &self.points {
+            let edge = current - previous;
+            if (previous.y > p.y) != (current.y > p.y)
+                && p.x < edge.x * (p.y - previous.y) / edge.y + previous.x
+            {
+                inside = !inside;
+            }
+            previous = current;
+        }
+        inside
+    }
+
     fn visit(&self, group: usize, p: DVec2, revolved: bool, best: &mut f64, inside: &mut bool) {
         let start = group * GROUP;
         let end = self.points.len().min(start + GROUP);

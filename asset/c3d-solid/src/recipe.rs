@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use c3d_animation::{
-    check_holds, solve, Clip, Goal, Held, Hold, Link, LinkJoint, Motion, Pin, Reach, Track,
+    check_holds, solve, Clip, Gearing, Goal, Held, Hold, Link, LinkJoint, Motion, Pin, Reach, Track,
 };
 use c3d_core::math::DMat4;
 use c3d_texture::Pattern;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::gear::Contact;
 use crate::{expr, MeshSource, Shape, SolidError, Vec3};
 
 /// Grid cells along the longest axis when a recipe does not say.
@@ -55,6 +56,10 @@ pub struct Part {
     pub joint: Option<Joint>,
     /// Parts that it is pinned to, besides hanging off its parent.
     pub pins: Vec<PartPin>,
+    /// Joints that move in a fixed ratio because of this part.
+    pub gearings: Vec<PartGearing>,
+    /// What it is geared to, as written.
+    geared: Vec<RawGeared>,
     /// Point that the part moves around: that of its own joint, or else of the closest part
     /// that carries it and has one.
     pub pivot: Vec3,
@@ -115,6 +120,16 @@ pub struct PartPin {
     pub slide: Option<Vec3>,
 }
 
+/// Joints that move in a fixed ratio, as through gears, belts, or screws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartGearing {
+    /// Name of the other part.
+    pub to: String,
+    /// Names of parts and factors. The values of their joints, in radians or meters, times
+    /// these add up to 0.
+    pub terms: Vec<(String, f64)>,
+}
+
 /// Motion a joint allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,6 +168,15 @@ struct RawPin {
     to: String,
     at: [f64; 3],
     slide: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGeared {
+    to: String,
+    ratio: Option<f64>,
+    joint: Option<Value>,
+    to_joint: Option<Value>,
 }
 
 /// Look of a part.
@@ -219,6 +243,7 @@ struct RawPart {
     parent: Option<String>,
     joint: Option<Value>,
     pin: Option<Value>,
+    geared: Option<Value>,
 }
 
 impl Recipe {
@@ -335,6 +360,8 @@ impl Recipe {
                     parent: raw.parent,
                     joint: None,
                     pins: Vec::new(),
+                    gearings: Vec::new(),
+                    geared: Vec::new(),
                     pivot: Vec3::ZERO,
                     source,
                     copy: copy.map(|i| (base, i)),
@@ -365,15 +392,15 @@ impl Recipe {
                     }
                     None => {}
                 }
-                part.pins = match raw.pin {
-                    None => Vec::new(),
-                    Some(Value::Array(pins)) => pins
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, pin)| parse_pin(pin, &format!("{}.pin[{i}]", part.path)))
-                        .collect::<Result<_, _>>()?,
-                    Some(pin) => vec![parse_pin(pin, &format!("{}.pin", part.path))?],
-                };
+                part.pins = one_or_more(raw.pin, &format!("{}.pin", part.path), parse_pin)?;
+                part.geared = one_or_more(
+                    raw.geared,
+                    &format!("{}.geared", part.path),
+                    |value, path| {
+                        serde_json::from_value(value)
+                            .map_err(|err| SolidError::new(path, err.to_string()))
+                    },
+                )?;
                 parts.push(part);
                 if parts.len() > MAX_PARTS {
                     return Err(SolidError::new(
@@ -391,6 +418,7 @@ impl Recipe {
         }
         resolve_parents(&mut parts)?;
         resolve_pins(&mut parts)?;
+        mesh_gears(&mut parts)?;
         Ok(parts)
     }
 
@@ -535,6 +563,7 @@ impl Recipe {
             }
             let links = links(parts);
             let pins = pins(parts);
+            let gearings = gearings(parts);
             check_holds(
                 &holds,
                 duration,
@@ -565,7 +594,17 @@ impl Recipe {
                     ),
                 ));
             }
-            let solved = solve(&links, &tracks, &goals, &pins, duration)
+            let geared = gearings.iter().flat_map(|gearing| gearing.links);
+            if let Some(part) = geared.into_iter().find(|part| held(*part)) {
+                let name = &parts[part].name;
+                return Err(fail(
+                    ".tracks",
+                    format!(
+                        "`{name}` is `geared`, so it cannot be held or carried by what is held"
+                    ),
+                ));
+            }
+            let solved = solve(&links, &tracks, &goals, &pins, &gearings, duration)
                 .map_err(|message| fail(".tracks", message))?;
             tracks.extend(solved);
             if tracks.is_empty() && holds.is_empty() {
@@ -677,6 +716,8 @@ fn chain(part: &mut Part, joints: Vec<Value>) -> Result<Vec<Part>, SolidError> {
             joint,
             copy,
             joints: Vec::new(),
+            pins: Vec::new(),
+            geared: Vec::new(),
             path,
             ..part.clone()
         };
@@ -713,6 +754,24 @@ fn pins(parts: &[Part]) -> Vec<Pin> {
                 links: [index, index_of(&pin.to)?],
                 at: pin.at,
                 slide: pin.slide,
+            })
+        })
+        .collect()
+}
+
+/// Joints that move in a fixed ratio.
+fn gearings(parts: &[Part]) -> Vec<Gearing> {
+    let index_of = |name: &String| parts.iter().position(|p| p.name == *name);
+    let geared = parts.iter().enumerate();
+    geared
+        .flat_map(|(index, part)| part.gearings.iter().map(move |g| (index, g)))
+        .filter_map(|(index, gearing)| {
+            let terms = gearing.terms.iter();
+            Some(Gearing {
+                links: [index, index_of(&gearing.to)?],
+                terms: terms
+                    .map(|(name, factor)| Some((index_of(name)?, *factor)))
+                    .collect::<Option<_>>()?,
             })
         })
         .collect()
@@ -887,6 +946,236 @@ fn resolve_pins(parts: &mut [Part]) -> Result<(), SolidError> {
     Ok(())
 }
 
+/// Turn gears so that their teeth fit into each other, and find out how joints go along.
+fn mesh_gears(parts: &mut [Part]) -> Result<(), SolidError> {
+    struct Mesh {
+        part: usize,
+        to: usize,
+        path: String,
+    }
+    let mut waiting: Vec<Mesh> = Vec::new();
+    for index in 0..parts.len() {
+        for (number, geared) in parts[index].geared.clone().into_iter().enumerate() {
+            let part = &parts[index];
+            let path = format!("{}.geared[{number}]", part.path);
+            let fail = |message: String| SolidError::new(&path, message);
+            let to =
+                find_part(parts, part, &geared.to).map_err(|err| fail(format!("`to`: {err}")))?;
+            let name = parts[to].name.clone();
+            let Some(ratio) = geared.ratio else {
+                if geared.joint.is_some() || geared.to_joint.is_some() {
+                    return Err(fail("`joint` and `to_joint` only go with `ratio`".into()));
+                }
+                if to == index {
+                    return Err(fail(
+                        "a part cannot be geared to itself without `ratio`".into(),
+                    ));
+                }
+                waiting.push(Mesh {
+                    part: index,
+                    to,
+                    path,
+                });
+                continue;
+            };
+            let mover = |wanted: Option<&Value>, part: usize| {
+                let mover = parts[part]
+                    .moved_by(wanted, parts, part)
+                    .map_err(|err| fail(err.replace("add `joint`", "add `joint` or `to_joint`")))?;
+                let joint = parts[mover].joint.as_ref().ok_or_else(|| {
+                    fail(format!(
+                        "`{}` has no `joint` that `ratio` could apply to",
+                        parts[part].name
+                    ))
+                })?;
+                Ok((mover, joint.kind.unit()))
+            };
+            let (own, unit) = mover(geared.joint.as_ref(), index)?;
+            let (other, other_unit) = mover(geared.to_joint.as_ref(), to)?;
+            if own == other {
+                return Err(fail("a joint cannot be geared to itself".into()));
+            }
+            if ratio == 0.0 {
+                return Err(fail("`ratio` must not be 0".into()));
+            }
+            let terms = vec![
+                (parts[own].name.clone(), 1.0),
+                (parts[other].name.clone(), -ratio * unit / other_unit),
+            ];
+            parts[index].gearings.push(PartGearing { to: name, terms });
+        }
+    }
+
+    // Start with gears that others are fitted to.
+    let mut settled: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut turned: BTreeMap<usize, String> = BTreeMap::new();
+    while !waiting.is_empty() {
+        let ready = waiting
+            .iter()
+            .position(|mesh| waiting.iter().all(|other| other.part != mesh.to));
+        let mesh = waiting.remove(ready.unwrap_or(0));
+        let fail = |message: String| SolidError::new(&mesh.path, message);
+        let gears = |part: usize| {
+            let shape = parts[part].shape.as_ref();
+            let gears = shape.map(Shape::gears).unwrap_or_default();
+            if gears.is_empty() {
+                return Err(fail(format!(
+                    "`{}` has no `gear` or `rack` in its shape. For belts, screws and bevel \
+                     gears, give `ratio`",
+                    parts[part].name
+                )));
+            }
+            Ok(gears)
+        };
+        let (own, others) = (gears(mesh.part)?, gears(mesh.to)?);
+        let mut reason = (0, String::new());
+        let mut contacts = Vec::new();
+        for (i, gear) in own.iter().enumerate() {
+            for (k, other) in others.iter().enumerate() {
+                match gear.meet(other) {
+                    Ok(contact) => contacts.push((i, k, contact)),
+                    Err(error) if error.0 >= reason.0 => reason = error,
+                    Err(_) => {}
+                }
+            }
+        }
+        let Some((_, _, contact)) = contacts.first() else {
+            return Err(fail(format!(
+                "`{}` does not fit `{}`: {}",
+                parts[mesh.part].name, parts[mesh.to].name, reason.1
+            )));
+        };
+        let terms = gear_terms(parts, [mesh.part, mesh.to], contact).map_err(fail)?;
+        for (i, k, _) in &contacts {
+            // The gears may have been turned since, by an earlier contact.
+            let gear = |part: usize, index: usize| {
+                let shape = parts[part].shape.as_ref();
+                shape
+                    .map(Shape::gears)
+                    .unwrap_or_default()
+                    .swap_remove(index)
+            };
+            let sides = [(mesh.part, *i), (mesh.to, *k)];
+            let flip = settled.contains(&sides[0]) && !settled.contains(&sides[1]);
+            let [own, other] = if flip { [sides[1], sides[0]] } else { sides };
+            let contact = gear(own.0, own.1).meet(&gear(other.0, other.1));
+            let contact = contact.map_err(|(_, message)| fail(message))?;
+            settled.insert(other);
+            if settled.insert(own) {
+                let shape = parts[own.0].shape.as_mut().expect("has gears");
+                shape.gears_mut()[own.1].turn_by(contact.turn);
+                let note = format!("\ngear {} turned by {:e}", own.1, contact.turn);
+                turned.entry(own.0).or_default().push_str(&note);
+            } else if contact.off.abs() > 0.01 {
+                return Err(fail(format!(
+                    "the teeth of `{}` and `{}` cannot fit, as other gears hold both: they are \
+                     off by {:.0}% of a tooth. Change numbers of teeth or positions. For equal \
+                     planets spread evenly around a sun, the teeth of sun and ring added must be \
+                     divisible by the number of planets",
+                    parts[mesh.part].name,
+                    parts[mesh.to].name,
+                    contact.off.abs() * 100.0
+                )));
+            }
+        }
+        if !terms.is_empty() {
+            let to = parts[mesh.to].name.clone();
+            parts[mesh.part].gearings.push(PartGearing { to, terms });
+        }
+    }
+    // Turned teeth are part of the shape.
+    for (part, note) in turned {
+        parts[part].source += &note;
+    }
+    Ok(())
+}
+
+/// How two gears in contact tie together the joints that move them.
+///
+/// Seen from what keeps their axes in place, such as the carrier of a planet, teeth of both
+/// move equally fast where they meet.
+fn gear_terms(
+    parts: &[Part],
+    sides: [usize; 2],
+    contact: &Contact,
+) -> Result<Vec<(String, f64)>, String> {
+    let carriers = |part: usize| {
+        let mut chain = vec![part];
+        while let Some(parent) = parts[chain[chain.len() - 1]].parent.as_ref() {
+            chain.extend(parts.iter().position(|p| p.name == *parent));
+        }
+        chain
+    };
+    let [first, second] = sides.map(carriers);
+    let only = |chain: &[usize], other: &[usize]| -> Vec<usize> {
+        let own = chain.iter().filter(|part| !other.contains(part));
+        own.copied()
+            .filter(|part| parts[*part].joint.is_some())
+            .collect()
+    };
+    // From the first gear down to what carries both, and up to the second.
+    let up = only(&first, &second);
+    let mut down = only(&second, &first);
+    down.reverse();
+    let path: Vec<(usize, bool)> = up
+        .into_iter()
+        .map(|part| (part, true))
+        .chain(down.into_iter().map(|part| (part, false)))
+        .collect();
+
+    // How fast teeth of a side go where the gears meet, per unit of a joint, if the joint
+    // leaves the axis of the gear in place.
+    let speed = |part: usize, side: usize| -> Option<f64> {
+        let joint = parts[part].joint.as_ref()?;
+        match (contact.radii[side], joint.kind) {
+            (Some(radius), JointKind::Revolute) => {
+                let away = joint.at - contact.centers[side];
+                let beside = away - contact.axis * away.dot(contact.axis);
+                let straight = joint.axis.dot(contact.axis);
+                let same = straight.abs() > 1.0 - 1e-6 && beside.length() < 1e-3 * radius;
+                let tooth = contact.axis.cross(contact.toward[side]).dot(contact.along);
+                same.then_some(radius * tooth * straight.signum())
+            }
+            (None, JointKind::Prismatic) => {
+                let along = joint.axis.dot(contact.along);
+                (along.abs() > 1.0 - 1e-6).then_some(along)
+            }
+            _ => None,
+        }
+    };
+    // With all joints about one axis, one gear could only go around with the other.
+    let splits = if path.len() < 2 {
+        0..path.len() + 1
+    } else {
+        1..path.len()
+    };
+    let split = splits.into_iter().find_map(|split| {
+        let terms = path.iter().enumerate().map(|(i, (part, first))| {
+            let side = usize::from(i >= split);
+            let sign = if *first { 1.0 } else { -1.0 };
+            Some((parts[*part].name.clone(), sign * speed(*part, side)?))
+        });
+        terms.collect::<Option<Vec<_>>>()
+    });
+    split.ok_or_else(|| {
+        let [a, b] = [0, 1].map(|side| {
+            let name = &parts[sides[side]].name;
+            let kind = if contact.radii[side].is_some() {
+                "center of teeth"
+            } else {
+                "pitch line"
+            };
+            let [x, y, z] = contact.centers[side].to_array();
+            format!("`{name}` ({kind} at [{x:.5}, {y:.5}, {z:.5}])")
+        });
+        format!(
+            "{a} and {b} would not stay in mesh when they move. Each gear needs a `revolute` \
+             joint `at` its center and along its axis, a rack a `prismatic` one along its \
+             teeth, on parts that keep these axes where they are"
+        )
+    })
+}
+
 fn pivot(parts: &[Part], part: &Part) -> Vec3 {
     let mut next = Some(part);
     while let Some(part) = next {
@@ -911,6 +1200,23 @@ fn direction(value: &Value) -> Option<Vec3> {
         value => serde_json::from_value::<[f64; 3]>(value.clone())
             .ok()
             .and_then(|axis| Vec3::from(axis).try_normalize()),
+    }
+}
+
+/// Parse a value or a list of them.
+fn one_or_more<T>(
+    raw: Option<Value>,
+    path: &str,
+    parse: impl Fn(Value, &str) -> Result<T, SolidError>,
+) -> Result<Vec<T>, SolidError> {
+    match raw {
+        None => Ok(Vec::new()),
+        Some(Value::Array(list)) => list
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| parse(value, &format!("{path}[{i}]")))
+            .collect(),
+        Some(value) => Ok(vec![parse(value, path)?]),
     }
 }
 

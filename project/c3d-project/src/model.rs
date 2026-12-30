@@ -26,6 +26,8 @@ use crate::error::{ProjectError, ProjectResult};
 use crate::solid_source::matrix as local_matrix;
 use crate::Project;
 
+/// Two entities, and joints with factors whose values add up to 0.
+pub(crate) type EntityGearing = ([EntityId; 2], Vec<(EntityId, f64)>);
 /// Two pinned entities, the point, and the direction it may slide in.
 pub(crate) type EntityPin = ([EntityId; 2], DVec3, Option<DVec3>);
 
@@ -67,6 +69,16 @@ struct ModelDocument {
     meshes: BTreeMap<String, StoredMesh>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pins: Vec<StoredPin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gearings: Vec<StoredGearing>,
+}
+
+/// Joints of a model that move in a fixed ratio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredGearing {
+    parts: [EntityId; 2],
+    /// Joint values times these add up to 0.
+    terms: Vec<(EntityId, f64)>,
 }
 
 /// A point where two parts of a model stay together while they move.
@@ -337,6 +349,18 @@ impl Project {
                 slide: pin.slide.map(|slide| slide.to_array()),
             })
             .collect();
+        let gearings = built
+            .iter()
+            .flat_map(|part| part.gearings.iter().map(move |gearing| (part, gearing)))
+            .map(|(part, gearing)| StoredGearing {
+                parts: [ids_by_name[&part.name], ids_by_name[&gearing.to]],
+                terms: gearing
+                    .terms
+                    .iter()
+                    .map(|(name, factor)| (ids_by_name[name], *factor))
+                    .collect(),
+            })
+            .collect();
         let parts = ids_by_name;
 
         let document = ModelDocument {
@@ -346,6 +370,7 @@ impl Project {
             parts,
             meshes,
             pins,
+            gearings,
         };
         let json = serde_json::to_string_pretty(&document)
             .map_err(|err| ProjectError::Recipe(err.to_string()))?;
@@ -381,6 +406,22 @@ impl Project {
             );
         }
         Ok(pins)
+    }
+
+    /// Joints of models that move in a fixed ratio, as pairs of parts and what adds up to 0.
+    pub(crate) fn gearings(&self, rest: &SceneDoc) -> ProjectResult<Vec<EntityGearing>> {
+        let mut gearings = Vec::new();
+        for name in self.model_names()? {
+            let stored = self.model_document(&name)?.gearings.into_iter();
+            let there = |id: &EntityId| rest.contains(*id);
+            gearings.extend(
+                stored
+                    .filter(|gearing| gearing.parts.iter().all(there))
+                    .filter(|gearing| gearing.terms.iter().all(|(id, _)| there(id)))
+                    .map(|gearing| (gearing.parts, gearing.terms)),
+            );
+        }
+        Ok(gearings)
     }
 
     /// Check a recipe that is about to start a new project, before creating it.

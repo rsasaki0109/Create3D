@@ -1,0 +1,92 @@
+{
+  "name": "clock",
+  "parameters": { "m": 0.002, "minutes": 10, "hours": 10, "minute_angle": "=6 * minutes", "hour_angle": "=30 * hours + minutes / 2" },
+  "resolution": 192,
+  "parts": [
+    {
+      "name": "case", "color": [0.05, 0.07, 0.1], "roughness": 0.4,
+      "shape": { "op": "difference", "children": [
+        { "op": "union", "children": [
+          { "op": "cylinder", "radius": 0.118, "height": 0.006, "round": 0.001, "rotate": [90, 0, 0], "at": [0, 0, -0.003] },
+          { "op": "cylinder", "radius": 0.004, "height": 0.022, "rotate": [90, 0, 0], "at": [0, "=30 * m", 0.01] },
+          { "op": "polar_array", "count": 4, "axis": "z",
+            "child": { "op": "cylinder", "radius": 0.004, "height": 0.024, "rotate": [90, 0, 0], "at": [0.074, 0.074, 0.011] } }
+        ] },
+        { "op": "cylinder", "radius": 0.0034, "height": 0.02, "rotate": [90, 0, 0] }
+      ] }
+    },
+    {
+      "name": "dial", "parent": "case", "color": [0.85, 0.83, 0.76], "roughness": 0.5,
+      "shape": { "op": "difference", "children": [
+        { "op": "cylinder", "radius": 0.118, "height": 0.003, "round": 0.0008, "rotate": [90, 0, 0], "at": [0, 0, 0.0235] },
+        { "op": "cylinder", "radius": 0.084, "height": 0.02, "rotate": [90, 0, 0], "at": [0, 0, 0.0235] }
+      ] }
+    },
+    {
+      "name": "marks", "parent": "case", "resolution": 256, "color": [0.05, 0.05, 0.06],
+      "shape": { "op": "union", "children": [
+        { "op": "polar_array", "count": 12, "axis": "z",
+          "child": { "op": "box", "size": [0.004, 0.018, 0.002], "at": [0, 0.103, 0.0252] } },
+        { "op": "polar_array", "count": 4, "axis": "z",
+          "child": { "op": "box", "size": [0.009, 0.018, 0.002], "at": [0, 0.103, 0.0252] } }
+      ] }
+    },
+    {
+      "name": "minute_wheel", "color": [0.83, 0.58, 0.24], "metallic": 1, "roughness": 0.3,
+      "joint": { "type": "revolute", "axis": "z" },
+      "shape": { "op": "union", "children": [
+        { "op": "gear", "teeth": 15, "module": "=m", "height": 0.006, "rotate": [90, 0, 0], "at": [0, 0, 0.005] },
+        { "op": "cylinder", "radius": 0.003, "height": 0.042, "rotate": [90, 0, 0], "at": [0, 0, 0.016] }
+      ] }
+    },
+    {
+      "name": "between", "color": [0.83, 0.58, 0.24], "metallic": 1, "roughness": 0.3,
+      "joint": { "type": "revolute", "axis": "z", "at": [0, "=30 * m", 0] },
+      "geared": { "to": "minute_wheel" },
+      "shape": { "op": "difference", "at": [0, "=30 * m", 0], "children": [
+        { "op": "union", "children": [
+          { "op": "gear", "teeth": 45, "module": "=m", "height": 0.006, "rotate": [90, 0, 0], "at": [0, 0, 0.005] },
+          { "op": "gear", "teeth": 12, "module": "=m", "height": 0.009, "rotate": [90, 0, 0], "at": [0, 0, 0.0125] }
+        ] },
+        { "op": "cylinder", "radius": 0.0045, "height": 0.05, "rotate": [90, 0, 0] },
+        { "op": "polar_array", "count": 5, "axis": "z",
+          "child": { "op": "cylinder", "radius": 0.0095, "height": 0.05, "rotate": [90, 0, 0], "at": [0, 0.028, 0] } }
+      ] }
+    },
+    {
+      "name": "hour_wheel", "color": [0.83, 0.58, 0.24], "metallic": 1, "roughness": 0.3,
+      "joint": { "type": "revolute", "axis": "z" },
+      "geared": { "to": "between" },
+      "shape": { "op": "difference", "children": [
+        { "op": "union", "children": [
+          { "op": "gear", "teeth": 48, "module": "=m", "height": 0.006, "rotate": [90, 0, 0], "at": [0, 0, 0.0135] },
+          { "op": "cylinder", "radius": 0.0065, "height": 0.018, "rotate": [90, 0, 0], "at": [0, 0, 0.0195] }
+        ] },
+        { "op": "cylinder", "radius": 0.0037, "height": 0.08, "rotate": [90, 0, 0] },
+        { "op": "polar_array", "count": 6, "axis": "z",
+          "child": { "op": "cylinder", "radius": 0.0105, "height": 0.05, "rotate": [90, 0, 0], "at": [0, 0.027, 0] } }
+      ] }
+    },
+    {
+      "name": "hour_hand", "parent": "hour_wheel", "color": [0.55, 0.08, 0.05], "roughness": 0.35,
+      "shape": { "op": "difference", "rotate": [0, 0, "=-hour_angle"], "at": [0, 0, 0.0285], "children": [
+        { "op": "union", "children": [
+          { "op": "cylinder", "radius": 0.01, "height": 0.002, "rotate": [90, 0, 0] },
+          { "op": "extrude", "height": 0.002, "points": [[-0.0045, 0], [0.0045, 0], [0.003, 0.058], [0, 0.068], [-0.003, 0.058]] }
+        ] },
+        { "op": "cylinder", "radius": 0.0037, "height": 0.01, "rotate": [90, 0, 0] }
+      ] }
+    },
+    {
+      "name": "minute_hand", "parent": "minute_wheel", "color": [0.55, 0.08, 0.05], "roughness": 0.35,
+      "shape": { "op": "union", "rotate": [0, 0, "=-minute_angle"], "at": [0, 0, 0.0345], "children": [
+        { "op": "cylinder", "radius": 0.008, "height": 0.002, "rotate": [90, 0, 0] },
+        { "op": "extrude", "height": 0.002, "points": [[-0.0035, -0.02], [0.0035, -0.02], [0.0022, 0.09], [0, 0.0955, 0.0005], [-0.0022, 0.09]] }
+      ] }
+    }
+  ],
+  "animations": [
+    { "name": "run", "duration": 24, "tracks": [
+      { "part": "minute_wheel", "keys": [[0, 0], [24, -4320]], "ease": "linear" } ] }
+  ]
+}
