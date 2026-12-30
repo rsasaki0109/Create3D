@@ -16,7 +16,9 @@ AI agents can model without Blender.
 - **Blends stay local** — `smooth` changes only the surroundings of where shapes cross. It used to thin floors and raise faces that merely had another surface close behind them
 - **Several motions of one part** — `joint` takes a list, so that a lid turns while it rises and a wheel steers and rolls. Parts without a `shape` are invisible and carry others
 - **Quick rebuilds** — building a model again computes only the parts whose shape changed: a toy car of 22 parts takes 2 s instead of 21 s after a change of color. The first build takes about 40% less time. Empty shapes are reported right away, all at once, instead of after meshing everything else
-- Gaps measured during an animation take about a third of the time, and `check_motion` on scenes with many parts about half
+- **Overlaps at rest** — `check_motion` warns about parts that move against each other but are stuck in each other from the start, with the place. Parts attached to each other are left out of that list
+- **Whole assemblies measured** — gaps from `measure` include everything attached to the two parts and name the closest pieces; `boxes` gives the outer size of parts, also at a moment of an animation
+- Repeated poses of an animation are checked once. `check_motion` on an engine takes 3 s instead of 20 s; gaps during an animation take 25 to 70% less time than before, and about a third of what they took at first
 - **Fix** — the MCP package broke down in rare cases with "memory access out of bounds", because of a fault in Node.js when memory grows while several threads work
 - **Fix** — slanted sharp edges and round rims were cut short by up to half a grid cell in places, which looked ragged
 - **Fix** — small chamfers were partly shaded like the faces beside them, and flat faces next to rounded edges had faint streaks

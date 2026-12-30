@@ -107,6 +107,12 @@ impl MeshField {
         self.bounds
     }
 
+    /// Corners of all triangles.
+    pub fn corners(&self) -> impl Iterator<Item = Vec3> + '_ {
+        let back = self.turn.inverse();
+        self.triangles.iter().flatten().map(move |p| back * *p)
+    }
+
     /// Up to `limit` evenly spread surface vertices.
     pub(crate) fn sample(&self, limit: usize) -> impl Iterator<Item = Vec3> + '_ {
         let step = self.triangles.len().div_ceil(limit);
@@ -204,6 +210,19 @@ impl MeshField {
     pub fn nearest(&self, p: Vec3, hint: usize) -> (f64, usize) {
         let (squared, triangle) = self.nearest_turned(self.turn * p, hint);
         (squared.sqrt(), triangle)
+    }
+
+    /// Like [`Self::nearest`], but nothing if the surface is farther away than `reach`,
+    /// which is quicker to find out than how far it is.
+    pub fn nearest_within(&self, p: Vec3, hint: usize, reach: f64) -> Option<(f64, usize)> {
+        let p = self.turn * p;
+        let mut best = (triangle_distance_squared(&self.triangles[hint], p), hint);
+        let most = reach * reach;
+        if best.0 > most {
+            best = (most, usize::MAX);
+        }
+        self.closest(0, p, &mut best);
+        (best.1 != usize::MAX).then(|| (best.0.sqrt(), best.1))
     }
 
     /// The point of the surface that is closest to `p`, and its triangle.

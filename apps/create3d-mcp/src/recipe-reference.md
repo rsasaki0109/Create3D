@@ -153,6 +153,9 @@ also repeated goes with the copy of the same number.
   into each other, and how far each joint can go; set `limits` to that.
 - Parts may overlap where they turn on each other if one of them is round about the axis there,
   like a pin in a hole. A square peg turning in a block is a collision.
+- `overlaps_at_rest` lists parts that move against each other but overlap in the rest pose, with the
+  depth and the place. Motion does not show that mistake. Where one is meant to turn or slide freely
+  in the other, separate them; leave only pins that are drawn into their holes on purpose.
 
 ### Reach: say where, not how far each joint turns
 
@@ -236,9 +239,10 @@ in an outer `difference` without `smooth`.
 - `shells`: connected surfaces. More than expected means floating pieces or sealed cavities.
 - Measurements are in model coordinates with every joint at 0.
 - `size`, `min`, `max`, `volume`, `area`: check them against what you intended.
-- `measure` finds the smallest gap between parts, also during an animation, the thinnest wall, the
-  material along a line, and how much a vessel holds up to where it runs over. Prefer it to
-  computing these from the recipe.
+- `measure` finds the smallest gap between parts, also during an animation, the box around parts,
+  the thinnest wall, the material along a line, and how much a vessel holds up to where it runs
+  over. Prefer it to computing these from the recipe. For gaps and boxes a part includes everything
+  attached to it without a joint, so one gap is enough for each two assemblies that move.
 - `max_detail_loss`: only with imported meshes, see above.
 - `max_deviation`: sampled distance between mesh and exact shape.
 - `render` with `look: "studio"` shows materials with shadows and reflections; use drafts for checking shapes.

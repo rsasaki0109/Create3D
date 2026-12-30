@@ -6,12 +6,13 @@ use std::collections::BinaryHeap;
 use c3d_animation::Clip;
 use c3d_core::math::{DMat4, DVec3};
 use c3d_core::parallel::parallel_map;
+use c3d_core::EntityId;
 use c3d_solid::MeshField;
 use serde::Serialize;
 
 use crate::cloud::{Cloud, Search};
 use crate::error::{ProjectError, ProjectResult};
-use crate::interference::{motions, steps, Body};
+use crate::interference::{motions, repeats, steps, Body};
 use crate::Project;
 
 /// Columns along the longer horizontal side when filling a vessel.
@@ -21,11 +22,14 @@ const POOLS: usize = 5;
 /// Moments checked between the two next to the closest one.
 const FINER: usize = 16;
 
-/// Smallest distance between two parts.
+/// Smallest distance between two parts, each with everything attached to it.
 #[derive(Debug, Clone, Serialize)]
 pub struct GapReport {
     /// Names of the parts.
     pub parts: [String; 2],
+    /// The pieces that are closest, where these are not the parts themselves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pieces: Option<[String; 2]>,
     /// Smallest distance in meters; 0 if they overlap.
     pub gap: f64,
     /// Deepest point of one part inside the other, if they overlap.
@@ -39,6 +43,17 @@ pub struct GapReport {
     /// The gap at the moment when it is largest, for an animation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub largest_gap: Option<f64>,
+}
+
+/// Box around parts, each with everything attached to it.
+#[derive(Debug, Clone, Serialize)]
+pub struct BoxReport {
+    /// Lowest corner in the world, in meters.
+    pub min: [f64; 3],
+    /// Highest corner.
+    pub max: [f64; 3],
+    /// Width, height, and depth.
+    pub size: [f64; 3],
 }
 
 /// Thickness of the walls of a part.
@@ -140,56 +155,172 @@ impl Measure<'_> {
         find(&self.bodies, &self.skipped, name)
     }
 
+    /// A part with everything attached to it that does not move against it.
+    fn whole(&self, name: &str, clip: Option<&Clip>) -> ProjectResult<(EntityId, Vec<&Body>)> {
+        let entity = match self.find(name) {
+            Ok(body) => body.entity,
+            // Parts without a shape of their own can carry others.
+            Err(err) => self.project.link_entity(name).map_err(|_| err)?,
+        };
+        let scene = self.project.scene();
+        let attached = |body: &&Body| {
+            let mut next = Some(body.entity);
+            while let Some(id) = next {
+                if id == entity {
+                    return true;
+                }
+                if self.project.moves(id, clip) {
+                    return false;
+                }
+                next = scene.get(id).and_then(|entity| entity.parent);
+            }
+            false
+        };
+        let bodies: Vec<&Body> = self.bodies.iter().filter(attached).collect();
+        if bodies.is_empty() {
+            return Err(fail(format!("`{name}` has nothing solid attached")));
+        }
+        Ok((entity, bodies))
+    }
+
+    /// Box around parts with everything attached to them, with every joint at 0 or at a
+    /// moment of a clip. No parts mean the whole scene.
+    pub fn around(&self, parts: &[&str], pose: Option<(&Clip, f64)>) -> ProjectResult<BoxReport> {
+        let clip = pose.map(|(clip, _)| clip);
+        let mut bodies: Vec<&Body> = Vec::new();
+        for part in parts {
+            bodies.extend(self.whole(part, clip)?.1);
+        }
+        if parts.is_empty() {
+            bodies.extend(&self.bodies);
+        }
+        let scene = pose
+            .map(|(clip, time)| {
+                if !(0.0..=clip.duration).contains(&time) {
+                    return Err(fail(format!("`time` must be 0 to {}", clip.duration)));
+                }
+                self.project.posed_scene(clip, time)
+            })
+            .transpose()?;
+        let (mut min, mut max) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+        for body in bodies {
+            let motion = scene.as_ref().map_or(DMat4::IDENTITY, |scene| {
+                motions(std::slice::from_ref(body), scene)[0]
+            });
+            for corner in body.field.corners() {
+                let p = motion.transform_point3(corner);
+                (min, max) = (min.min(p), max.max(p));
+            }
+        }
+        if min.cmpgt(max).any() {
+            return Err(fail("the scene has no solid parts".into()));
+        }
+        Ok(BoxReport {
+            min: min.to_array(),
+            max: max.to_array(),
+            size: (max - min).to_array(),
+        })
+    }
+
     /// Smallest distance between two parts, with every joint at 0 or during a clip.
+    ///
+    /// What is attached to a part belongs to it, unless it belongs to the other one.
     pub fn gap(&self, parts: [&str; 2], clip: Option<&Clip>) -> ProjectResult<GapReport> {
-        let (a, b) = (self.find(parts[0])?, self.find(parts[1])?);
-        if a.entity == b.entity {
+        let (one, a) = self.whole(parts[0], clip)?;
+        let (two, b) = self.whole(parts[1], clip)?;
+        if one == two {
             return Err(fail(format!("`{}` is the same part twice", parts[0])));
         }
-        let points = [&a.points, &b.points];
-        let at = |times: &[f64], clip: &Clip, points: [&Cloud; 2]| -> ProjectResult<Vec<Closest>> {
-            let scenes = times
-                .iter()
-                .map(|time| self.project.posed_scene(clip, *time))
-                .collect::<ProjectResult<Vec<_>>>()?;
-            Ok(parallel_map(&scenes, |scene| {
-                let moved = |body: &Body| motions(std::slice::from_ref(body), scene)[0];
-                closest([a, b], points, [moved(a), moved(b)])
-            }))
+        // A part attached to the other one is measured against the rest of that.
+        let without = |of: &[&Body], other: &[&Body]| -> Vec<usize> {
+            let shared = |body: &Body| other.iter().any(|b| b.entity == body.entity);
+            let bodies = self.bodies.iter().enumerate();
+            bodies
+                .filter(|(_, body)| of.iter().any(|b| b.entity == body.entity))
+                .filter(|(_, body)| of.len() < other.len() || !shared(body))
+                .map(|(i, _)| i)
+                .collect()
         };
-        let least = |found: &[Closest]| {
+        let sides = [without(&a, &b), without(&b, &a)];
+        if sides.iter().any(Vec::is_empty) {
+            return Err(fail(format!(
+                "`{}` and `{}` have the same pieces",
+                parts[0], parts[1]
+            )));
+        }
+        let pick = |side: &[usize]| side.iter().map(|&i| &self.bodies[i]).collect::<Vec<_>>();
+        let sides = [pick(&sides[0]), pick(&sides[1])];
+        let full = sides
+            .each_ref()
+            .map(|side| side.iter().map(|body| &body.points).collect::<Vec<_>>());
+        let (low, high) = self
+            .bodies
+            .iter()
+            .map(|body| body.field.bounds())
+            .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |a, b| {
+                (a.0.min(b.0), a.1.max(b.1))
+            });
+        let reach = (high - low).length() * 0.5;
+        let at =
+            |times: &[f64], clip: &Clip, clouds: &[Vec<&Cloud>; 2]| -> ProjectResult<Vec<Found>> {
+                let scenes = times
+                    .iter()
+                    .map(|time| self.project.posed_scene(clip, *time))
+                    .collect::<ProjectResult<Vec<_>>>()?;
+                // Everything on a side moves alike.
+                let moves = scenes.iter().map(|scene| {
+                    [sides[0][0], sides[1][0]]
+                        .map(|body| motions(std::slice::from_ref(body), scene)[0])
+                });
+                let moves: Vec<[DMat4; 2]> = moves.collect();
+                let relative: Vec<DMat4> = moves.iter().map(|[a, b]| b.inverse() * *a).collect();
+                let first = repeats(&relative, (low + high) * 0.5, reach, reach * 2e-6);
+                let steps: Vec<usize> = (0..times.len()).filter(|&i| first[i] == i).collect();
+                let found = parallel_map(&steps, |&i| closest_pieces(&sides, clouds, moves[i]));
+                let place = |i: &usize| steps.binary_search(i).ok().map(|k| found[k]);
+                Ok(first.iter().filter_map(place).collect())
+            };
+        let least = |found: &[Found]| {
             (0..found.len())
-                .min_by(|i, j| found[*i].gap.total_cmp(&found[*j].gap))
+                .min_by(|i, j| found[*i].0.gap.total_cmp(&found[*j].0.gap))
                 .unwrap_or(0)
         };
-        let (found, time, largest) = if let Some(clip) = clip {
+        let ((found, pair), time, largest) = if let Some(clip) = clip {
             let steps = steps(self.project.scene(), clip).0;
             let step = clip.duration / steps as f64;
             let times: Vec<f64> = (0..=steps).map(|i| step * i as f64).collect();
             // A few points find the way to the closest places, except to the deepest ones.
-            let thin = points.map(Cloud::thinned);
-            let mut coarse = at(&times, clip, [&thin[0], &thin[1]])?;
-            if coarse[least(&coarse)].gap <= a.spacing.min(b.spacing) * 1e-2 {
-                coarse = at(&times, clip, points)?;
+            let thin = full
+                .each_ref()
+                .map(|side| side.iter().map(|cloud| cloud.thinned()).collect::<Vec<_>>());
+            let thin = thin.each_ref().map(|side| side.iter().collect::<Vec<_>>());
+            let mut coarse = at(&times, clip, &thin)?;
+            let spacing = sides.iter().flatten().map(|body| body.spacing);
+            if coarse[least(&coarse)].0.gap <= spacing.fold(f64::INFINITY, f64::min) * 1e-2 {
+                coarse = at(&times, clip, &full)?;
             }
             let middle = times[least(&coarse)];
             let times: Vec<f64> = (0..=FINER)
                 .map(|i| middle + step * (i as f64 / FINER as f64 * 2.0 - 1.0))
                 .map(|time| time.clamp(0.0, clip.duration))
                 .collect();
-            let fine = at(&times, clip, points)?;
+            let fine = at(&times, clip, &full)?;
             let best = least(&fine);
-            let all = coarse
-                .iter()
-                .chain(&fine)
-                .map(|closest| closest.gap.max(0.0));
+            let all = coarse.iter().chain(&fine).map(|found| found.0.gap.max(0.0));
             (fine[best], Some(times[best]), all.reduce(f64::max))
         } else {
             let still = [DMat4::IDENTITY; 2];
-            (closest([a, b], points, still), None, None)
+            (closest_pieces(&sides, &full, still), None, None)
+        };
+        let pieces = [sides[0][pair[0]], sides[1][pair[1]]];
+        let name = |entity: EntityId, asked: &str| {
+            let body = self.bodies.iter().find(|body| body.entity == entity);
+            body.map_or_else(|| asked.to_string(), |body| body.name.clone())
         };
         Ok(GapReport {
-            parts: [a.name.clone(), b.name.clone()],
+            parts: [name(one, parts[0]), name(two, parts[1])],
+            pieces: (pieces[0].entity != one || pieces[1].entity != two)
+                .then(|| pieces.map(|body| body.name.clone())),
             gap: found.gap.max(0.0),
             overlap: (found.gap < 0.0).then_some(-found.gap),
             at: found.at.map(|p| p.to_array()),
@@ -322,7 +453,8 @@ struct Near {
 
 impl Near {
     fn limit(&self) -> f64 {
-        (self.best * 1.5).max(self.best + self.spacing)
+        // The closest place of all has a point at most this much farther away.
+        self.best + self.spacing
     }
 }
 
@@ -330,6 +462,14 @@ impl Search for Near {
     fn wants(&self, least: f64, most: f64) -> bool {
         // How close others are no longer matters once there is an overlap.
         most > self.deepest || self.deepest == 0.0 && -most <= self.limit() && least <= 0.0
+    }
+
+    fn reach(&self) -> f64 {
+        if self.deepest == 0.0 {
+            self.limit()
+        } else {
+            0.0
+        }
     }
 
     fn visit(&mut self, _: DVec3, spot: DVec3, depth: f64) {
@@ -344,15 +484,81 @@ impl Search for Near {
     }
 }
 
+/// Closest places, and which pieces of both sides they are on.
+type Found = (Closest, [usize; 2]);
+
+/// Closest points of two sides of several bodies each.
+fn closest_pieces(
+    sides: &[Vec<&Body>; 2],
+    clouds: &[Vec<&Cloud>; 2],
+    motions: [DMat4; 2],
+) -> Found {
+    let boxes = [0, 1].map(|side| {
+        let moved = sides[side].iter().map(|body| {
+            let (low, high) = body.field.bounds();
+            moved_box([low, high], motions[side])
+        });
+        moved.collect::<Vec<_>>()
+    });
+    let mut pairs = Vec::new();
+    for (i, a) in boxes[0].iter().enumerate() {
+        for (j, b) in boxes[1].iter().enumerate() {
+            let apart = (a[0] - b[1]).max(b[0] - a[1]).max(DVec3::ZERO);
+            let small = (a[1] - a[0]).length().min((b[1] - b[0]).length());
+            pairs.push((apart.length(), small, [i, j]));
+        }
+    }
+    // Small pieces in between are often the closest, and quick to look at. Knowing how
+    // close they are saves most of the work for the others.
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut best = (
+        Closest {
+            gap: f64::INFINITY,
+            at: [DVec3::ZERO; 2],
+        },
+        pairs[0].2,
+    );
+    for (least, _, [i, j]) in pairs {
+        if least > best.0.gap.max(0.0) {
+            break;
+        }
+        let found = closest(
+            [sides[0][i], sides[1][j]],
+            [clouds[0][i], clouds[1][j]],
+            motions,
+            best.0.gap.max(0.0),
+        );
+        if found.gap < best.0.gap {
+            best = (found, [i, j]);
+        }
+    }
+    best
+}
+
+/// Box around a box that was moved.
+fn moved_box(corners: [DVec3; 2], motion: DMat4) -> [DVec3; 2] {
+    (0..8).fold([DVec3::INFINITY, DVec3::NEG_INFINITY], |[low, high], i| {
+        let pick = |axis: usize| corners[i >> axis & 1][axis];
+        let p = motion.transform_point3(DVec3::new(pick(0), pick(1), pick(2)));
+        [low.min(p), high.max(p)]
+    })
+}
+
 /// Closest points of two bodies that have moved from their rest poses.
-fn closest([a, b]: [&Body; 2], points: [&Cloud; 2], [move_a, move_b]: [DMat4; 2]) -> Closest {
+/// Places farther apart than `known` need not be found; the gap may then be infinite.
+fn closest(
+    [a, b]: [&Body; 2],
+    points: [&Cloud; 2],
+    [move_a, move_b]: [DMat4; 2],
+    known: f64,
+) -> Closest {
     // Fewer points lie farther apart.
     let sparse = points[0].len() < a.points.len();
     let mut search = Near {
         deepest: 0.0,
         spot: DVec3::ZERO,
         spacing: a.spacing.max(b.spacing) * if sparse { 2.0 } else { 1.0 },
-        best: f64::INFINITY,
+        best: known,
         found: Vec::new(),
         world: move_b,
     };
@@ -690,6 +896,53 @@ mod tests {
         assert!(moving.overlap.is_none());
         let message = measure.gap(["a", "c"], None).expect_err("name").to_string();
         assert!(message.contains("no part `c`"), "{message}");
+    }
+
+    #[test]
+    fn whole_parts_with_what_is_attached() {
+        let cube =
+            |size: f64, at: [f64; 3]| json!({ "op": "box", "size": [size, size, size], "at": at });
+        let parts = json!([
+            { "name": "frame", "shape": cube(1.0, [0.0, 0.0, 0.0]) },
+            { "name": "knob", "parent": "frame", "shape": cube(0.2, [0.7, 0.0, 0.0]) },
+            { "name": "carrier", "parent": "frame", "joint": { "type": "prismatic", "axis": "x" } },
+            { "name": "slide", "parent": "carrier", "shape": cube(0.4, [3.0, 0.0, 0.0]) },
+            { "name": "tip", "parent": "slide", "shape": cube(0.2, [2.5, 0.0, 0.0]) },
+            { "name": "flap", "parent": "slide", "joint": { "type": "revolute", "axis": "y" },
+              "shape": cube(0.2, [1.2, 2.0, 0.0]) }
+        ]);
+        let animations = json!([{ "name": "go", "duration": 1, "tracks": [
+            { "part": "carrier", "keys": [[0, 0], [0.5, -1], [1, 0]] }] }]);
+        let (_temp, project) = build(parts, animations);
+        let measure = project.measure().expect("measure");
+        // From the knob on the frame to the tip on the slide.
+        for name in ["slide", "carrier"] {
+            let gap = measure.gap(["frame", name], None).expect("gap");
+            near(gap.gap, 2.4 - 0.8, 1e-4);
+            assert_eq!(gap.parts, ["frame", name]);
+            assert_eq!(gap.pieces.expect("pieces"), ["knob", "tip"]);
+        }
+        let clip = project.animations().expect("clips").pop().expect("clip");
+        let moving = measure.gap(["slide", "frame"], Some(&clip)).expect("gap");
+        near(moving.gap, 0.6, 1e-4);
+        near(moving.largest_gap.expect("largest"), 1.6, 1e-4);
+        assert_eq!(moving.pieces.expect("pieces"), ["tip", "knob"]);
+        // Pieces of the same part are measured against each other.
+        let inner = measure.gap(["knob", "frame"], None).expect("gap");
+        near(inner.gap, 0.1, 1e-4);
+        assert!(inner.pieces.is_none());
+        let outer = measure.gap(["tip", "slide"], None).expect("gap");
+        near(outer.gap, 0.2, 1e-4);
+        assert!(measure.gap(["slide", "carrier"], None).is_err());
+        // The flap moves on its own, so it does not belong to the slide.
+        let wide = measure.around(&["slide"], None).expect("box");
+        near(wide.size[0], 0.8, 1e-4);
+        near(wide.max[1], 0.2, 1e-4);
+        let half = measure.around(&["slide"], Some((&clip, 0.5)));
+        near(half.expect("box").min[0], 1.4, 1e-4);
+        near(measure.around(&[], None).expect("box").max[1], 2.1, 1e-4);
+        assert!(measure.around(&[], Some((&clip, 2.0))).is_err());
+        assert!(measure.around(&["nothing"], None).is_err());
     }
 
     #[test]

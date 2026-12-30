@@ -27,6 +27,9 @@ const TOLERANCE: f64 = 0.005;
 /// Largest turn between two checked moments, unless that takes too many.
 const TURN: f64 = 5.0 * std::f64::consts::PI / 180.0;
 const MAX_STEPS: usize = 720;
+/// Animations are cut into a multiple of this many steps, so that a turn repeated 2, 3,
+/// 4, 6, 8, or 12 times comes by the same poses, which are then checked only once.
+const REPEATS: f64 = 24.0;
 /// Steps when one joint is moved through its range.
 const RANGE_STEPS: usize = 90;
 
@@ -52,8 +55,12 @@ pub struct InterferenceReport {
     /// How closely things are held and put down, when an animation does that.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub grips: Vec<GripReport>,
-    /// Parts that overlap with every joint at 0. Usual where parts are attached.
+    /// Parts that can move against each other and overlap with every joint at 0. Right
+    /// for a pin drawn into its bearing, but else a mistake that motion does not show.
     pub overlaps_at_rest: Vec<Overlap>,
+    /// Number of overlapping pairs that never move against each other, such as a handle
+    /// sunk into its pot.
+    pub joined: usize,
     /// Entities left out because their mesh encloses no volume.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
@@ -128,6 +135,8 @@ pub struct Overlap {
     pub parts: [String; 2],
     /// Largest penetration in meters.
     pub depth: f64,
+    /// World position of the deepest point.
+    pub at: [f64; 3],
 }
 
 /// A mesh in the world coordinates of the rest pose.
@@ -181,9 +190,24 @@ impl Project {
                 "`tolerance` must be greater than 0".into(),
             ));
         }
+        let frames: Vec<Option<EntityId>> = bodies
+            .iter()
+            .map(|body| self.frame(body.entity, clip))
+            .collect();
         let pairs: Vec<(usize, usize)> = (0..bodies.len())
             .flat_map(|a| (a + 1..bodies.len()).map(move |b| (a, b)))
             .collect();
+        let (moving, still): (Vec<_>, Vec<_>) = pairs
+            .into_iter()
+            .partition(|&(a, b)| frames[a] != frames[b]);
+        let solids = Solids {
+            bodies: &bodies,
+            frames: &frames,
+            pairs: &moving,
+            tolerance,
+            middle: (min + max) * 0.5,
+            reach: diagonal * 0.5,
+        };
 
         let mut report = InterferenceReport {
             animation: clip.map(|clip| clip.name.clone()),
@@ -193,7 +217,8 @@ impl Project {
             collisions: Vec::new(),
             joint_ranges: Vec::new(),
             grips: Vec::new(),
-            overlaps_at_rest: overlaps(&bodies, &pairs, tolerance),
+            overlaps_at_rest: overlaps(&bodies, &moving, tolerance),
+            joined: overlaps(&bodies, &still, tolerance).len(),
             skipped,
             diagonal,
             worst: None,
@@ -217,7 +242,7 @@ impl Project {
                 .iter()
                 .map(|time| self.posed_scene(clip, *time))
                 .collect::<ProjectResult<Vec<_>>>()?;
-            for (pair, hits) in collide(&bodies, &pairs, &scenes, tolerance) {
+            for (pair, hits) in solids.collide(&scenes) {
                 let colliding = |hit: &Hit| hit.depth > tolerance;
                 let (Some(first), Some(last)) = (
                     hits.iter().position(colliding),
@@ -243,7 +268,7 @@ impl Project {
                     .map(|value| pose(&rest_scene, joint.0, *value))
                     .collect::<ProjectResult<Vec<_>>>()?;
                 let mut free = range;
-                for (pair, hits) in collide(&bodies, &pairs, &scenes, tolerance) {
+                for (pair, hits) in solids.collide(&scenes) {
                     for (value, hit) in values.iter().zip(&hits) {
                         if hit.depth > tolerance {
                             let index = usize::from(*value > 0.0);
@@ -277,6 +302,25 @@ impl Project {
         report.worst = found.first().map(|(_, clip, time)| (clip.clone(), *time));
         report.collisions = found.into_iter().map(|(collision, ..)| collision).collect();
         Ok(report)
+    }
+
+    /// What an entity goes along with: itself or the closest carrier that can move, or
+    /// nothing if it stands still.
+    pub(crate) fn frame(&self, entity: EntityId, clip: Option<&Clip>) -> Option<EntityId> {
+        let mut next = Some(entity);
+        while let Some(id) = next {
+            if self.moves(id, clip) {
+                break;
+            }
+            next = self.scene().get(id).and_then(|entity| entity.parent);
+        }
+        next
+    }
+
+    /// Whether an entity can move against what it is attached to.
+    pub(crate) fn moves(&self, entity: EntityId, clip: Option<&Clip>) -> bool {
+        moving_joint(self.scene(), entity).is_some()
+            || clip.is_some_and(|clip| clip.holds.iter().any(|hold| hold.target == entity))
     }
 
     /// The scene with every joint at 0, the pose recipes are modeled in.
@@ -452,48 +496,124 @@ pub(crate) fn motions(bodies: &[Body], scene: &SceneDoc) -> Vec<DMat4> {
 }
 
 /// Looks for the point that is deepest inside, or closest to a solid.
-struct Deepest(f64);
+struct Deepest {
+    depth: f64,
+    spot: DVec3,
+}
 
 impl Search for Deepest {
     fn wants(&self, _: f64, most: f64) -> bool {
-        most > self.0
+        most > self.depth
     }
 
-    fn visit(&mut self, _: DVec3, _: DVec3, depth: f64) {
-        self.0 = self.0.max(depth);
+    fn reach(&self) -> f64 {
+        -self.depth
+    }
+
+    fn visit(&mut self, _: DVec3, spot: DVec3, depth: f64) {
+        if depth > self.depth {
+            (self.depth, self.spot) = (depth, spot);
+        }
     }
 }
 
 /// Gap between two bodies, 0 if they touch or overlap.
 fn distance(a: &Body, b: &Body, move_a: DMat4, move_b: DMat4) -> f64 {
     let a_in_b = move_b.inverse() * move_a;
-    let mut deepest = Deepest(f64::NEG_INFINITY);
+    let mut deepest = Deepest {
+        depth: f64::NEG_INFINITY,
+        spot: DVec3::ZERO,
+    };
     a.points.search(&b.field, a_in_b, &mut deepest);
     b.points.search(&a.field, a_in_b.inverse(), &mut deepest);
-    (-deepest.0).max(0.0)
+    (-deepest.depth).max(0.0)
 }
 
-/// Hits of every pair at every pose. Pairs that never collide are left out.
-fn collide(
-    bodies: &[Body],
-    pairs: &[(usize, usize)],
-    scenes: &[SceneDoc],
+/// Bodies to be checked against each other in many poses.
+struct Solids<'a> {
+    bodies: &'a [Body],
+    /// What each body goes along with.
+    frames: &'a [Option<EntityId>],
+    pairs: &'a [(usize, usize)],
     tolerance: f64,
-) -> Vec<((usize, usize), Vec<Hit>)> {
-    let motions: Vec<Vec<DMat4>> = scenes.iter().map(|scene| motions(bodies, scene)).collect();
-    // Work is split finely by moment, as some pairs cost far more than others.
-    let per_scene = parallel_map(&motions, |motion| {
-        pairs
+    /// Middle of the scene at rest, and how far it reaches from there.
+    middle: DVec3,
+    reach: f64,
+}
+
+impl Solids<'_> {
+    /// Hits of every pair at every pose. Pairs that never collide are left out.
+    fn collide(&self, scenes: &[SceneDoc]) -> Vec<((usize, usize), Vec<Hit>)> {
+        let motions: Vec<Vec<DMat4>> = parallel_map(scenes, |scene| motions(self.bodies, scene));
+        // Bodies that go along with the same thing share their motion.
+        let mut kinds: Vec<([Option<EntityId>; 2], (usize, usize))> = Vec::new();
+        let kind_of: Vec<usize> = self
+            .pairs
             .iter()
-            .map(|&(a, b)| hit(&bodies[a], &bodies[b], motion[a], motion[b], tolerance))
-            .collect::<Vec<_>>()
-    });
-    pairs
+            .map(|&(a, b)| {
+                let frames = [self.frames[a], self.frames[b]];
+                let known = kinds.iter().position(|(other, _)| *other == frames);
+                known.unwrap_or_else(|| {
+                    kinds.push((frames, (a, b)));
+                    kinds.len() - 1
+                })
+            })
+            .collect();
+        let first: Vec<Vec<usize>> = parallel_map(&kinds, |(_, (a, b))| {
+            let relative: Vec<DMat4> = motions
+                .iter()
+                .map(|motion| motion[*b].inverse() * motion[*a])
+                .collect();
+            repeats(&relative, self.middle, self.reach, self.tolerance * 0.01)
+        });
+        // Some pairs cost far more than others, so every pose of a pair is work of its own.
+        let work: Vec<(usize, usize)> = (0..scenes.len())
+            .flat_map(|step| (0..self.pairs.len()).map(move |pair| (step, pair)))
+            .filter(|&(step, pair)| first[kind_of[pair]][step] == step)
+            .collect();
+        let found = parallel_map(&work, |&(step, pair)| {
+            let (a, b) = self.pairs[pair];
+            let motion = &motions[step];
+            let bodies = [&self.bodies[a], &self.bodies[b]];
+            hit(bodies[0], bodies[1], motion[a], motion[b], self.tolerance)
+        });
+        let mut hits = vec![vec![Hit::default(); scenes.len()]; self.pairs.len()];
+        for ((step, pair), hit) in work.into_iter().zip(found) {
+            hits[pair][step] = hit;
+        }
+        for (hits, kind) in hits.iter_mut().zip(kind_of) {
+            for (step, first) in first[kind].iter().enumerate() {
+                hits[step] = hits[*first];
+            }
+        }
+        self.pairs
+            .iter()
+            .copied()
+            .zip(hits)
+            .filter(|(_, hits): &(_, Vec<Hit>)| hits.iter().any(|hit| hit.depth > self.tolerance))
+            .collect()
+    }
+}
+
+/// For each motion, the first one that takes everything within `reach` of `middle` to the
+/// same places, up to `slack`.
+pub(crate) fn repeats(motions: &[DMat4], middle: DVec3, reach: f64, slack: f64) -> Vec<usize> {
+    let corners = [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z].map(|v| middle + v * reach);
+    let places: Vec<[DVec3; 4]> = motions
         .iter()
-        .enumerate()
-        .map(|(i, pair)| (*pair, per_scene.iter().map(|hits| hits[i]).collect()))
-        .filter(|(_, hits): &(_, Vec<Hit>)| hits.iter().any(|hit| hit.depth > tolerance))
-        .collect()
+        .map(|motion| corners.map(|corner| motion.transform_point3(corner)))
+        .collect();
+    let mut first: Vec<usize> = Vec::with_capacity(places.len());
+    for (i, place) in places.iter().enumerate() {
+        let same = |other: &[DVec3; 4]| {
+            let apart = place.iter().zip(other).map(|(p, q)| p.distance(*q));
+            // The motion of any other point is a mixture of these.
+            apart.sum::<f64>() <= slack
+        };
+        let known = (0..i).find(|&j| first[j] == j && same(&places[j]));
+        first.push(known.unwrap_or(i));
+    }
+    first
 }
 
 fn hit(a: &Body, b: &Body, move_a: DMat4, move_b: DMat4, tolerance: f64) -> Hit {
@@ -543,6 +663,10 @@ impl Search for Enter<'_> {
         most > self.tolerance.max(self.new[0].depth.min(self.new[1].depth))
     }
 
+    fn reach(&self) -> f64 {
+        0.0
+    }
+
     fn visit(&mut self, point: DVec3, spot: DVec3, depth: f64) {
         if !self.wants(depth, depth) {
             return;
@@ -578,20 +702,24 @@ fn may_meet(mover: &Body, other: &Body, relative: DMat4) -> bool {
 }
 
 fn overlaps(bodies: &[Body], pairs: &[(usize, usize)], tolerance: f64) -> Vec<Overlap> {
-    let depths = parallel_map(pairs, |&(a, b)| {
-        let mut deepest = Deepest(tolerance);
+    let found = parallel_map(pairs, |&(a, b)| {
+        let mut deepest = Deepest {
+            depth: tolerance,
+            spot: DVec3::ZERO,
+        };
         for (a, b) in [(&bodies[a], &bodies[b]), (&bodies[b], &bodies[a])] {
             a.points.search(&b.field, DMat4::IDENTITY, &mut deepest);
         }
-        deepest.0
+        deepest
     });
     let mut overlaps: Vec<_> = pairs
         .iter()
-        .zip(depths)
-        .filter(|(_, depth)| *depth > tolerance)
-        .map(|((a, b), depth)| Overlap {
+        .zip(found)
+        .filter(|(_, found)| found.depth > tolerance)
+        .map(|((a, b), found)| Overlap {
             parts: [bodies[*a].name.clone(), bodies[*b].name.clone()],
-            depth,
+            depth: found.depth,
+            at: found.spot.to_array(),
         })
         .collect();
     overlaps.sort_by(|a, b| b.depth.total_cmp(&a.depth));
@@ -599,7 +727,9 @@ fn overlaps(bodies: &[Body], pairs: &[(usize, usize)], tolerance: f64) -> Vec<Ov
 }
 
 fn deepest(hits: &[Hit]) -> usize {
+    // The first of equally deep ones.
     (0..hits.len())
+        .rev()
         .max_by(|a, b| hits[*a].depth.total_cmp(&hits[*b].depth))
         .unwrap_or(0)
 }
@@ -623,7 +753,8 @@ pub(crate) fn steps(scene: &SceneDoc, clip: &Clip) -> (usize, f64) {
         })
         .fold(0.0, f64::max);
     let total = clip.duration / fine * fastest;
-    let steps = frames.max((total / TURN).ceil()).min(MAX_STEPS as f64);
+    let steps = frames.max((total / TURN).ceil());
+    let steps = ((steps / REPEATS).ceil() * REPEATS).min(MAX_STEPS as f64);
     (steps as usize, total / steps)
 }
 
@@ -738,6 +869,44 @@ mod tests {
         // The hub does sit in the base, which is reported apart.
         assert_eq!(report.overlaps_at_rest.len(), 1);
         assert!((report.overlaps_at_rest[0].depth - 0.2).abs() < 0.02);
+    }
+
+    #[test]
+    fn repeated_poses_are_found_and_attached_parts_told_apart() {
+        let turn = |degrees: f64| DMat4::from_rotation_y(degrees.to_radians());
+        let motions: Vec<DMat4> = (0..=8).map(|i| turn(f64::from(i) * 90.0)).collect();
+        let first = repeats(&motions, DVec3::X, 2.0, 1e-6);
+        assert_eq!(first, [0, 1, 2, 3, 0, 1, 2, 3, 0]);
+        let near = [turn(0.0), turn(0.001)];
+        assert_eq!(repeats(&near, DVec3::X, 2.0, 1e-6), [0, 1]);
+
+        let mut parts = machine(false);
+        parts
+            .as_array_mut()
+            .expect("parts")
+            .push(json!({ "name": "knob", "parent": "arm",
+            "shape": { "op": "sphere", "radius": 0.1, "at": [2, 0, 0.2] } }));
+        // Three turns, so that most poses are there three times.
+        parts[1]["joint"]
+            .as_object_mut()
+            .expect("joint")
+            .remove("limits");
+        let report = check(parts.clone(), Some(json!([[0, 0], [1, 1080]])));
+        assert_eq!(report.collisions, []);
+        // The knob is attached to the arm; the arm's hub turns in the base.
+        assert_eq!((report.overlaps_at_rest.len(), report.joined), (1, 1));
+        assert_eq!(report.overlaps_at_rest[0].parts, ["base", "arm"]);
+        parts
+            .as_array_mut()
+            .expect("parts")
+            .push(json!({ "name": "wall",
+            "shape": { "op": "box", "size": [2, 0.4, 0.4], "at": [0, 1.5, 0.1] } }));
+        let report = check(parts, Some(json!([[0, 0], [1, 1080]])));
+        // Hit in every turn, and first in the first one.
+        let collision = &report.collisions[0];
+        let [from, to] = collision.from_to.expect("times");
+        assert!(from < 0.09 && to > 0.75, "{collision:?}");
+        assert!(collision.time.expect("time") < 0.34, "{collision:?}");
     }
 
     #[test]

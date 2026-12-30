@@ -25,6 +25,9 @@ struct Ball {
 pub(crate) trait Search {
     /// Whether points with a depth within this range can still matter.
     fn wants(&self, least: f64, most: f64) -> bool;
+    /// How far outside the solid points can matter. It is enough to know that others are
+    /// farther away.
+    fn reach(&self) -> f64;
     /// A point as stored, where it is now, and its depth there.
     fn visit(&mut self, point: DVec3, spot: DVec3, depth: f64);
 }
@@ -74,11 +77,13 @@ impl Cloud {
         };
         if !rigid || !field.report().watertight {
             for point in &self.points {
-                let (spot, depth) = place.depth(*point, None);
+                let (spot, depth) = place.depth(*point, None, f64::INFINITY);
                 search.visit(*point, spot, depth);
             }
         } else if let Some(ball) = self.balls.first() {
-            let center = place.depth(ball.center, None).1;
+            let center = place
+                .depth(ball.center, None, search.reach() + ball.radius)
+                .1;
             self.descend(0, center, &mut place, search);
         }
     }
@@ -93,15 +98,19 @@ impl Cloud {
         let inside = (center.abs() > ball.radius).then_some(center > 0.0);
         if ball.right == 0 {
             for point in &self.points[ball.first..ball.first + ball.count] {
-                let (spot, depth) = place.depth(*point, inside);
-                search.visit(*point, spot, depth);
+                let (spot, depth) = place.depth(*point, inside, search.reach());
+                if depth > f64::NEG_INFINITY {
+                    search.visit(*point, spot, depth);
+                }
             }
             return;
         }
         let hint = place.hint;
         let mut halves = [index + 1, ball.right].map(|half| {
             place.hint = hint;
-            let depth = place.depth(self.balls[half].center, inside).1;
+            let ball = &self.balls[half];
+            let reach = search.reach() + ball.radius;
+            let depth = place.depth(ball.center, inside, reach).1;
             (half, depth, place.hint)
         });
         // The deeper half first, as what it finds may rule out the other one.
@@ -125,16 +134,28 @@ struct Place<'a> {
 
 impl Place<'_> {
     /// Where a point is now and its signed depth, given whether it is inside, if known.
-    fn depth(&mut self, point: DVec3, inside: Option<bool>) -> (DVec3, f64) {
+    /// The depth is minus infinity for points outside and farther away than `reach`.
+    fn depth(&mut self, point: DVec3, inside: Option<bool>, reach: f64) -> (DVec3, f64) {
         let spot = self.motion.transform_point3(point);
-        let (distance, hint) = self.field.nearest(spot, self.hint);
-        self.hint = hint;
         let (low, high) = self.field.bounds();
         let inside = inside.unwrap_or_else(|| {
             let outside = spot.cmplt(low).any() || spot.cmpgt(high).any();
             !outside && self.field.contains(spot)
         });
-        (spot, if inside { distance } else { -distance })
+        if inside {
+            let (distance, hint) = self.field.nearest(spot, self.hint);
+            self.hint = hint;
+            return (spot, distance);
+        }
+        // A little more, so that rounding does not lose any.
+        let reach = reach * (1.0 + 1e-9);
+        if reach > 0.0 {
+            if let Some((distance, hint)) = self.field.nearest_within(spot, self.hint, reach) {
+                self.hint = hint;
+                return (spot, -distance);
+            }
+        }
+        (spot, f64::NEG_INFINITY)
     }
 }
 
@@ -188,6 +209,10 @@ mod tests {
     impl Search for Within {
         fn wants(&self, least: f64, most: f64) -> bool {
             most >= self.range[0] && least <= self.range[1]
+        }
+
+        fn reach(&self) -> f64 {
+            -self.range[0]
         }
 
         fn visit(&mut self, _: DVec3, _: DVec3, depth: f64) {

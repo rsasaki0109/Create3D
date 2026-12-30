@@ -175,8 +175,9 @@ pub fn definitions() -> Value {
             "check_motion",
             "Find parts that run into each other when joints move, with depth, place, time, and \
              joint values, plus a close-up of the worst case. With `animation`, checks all of it; \
-             without, moves each joint alone and returns how far it can go. Overlap present \
-             with every joint at 0 counts as intended.",
+             without, moves each joint alone and returns how far it can go. Parts that move \
+             against each other but overlap already with every joint at 0 are listed apart, in \
+             `overlaps_at_rest`: right for a pin drawn into its hole, else a mistake.",
             true,
             json!({
                 "project": project,
@@ -190,7 +191,7 @@ pub fn definitions() -> Value {
         tool(
             "measure",
             "Measure what is there, instead of computing it: the smallest gap between two parts \
-             (over a whole `animation`, if given), the thinnest wall of a part, the material \
+             (over a whole `animation`, if given), the box around parts, the thinnest wall of a part, the material \
              along a line, and how much a vessel holds before it runs over, and where. Uses \
              world coordinates with every joint at 0. Ask for several things at once.",
             true,
@@ -198,9 +199,16 @@ pub fn definitions() -> Value {
                 "project": project,
                 "gaps": { "type": "array", "items": {
                     "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
-                    "description": "Pairs of part names. Returns `gap`, 0 with `overlap` as the depth if they overlap, and the closest points" },
+                    "description": "Pairs of part names, each measured with everything attached to it that does not move against it; no need to list those pieces, `pieces` names the closest ones. To measure a piece alone, name it. Returns `gap`, 0 with `overlap` as the depth if they overlap, and the closest points" },
                 "animation": { "type": "string",
-                    "description": "For `gaps`: find the smallest gap at any time, and when. `largest_gap` is how far apart they get" },
+                    "description": "For `gaps`: find the smallest gap at any time, and when. `largest_gap` is how far apart they get. Also for `boxes` with a `time`" },
+                "boxes": { "type": "array", "items": {
+                    "type": "object", "additionalProperties": false,
+                    "properties": {
+                        "parts": { "type": "array", "items": { "type": "string" },
+                            "description": "Default: the whole scene" },
+                        "time": { "type": "number", "description": "Seconds in `animation`. Default: every joint at 0" } } },
+                    "description": "Outer size, with everything attached to the parts" },
                 "thickness": { "type": "array", "items": {
                     "type": "object", "required": ["part"], "additionalProperties": false,
                     "properties": { "part": { "type": "string" },
@@ -738,11 +746,25 @@ fn check_motion(args: CheckArgs) -> ToolResult {
     let mut value = serde_json::to_value(&report).map_err(|err| err.to_string())?;
     round(&mut value);
     let mut content = vec![text(match total {
+        0 if !report.overlaps_at_rest.is_empty() => {
+            "Motion adds no collisions, but see the overlaps at rest.".to_string()
+        }
         0 => "No collisions.".to_string(),
         _ if total > LISTED => format!("{total} colliding pairs; the {LISTED} deepest are listed."),
         _ => format!("{total} colliding pairs, deepest first."),
     })];
     content.push(text(value.to_string()));
+    if let Some(deepest) = report.overlaps_at_rest.first() {
+        content.push(text(format!(
+            "{} pairs of parts that can move against each other overlap already with every joint \
+             at 0, the deepest `{}` and `{}` by {:.2} mm. That is not counted as a collision. Fine \
+             for a pin drawn into its hole; where parts should turn or slide freely, give them room.",
+            report.overlaps_at_rest.len(),
+            deepest.parts[0],
+            deepest.parts[1],
+            deepest.depth * 1000.0
+        )));
+    }
     for grip in &report.grips {
         let loose = |gap: Option<f64>| gap.filter(|gap| *gap > report.tolerance);
         if let Some(gap) = loose(grip.gap_when_taken) {
@@ -792,11 +814,21 @@ struct MeasureArgs {
     #[serde(default)]
     gaps: Vec<[String; 2]>,
     #[serde(default)]
+    boxes: Vec<BoxArgs>,
+    #[serde(default)]
     thickness: Vec<ThicknessArgs>,
     #[serde(default)]
     lines: Vec<LineArgs>,
     #[serde(default)]
     capacity: Vec<CapacityArgs>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoxArgs {
+    #[serde(default)]
+    parts: Vec<String>,
+    time: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -821,12 +853,20 @@ struct CapacityArgs {
 }
 
 fn measure(args: MeasureArgs) -> ToolResult {
-    let asked = args.gaps.len() + args.thickness.len() + args.lines.len() + args.capacity.len();
+    let asked = args.gaps.len()
+        + args.boxes.len()
+        + args.thickness.len()
+        + args.lines.len()
+        + args.capacity.len();
     if asked == 0 {
-        return Err("give `gaps`, `thickness`, `lines`, or `capacity`".into());
+        return Err("give `gaps`, `boxes`, `thickness`, `lines`, or `capacity`".into());
     }
-    if args.animation.is_some() && args.gaps.is_empty() {
-        return Err("`animation` is only for `gaps`".into());
+    let timed = args.boxes.iter().any(|around| around.time.is_some());
+    if args.animation.is_some() && args.gaps.is_empty() && !timed {
+        return Err("`animation` is only for `gaps`, and for `boxes` with a `time`".into());
+    }
+    if timed && args.animation.is_none() {
+        return Err("a `time` needs `animation`".into());
     }
     let project = open(&args.project)?;
     let clip = args
@@ -854,6 +894,12 @@ fn measure(args: MeasureArgs) -> ToolResult {
         gaps.map(|[a, b]| answer(measure.gap([a, b], clip.as_ref())))
             .collect(),
     );
+    let boxes = args.boxes.iter().map(|around| {
+        let parts: Vec<&str> = around.parts.iter().map(String::as_str).collect();
+        let pose = clip.as_ref().zip(around.time);
+        answer(measure.around(&parts, pose))
+    });
+    add("boxes", boxes.collect());
     let thickness = args.thickness.iter().map(|wall| {
         let within = wall
             .within
