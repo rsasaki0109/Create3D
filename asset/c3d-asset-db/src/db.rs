@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use c3d_core::AssetId;
 
-use crate::{AssetError, AssetIndexDocument, AssetKind, AssetRecord, AssetResult, BlobStore};
+use crate::{
+    AssetError, AssetIndexDocument, AssetKind, AssetRecord, AssetResult, BlobStore, ContentHash,
+};
 
 /// Project asset database backed by an index file and content-addressed blobs.
 #[derive(Debug, Clone)]
@@ -70,6 +72,11 @@ impl AssetDb {
             .get(&asset_id)
             .ok_or(AssetError::NotFound(asset_id))?;
         self.blobs.get_bytes(record.content_hash)
+    }
+
+    /// Read bytes by their hash. Those of replaced assets stay available.
+    pub fn read_content(&self, hash: ContentHash) -> AssetResult<Vec<u8>> {
+        self.blobs.get_bytes(hash)
     }
 
     /// Insert a new asset record and store its blob bytes.

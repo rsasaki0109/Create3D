@@ -10,7 +10,7 @@ target=wasm32-wasip1-threads
 # A library gets no startup code by itself, and threads need it. The memory sizes are also in node/engine.js.
 startup=$(rustc --print target-libdir --target $target)/self-contained/crt1-reactor.o
 [ -f "$startup" ] || { echo "run once: rustup target add $target" >&2; exit 1; }
-RUSTFLAGS="-C target-feature=+simd128 -C link-arg=$startup -C link-arg=--initial-memory=16777216 -C link-arg=--max-memory=4294967296" \
+RUSTFLAGS="-C target-feature=+simd128 -C link-arg=$startup -C link-arg=--initial-memory=1073741824 -C link-arg=--max-memory=4294967296" \
   cargo build --release --target $target -p create3d-mcp --lib
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 for file in package manifest; do

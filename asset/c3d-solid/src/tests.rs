@@ -6,22 +6,37 @@ fn no_meshes(name: &str) -> Result<std::sync::Arc<MeshField>, String> {
     Err(format!("no mesh `{name}`"))
 }
 
-fn build(shape: Value) -> BuiltSolid {
+#[derive(Debug, PartialEq)]
+struct Built {
+    mesh: MeshAssetData,
+    report: PartReport,
+}
+
+impl From<BuiltPart> for Built {
+    fn from(part: BuiltPart) -> Self {
+        let solid = part.solid.expect("solid");
+        Self {
+            mesh: solid.mesh.expect("mesh"),
+            report: solid.report,
+        }
+    }
+}
+
+fn build(shape: Value) -> Built {
     build_at(shape, 48)
 }
 
-fn build_at(shape: Value, resolution: u32) -> BuiltSolid {
+fn build_at(shape: Value, resolution: u32) -> Built {
     let recipe = Recipe::from_value(json!({
         "name": "test", "resolution": resolution,
         "parts": [{ "name": "part", "shape": shape }]
     }))
     .expect("recipe");
-    let part = build_recipe(&recipe, &no_meshes)
+    let part: Built = build_recipe(&recipe, &no_meshes)
         .expect("build")
         .parts
         .remove(0)
-        .solid
-        .expect("solid");
+        .into();
     assert!(part.report.mesh.watertight, "{:?}", part.report);
     part.mesh.validate().expect("valid asset");
     // The stored f32 render mesh must stay closed too, unless flagged.
@@ -43,9 +58,9 @@ fn error(recipe: Value) -> String {
         .to_string()
 }
 
-fn solid_of(recipe: &Recipe) -> BuiltSolid {
+fn solid_of(recipe: &Recipe) -> Built {
     let mut model = build_recipe(recipe, &no_meshes).expect("build");
-    model.parts.remove(0).solid.expect("solid")
+    model.parts.remove(0).into()
 }
 
 fn close(actual: f64, expected: f64, relative: f64) {
@@ -310,17 +325,16 @@ fn sample_recipe_builds() {
 }
 
 /// Build a shape that refers to `source` as the mesh "src".
-fn build_with(source: &MeshAssetData, shape: Value, resolution: u32) -> BuiltSolid {
+fn build_with(source: &MeshAssetData, shape: Value, resolution: u32) -> Built {
     let field = std::sync::Arc::new(MeshField::new(source).expect("field"));
     let recipe = Recipe::from_value(json!({ "name": "t", "resolution": resolution,
         "parts": [{ "name": "a", "shape": shape }] }))
     .expect("recipe");
-    let part = build_recipe(&recipe, &|_| Ok(field.clone()))
+    let part: Built = build_recipe(&recipe, &|_| Ok(field.clone()))
         .expect("build")
         .parts
         .remove(0)
-        .solid
-        .expect("solid");
+        .into();
     assert!(part.report.mesh.watertight, "{:?}", part.report);
     part
 }
@@ -451,7 +465,7 @@ fn lost_import_detail_is_reported() {
     );
 }
 
-fn textured(texture: Value) -> BuiltSolid {
+fn textured(texture: Value) -> Built {
     let recipe = Recipe::from_value(json!({ "name": "t", "parts": [{ "name": "a",
         "resolution": 24, "texture": texture, "shape": { "op": "box", "size": [2, 1, 1] } }] }))
     .expect("recipe");
@@ -459,12 +473,11 @@ fn textured(texture: Value) -> BuiltSolid {
         .expect("build")
         .parts
         .remove(0)
-        .solid
-        .expect("solid")
+        .into()
 }
 
 /// UV of the corner of a side, found by its position and normal.
-fn uv_at(part: &BuiltSolid, position: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+fn uv_at(part: &Built, position: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
     let near = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
     let mesh = &part.mesh;
     let index = (0..mesh.positions.len())
@@ -934,4 +947,128 @@ fn parts_without_a_shape_carry_others() {
     assert!(model.parts[0].solid.is_none() && model.parts[1].solid.is_some());
     let error = jointed(json!([lift]), json!([])).expect_err("must fail");
     assert!(error.to_string().contains("shape"));
+}
+
+#[test]
+fn keys_follow_the_mesh() {
+    let part = |change: Value| {
+        let mut part = json!({ "name": "a", "resolution": 24, "shape": { "op": "mesh", "name": "m" },
+            "joint": { "type": "revolute", "axis": "y", "at": [1, 0, 0] } });
+        for (key, value) in change.as_object().expect("object") {
+            part[key] = value.clone();
+        }
+        Recipe::from_value(json!({ "name": "t", "parts": [part] })).expect("recipe")
+    };
+    let field = |size: f64| {
+        let mesh = build(json!({ "op": "box", "size": [size, 1, 1] })).mesh;
+        std::sync::Arc::new(MeshField::new(&mesh).expect("field"))
+    };
+    let (one, two) = (field(1.0), field(2.0));
+    let key = |change: Value| {
+        let parts = part(change).parts(&|_| Ok(one.clone())).expect("parts");
+        parts[0].key()
+    };
+    let same = key(json!({}));
+    for change in [
+        json!({ "name": "b", "color": [1, 0, 0], "roughness": 0.1, "metallic": 1 }),
+        json!({ "joint": { "type": "prismatic", "axis": "x", "at": [1, 0, 0], "limits": [0, 1] } }),
+    ] {
+        assert_eq!(key(change.clone()), same, "{change}");
+    }
+    let mut keys = vec![same];
+    for change in [
+        json!({ "resolution": 25 }),
+        json!({ "shape": { "op": "mesh", "name": "m", "at": [0, 0, 1e-9] } }),
+        json!({ "joint": null }),
+        json!({ "texture": { "pattern": "wood" } }),
+        json!({ "texture": { "pattern": "wood", "size": 0.5 } }),
+    ] {
+        keys.push(key(change));
+    }
+    let other = part(json!({})).parts(&|_| Ok(two.clone())).expect("parts");
+    keys.push(other[0].key());
+    let count = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), count);
+}
+
+#[test]
+fn known_parts_are_not_meshed() {
+    let recipe = Recipe::from_value(json!({ "name": "t", "resolution": 24, "parts": [
+        ball("a", json!({})), ball("b", json!({ "shape": { "op": "sphere", "radius": 2 } }))
+    ] }))
+    .expect("recipe");
+    let fresh = build_recipe(&recipe, &no_meshes).expect("build");
+    let first = fresh.parts[0].solid.clone().expect("solid");
+    let known = |key: &str| (key == first.key).then(|| first.report.clone());
+    let again = rebuild_recipe(&recipe, &no_meshes, &known).expect("rebuild");
+    let solid = again.parts[0].solid.as_ref().expect("solid");
+    assert!(solid.mesh.is_none() && solid.report == first.report);
+    assert_eq!(again.parts[1], fresh.parts[1]);
+}
+
+#[test]
+fn all_empty_parts_are_reported_together() {
+    let gone = json!({ "op": "difference", "children": [
+        { "op": "sphere", "radius": 1 }, { "op": "box", "size": [3, 3, 3] } ] });
+    let apart = json!({ "op": "intersect", "children": [
+        { "op": "sphere", "radius": 1 }, { "op": "sphere", "radius": 1, "at": [5, 0, 0] } ] });
+    let message = error(json!({ "name": "t", "resolution": 24, "parts": [
+        { "name": "a", "shape": gone },
+        { "name": "b", "shape": { "op": "sphere", "radius": 1 } },
+        { "name": "c", "shape": apart }
+    ] }));
+    assert!(message.starts_with("parts[0]: "), "{message}");
+    assert!(message.contains("\nparts[2]: "), "{message}");
+    assert!(!message.contains("parts[1]"), "{message}");
+}
+
+#[test]
+fn a_shape_reduced_to_a_place_is_the_same_there() {
+    let bent = json!({ "op": "tube", "radius": 0.2, "points": [[-1, 0, 0], [0, 1, 0], [1, 0, 1]] });
+    let blended = |op: &str, smooth: f64| {
+        json!({ "op": op, "smooth": smooth, "rotate": [10, 20, 30], "scale": 1.3, "children": [
+            { "op": "box", "size": [2, 1, 2], "round": 0.1 },
+            { "op": "sphere", "radius": 0.7, "at": [0.8, 0.3, 0] },
+            bent.clone(),
+            { "op": "cylinder", "radius": 0.4, "height": 3, "at": [-0.5, 0, 0.4] },
+        ] })
+    };
+    let mut shapes = Vec::new();
+    for op in ["union", "difference", "intersect"] {
+        for smooth in [0.0, 0.3] {
+            let inner = blended(op, smooth);
+            shapes.push(json!({ "op": "shell", "thickness": 0.1, "child": inner }));
+            for outer in ["union", "difference", "intersect"] {
+                shapes.push(json!({ "op": outer, "smooth": smooth, "children": [
+                    { "op": "offset", "distance": 0.05, "child": inner }, blended("union", 0.2),
+                    { "op": "box", "size": [1, 4, 1], "at": [1, 0, 0] } ] }));
+            }
+        }
+    }
+    let mut state = 1u32;
+    let mut random = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f64::from(state >> 8) / f64::from(1 << 24) * 2.0 - 1.0
+    };
+    for value in shapes {
+        let shape = Shape::parse(value.clone(), "s", &no_meshes).expect("shape");
+        let whole = local::Local::whole(&shape);
+        for _ in 0..300 {
+            let mut direction = || Vec3::new(random(), random(), random());
+            let center = direction() * 2.5;
+            let radius = direction().x.abs().powi(3);
+            let (near, (low, high)) = whole.within(center, radius);
+            let (all_low, all_high) = shape.range(center);
+            // Leaving something out never makes the bounds wrong.
+            assert!(low - 1e-9 <= all_high && high + 1e-9 >= all_low, "{value}");
+            for _ in 0..10 {
+                let p = center + direction() * radius / 3f64.sqrt();
+                let (nearer, _) = near.within(p, radius * 0.1);
+                assert_eq!(near.distance(p), shape.distance(p), "{value} at {p}");
+                assert_eq!(nearer.distance(p), shape.distance(p), "{value} at {p}");
+            }
+        }
+    }
 }

@@ -206,8 +206,8 @@ mod tests {
                 { "op": "cylinder", "radius": 0.8, "height": 2, "at": [0, 0.3, 0] } ] } }] }))
         .expect("recipe");
         let model = build_recipe(&recipe, &|_| Err("none".into())).expect("build");
-        let mesh = &model.parts[0].solid.as_ref().expect("solid").mesh;
-        let field = MeshField::new(mesh).expect("field");
+        let solid = model.parts[0].solid.as_ref().expect("solid");
+        let field = MeshField::new(solid.mesh.as_ref().expect("mesh")).expect("field");
         let points = field.surface_points(3000);
         let cloud = Cloud::new(points.clone());
         let motion = DMat4::from_rotation_x(0.7) * DMat4::from_translation(DVec3::X * 0.4);

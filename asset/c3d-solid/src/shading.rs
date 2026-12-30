@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use c3d_asset_mesh::MeshAssetData;
 use c3d_core::parallel::parallel_map;
 
+use crate::local::Local;
 use crate::{Indexed, Shape, Texture, Vec3};
 
 /// Faces meeting at more than this angle get separate normals.
@@ -35,8 +36,9 @@ pub fn render_mesh(
     }
 
     let vertices: Vec<usize> = (0..corners.len()).collect();
+    let whole = Local::whole(shape);
     let split = parallel_map(&vertices, |v| {
-        split_vertex(mesh, &normals, &corners[*v], *v, shape, cell)
+        split_vertex(mesh, &normals, &corners[*v], *v, &whole, cell)
     });
 
     let projection = texture.map(|texture| Projection::new(mesh, texture));
@@ -82,7 +84,7 @@ fn split_vertex(
     normals: &[Vec3],
     around: &[Corner],
     vertex: usize,
-    shape: &Shape,
+    shape: &Local<'_>,
     cell: f64,
 ) -> Vec<(Vec3, Vec<Corner>)> {
     let mut group: Vec<usize> = (0..around.len()).collect();
@@ -102,6 +104,19 @@ fn split_vertex(
         }
     }
     let p = mesh.positions[vertex];
+    let inward = |face: usize, slot: usize| {
+        let t = mesh.triangles[face];
+        let a = mesh.positions[t[(slot + 1) % 3] as usize] - p;
+        let b = mesh.positions[t[(slot + 2) % 3] as usize] - p;
+        ((a + b) / 3.0, a, b)
+    };
+    // Reduce the shape to what the samples can see, once for those close by.
+    let reach = around
+        .iter()
+        .map(|(face, slot)| inward(*face, *slot).0.length());
+    let reach = reach.fold(cell * 0.25, f64::max) + cell * 0.01;
+    let shape = shape.within(p, reach).0;
+    let close = shape.within(p, cell * 0.26).0;
     let mut out = Vec::new();
     for id in 0..around.len() {
         let mut normal = Vec3::ZERO;
@@ -111,13 +126,10 @@ fn split_vertex(
         let mut wide = false;
         let mut users = Vec::new();
         for ((face, slot), _) in around.iter().zip(&group).filter(|(_, g)| **g == id) {
-            let t = mesh.triangles[*face];
-            let a = mesh.positions[t[(slot + 1) % 3] as usize] - p;
-            let b = mesh.positions[t[(slot + 2) % 3] as usize] - p;
             // Sample just inside the face: at a crease the gradient is ambiguous.
-            let inward = (a + b) / 3.0;
+            let (inward, a, b) = inward(*face, *slot);
             let nudge = inward * (cell * 0.25 / inward.length()).min(0.5);
-            let exact = shape.normal(p + nudge, cell * 1e-3);
+            let exact = close.normal(p + nudge, cell * 1e-3);
             let facing = normals[*face];
             // Reject the gradient when it belongs to the surface beyond a crease.
             let usable = exact.dot(facing) >= CREASE_COS;
