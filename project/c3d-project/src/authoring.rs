@@ -36,12 +36,22 @@ impl Project {
         AuthoringMesh::from_render_mesh(mesh.clone())
             .map_err(|err| ProjectError::Mesh(err.to_string()))?;
         let bytes = MeshAsset::encode(&mesh).map_err(|err| ProjectError::Mesh(err.to_string()))?;
+        self.store_mesh_bytes(ids, name, &bytes)
+    }
+
+    /// Store a mesh that is encoded already.
+    pub(crate) fn store_mesh_bytes(
+        &mut self,
+        ids: &mut UlidGenerator,
+        name: impl Into<String>,
+        bytes: &[u8],
+    ) -> ProjectResult<AssetId> {
         let asset_id = ids.next_asset_id();
         self.assets_mut().insert(
             asset_id,
             AssetKind::Mesh,
             name,
-            &bytes,
+            bytes,
             Some("application/json".into()),
         )?;
         Ok(asset_id)

@@ -23,6 +23,8 @@ pub struct MeshField {
     bounds: (Vec3, Vec3),
     nodes: Vec<Node>,
     report: MeshReport,
+    /// Hash of the source mesh.
+    digest: blake3::Hash,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +40,18 @@ struct Node {
     count: u32,
     /// Second child; the first one directly follows its parent. Zero for leaves.
     right: u32,
+}
+
+fn digest(mesh: &MeshAssetData) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(mesh.positions.len() as u64).to_le_bytes());
+    for value in mesh.positions.iter().flatten() {
+        hasher.update(&value.to_le_bytes());
+    }
+    for index in &mesh.indices {
+        hasher.update(&index.to_le_bytes());
+    }
+    hasher.finalize()
 }
 
 impl MeshField {
@@ -75,7 +89,12 @@ impl MeshField {
             bounds,
             nodes,
             report: analyze_mesh(mesh),
+            digest: digest(mesh),
         })
+    }
+
+    pub(crate) fn digest(&self) -> &blake3::Hash {
+        &self.digest
     }
 
     /// Size and topology of the source mesh.

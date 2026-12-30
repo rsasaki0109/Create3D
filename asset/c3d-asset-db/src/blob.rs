@@ -17,11 +17,12 @@ impl BlobStore {
         Ok(Self { root })
     }
 
-    /// Store bytes when absent and return the content hash.
+    /// Store bytes when absent or damaged, such as by a full disk, and return the content hash.
     pub fn put_bytes(&self, bytes: &[u8]) -> AssetResult<ContentHash> {
         let hash = ContentHash::of_bytes(bytes);
         let path = self.path_for(hash);
-        if !path.exists() {
+        let whole = fs::metadata(&path).is_ok_and(|file| file.len() == bytes.len() as u64);
+        if !whole {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }

@@ -1,14 +1,16 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use c3d_animation::{Clip, Hold, Track};
-use c3d_asset_db::AssetKind;
+use c3d_asset_db::{AssetKind, ContentHash};
 use c3d_asset_material::{MaterialAsset, MaterialAssetData, MaterialGraphData};
 use c3d_asset_mesh::MeshAsset;
 use c3d_core::math::{Mat4, Vec3};
 use c3d_core::{AssetId, EntityId, UlidGenerator};
+use c3d_mesh_authoring::AuthoringMesh;
 use c3d_render_cpu::{render_png, Focus, Instance, Look, Surface, TextureImage, View};
 use c3d_scene_doc::{EntitySnapshot, SceneDoc};
 use c3d_scene_ops::{apply_operations, SceneOperation};
@@ -16,9 +18,9 @@ use c3d_scene_schema::{
     MaterialBinding, MeshRef, Name, RobotJoint, RobotJointLimits, RobotJointType, Transform,
 };
 use c3d_solid::{
-    build_recipe, BuiltPart, BuiltSolid, Joint, JointKind, PartReport, Recipe, TextureSource,
+    rebuild_recipe, BuiltPart, BuiltSolid, Joint, JointKind, PartReport, Recipe, TextureSource,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{ProjectError, ProjectResult};
 use crate::solid_source::matrix as local_matrix;
@@ -57,6 +59,26 @@ struct ModelDocument {
     recipe: Recipe,
     root: EntityId,
     parts: BTreeMap<String, EntityId>,
+    /// Meshes by `Part::key`, so that building again can leave alone what did not change.
+    #[serde(default, deserialize_with = "readable")]
+    meshes: BTreeMap<String, StoredMesh>,
+}
+
+/// A mesh as it was stored, relative to its pivot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredMesh {
+    /// Content hash of the asset.
+    blob: String,
+    report: PartReport,
+}
+
+/// Leave out meshes in the form of another version. They can be built again.
+fn readable<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeMap<String, StoredMesh>, D::Error> {
+    let meshes = BTreeMap::<String, serde_json::Value>::deserialize(from)?;
+    let meshes = meshes.into_iter();
+    Ok(meshes
+        .filter_map(|(key, value)| Some((key, serde_json::from_value(value).ok()?)))
+        .collect())
 }
 
 impl Project {
@@ -76,8 +98,18 @@ impl Project {
         } else {
             None
         };
-        let built = build_recipe(recipe, &self.solid_source())
+        let stored = previous.as_ref().map(|doc| &doc.meshes);
+        // The meshes that are used again, by key.
+        let reused: RefCell<HashMap<String, Vec<u8>>> = RefCell::default();
+        let known = |key: &str| {
+            let stored = stored?.get(key)?;
+            let bytes = self.stored_mesh(stored)?;
+            reused.borrow_mut().insert(key.into(), bytes);
+            Some(stored.report.clone())
+        };
+        let built = rebuild_recipe(recipe, &self.solid_source(), &known)
             .map_err(|err| ProjectError::Recipe(err.to_string()))?;
+        let reused = reused.into_inner();
 
         let (built, animations) = (built.parts, built.animations);
         for part in &built {
@@ -142,6 +174,7 @@ impl Project {
         }
 
         let mut changes = Vec::new();
+        let mut meshes = BTreeMap::new();
         for part in parents_first(&built, &by_name) {
             let entity_id = ids_by_name[&part.name];
             let entity = self.scene().get(entity_id);
@@ -154,12 +187,19 @@ impl Project {
             let old_joint = entity.and_then(|entity| entity.robot_joint.clone());
             let is_new = entity.is_none();
 
-            let pivot = pivot(part, &by_name);
+            let pivot = part.pivot.as_vec3();
             let refs = part
                 .solid
                 .as_ref()
-                .map(|solid| self.store_part(ids, &recipe.name, part, solid, pivot, assets))
+                .map(|solid| self.store_part(ids, &recipe.name, part, solid, &reused, assets))
                 .transpose()?;
+            if let (Some(solid), Some((mesh, _))) = (&part.solid, refs) {
+                let record = self.assets().get(mesh);
+                let blob = record.map(|record| record.content_hash.to_hex());
+                let report = solid.report.clone();
+                let stored = blob.map(|blob| (solid.key.clone(), StoredMesh { blob, report }));
+                meshes.extend(stored);
+            }
             if is_new {
                 let parent = parent_id(part);
                 operations.push(create(entity_id, Some(parent), &part.name, refs));
@@ -182,7 +222,7 @@ impl Project {
 
             if let Some(joint) = &part.joint {
                 let carrier = part.parent.as_deref().map(|name| by_name[name]);
-                let origin = pivot - carrier.map_or(Vec3::ZERO, |p| self::pivot(p, &by_name));
+                let origin = pivot - carrier.map_or(Vec3::ZERO, |p| p.pivot.as_vec3());
                 let robot_joint =
                     robot_joint(&recipe.name, part, joint, origin, old_joint.as_ref());
                 changes.push(SceneOperation::SetTransform {
@@ -279,6 +319,7 @@ impl Project {
             recipe: recipe.clone(),
             root,
             parts,
+            meshes,
         };
         let json = serde_json::to_string_pretty(&document)
             .map_err(|err| ProjectError::Recipe(err.to_string()))?;
@@ -430,14 +471,23 @@ impl Project {
         model: &str,
         part: &BuiltPart,
         solid: &BuiltSolid,
-        pivot: Vec3,
+        reused: &HashMap<String, Vec<u8>>,
         existing: Option<(AssetId, AssetId)>,
     ) -> ProjectResult<(AssetId, AssetId)> {
         let surface = &part.surface;
-        let mut mesh = solid.mesh.clone();
-        for position in &mut mesh.positions {
-            *position = (Vec3::from(*position) - pivot).to_array();
-        }
+        let bytes = match &solid.mesh {
+            None => reused[&solid.key].clone(),
+            Some(mesh) => {
+                let pivot = part.pivot.as_vec3();
+                let mut mesh = mesh.clone();
+                for position in &mut mesh.positions {
+                    *position = (Vec3::from(*position) - pivot).to_array();
+                }
+                AuthoringMesh::from_render_mesh(mesh.clone())
+                    .map_err(|err| ProjectError::Mesh(err.to_string()))?;
+                MeshAsset::encode(&mesh).map_err(|err| ProjectError::Mesh(err.to_string()))?
+            }
+        };
         let material = MaterialAssetData {
             version: 1,
             base_color: surface.color,
@@ -448,8 +498,6 @@ impl Project {
             graph: Some(MaterialGraphData::from_base_color(surface.color)),
         };
         if let Some((mesh_id, material_id)) = existing {
-            let bytes =
-                MeshAsset::encode(&mesh).map_err(|err| ProjectError::Mesh(err.to_string()))?;
             self.assets_mut().replace_blob(mesh_id, &bytes)?;
             let bytes = MaterialAsset::encode(&material)
                 .map_err(|err| ProjectError::Material(err.to_string()))?;
@@ -457,9 +505,16 @@ impl Project {
             return Ok((mesh_id, material_id));
         }
         let label = format!("{model}/{}", part.name);
-        let mesh_id = self.store_mesh(ids, format!("{label}-mesh"), mesh)?;
+        let mesh_id = self.store_mesh_bytes(ids, format!("{label}-mesh"), &bytes)?;
         let material_id = self.store_material(ids, format!("{label}-material"), material)?;
         Ok((mesh_id, material_id))
+    }
+
+    /// Bytes of a mesh from an earlier build, if they are still there and whole.
+    fn stored_mesh(&self, stored: &StoredMesh) -> Option<Vec<u8>> {
+        let hash = ContentHash::from_hex(&stored.blob)?;
+        let bytes = self.assets().read_content(hash).ok()?;
+        (ContentHash::of_bytes(&bytes) == hash).then_some(bytes)
     }
 
     /// Texture asset for a part: an imported image, or its baked pattern.
@@ -565,17 +620,6 @@ pub(crate) fn world_matrix(scene: &SceneDoc, entity_id: EntityId) -> Mat4 {
 ///
 /// Turning about the origin needs no matching translation, which animation
 /// players could only interpolate along a chord.
-fn pivot(part: &BuiltPart, by_name: &HashMap<&str, &BuiltPart>) -> Vec3 {
-    let mut next = Some(part);
-    while let Some(part) = next {
-        if let Some(joint) = &part.joint {
-            return joint.at.as_vec3();
-        }
-        next = part.parent.as_deref().map(|name| by_name[name]);
-    }
-    Vec3::ZERO
-}
-
 fn parents_first<'a>(
     parts: &'a [BuiltPart],
     by_name: &HashMap<&str, &'a BuiltPart>,
@@ -690,6 +734,81 @@ mod tests {
             "name": "beam", "parameters": { "width": width }, "parts": parts
         }))
         .expect("recipe")
+    }
+
+    #[test]
+    fn unchanged_parts_are_used_again() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        let recipe = |color: f64, lid: f64| {
+            Recipe::from_value(json!({ "name": "jar", "resolution": 16, "parts": [
+                { "name": "body", "color": [color, 0, 0],
+                  "joint": { "type": "revolute", "axis": "y", "at": [0.1, 0.2, 0.3] },
+                  "shape": { "op": "cylinder", "radius": 1, "height": 1 } },
+                { "name": "lid", "shape": { "op": "sphere", "radius": lid } }] }))
+            .expect("recipe")
+        };
+        let first = project
+            .build_model(&mut ids, &recipe(0.5, 1.0))
+            .expect("build");
+        let file = project.model_path("jar").expect("path");
+        let doc = || project_document(&file);
+        let entity = first.parts[0].entity_id;
+        let blob = |project: &Project| {
+            let mesh = project.scene().get(entity).and_then(|e| e.mesh_ref.clone());
+            let id = mesh.expect("mesh").asset_id;
+            project.assets().get(id).expect("record").content_hash
+        };
+        let before = blob(&project);
+
+        // Mark the stored measurements to see where a report comes from.
+        let mark = |document: &mut ModelDocument| {
+            for stored in document.meshes.values_mut() {
+                stored.report.mesh.volume = 42.0;
+            }
+            fs::write(&file, serde_json::to_string(document).expect("json")).expect("write");
+        };
+        mark(&mut doc());
+        let again = project
+            .build_model(&mut ids, &recipe(0.9, 1.5))
+            .expect("rebuild");
+        assert_eq!(again.parts[0].report.mesh.volume, 42.0);
+        assert!(again.parts[1].report.mesh.volume < 20.0, "it has changed");
+        assert_eq!(blob(&project), before);
+        assert_eq!(doc().meshes.len(), 2, "only current meshes are listed");
+
+        // A damaged mesh is built again.
+        let hex = before.to_hex();
+        let path = temp.path().join("assets/blobs").join(&hex[..2]).join(&hex);
+        let bytes = fs::read(&path).expect("read");
+        fs::write(&path, &bytes[..bytes.len() / 2]).expect("damage");
+        let healed = project
+            .build_model(&mut ids, &recipe(0.9, 1.5))
+            .expect("rebuild");
+        assert_eq!(healed.parts[0].report, first.parts[0].report);
+        assert_eq!(fs::read(&path).expect("read"), bytes);
+
+        // Files of other versions have no meshes, or some with other measurements.
+        for meshes in [
+            None,
+            Some(json!({ "x": 1, "y": { "blob": "", "report": {} } })),
+        ] {
+            let mut document: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&file).expect("read")).expect("json");
+            let fields = document.as_object_mut().expect("object");
+            fields.remove("meshes");
+            fields.extend(meshes.map(|meshes| ("meshes".to_string(), meshes)));
+            fs::write(&file, document.to_string()).expect("write");
+            let report = project
+                .build_model(&mut ids, &recipe(0.9, 1.0))
+                .expect("rebuild");
+            assert_eq!(report.parts, first.parts);
+        }
+    }
+
+    fn project_document(file: &std::path::Path) -> ModelDocument {
+        serde_json::from_str(&fs::read_to_string(file).expect("read")).expect("document")
     }
 
     #[test]

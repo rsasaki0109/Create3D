@@ -26,12 +26,12 @@ pub struct Shape {
     at: Vec3,
     inverse_rotation: DQuat,
     rotation: DQuat,
-    scale: f64,
-    op: Op,
+    pub(crate) scale: f64,
+    pub(crate) op: Op,
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(crate) enum Op {
     Box {
         half: Vec3,
         round: f64,
@@ -90,8 +90,8 @@ enum Op {
 
 /// How neighbors in a list of children are joined.
 #[derive(Debug, Clone, Default)]
-struct Blend {
-    width: f64,
+pub(crate) struct Blend {
+    pub(crate) width: f64,
     /// For each child but the first: where it crosses the ones before it. The blend stays
     /// there. Without a crossing it is wherever they come close.
     seams: Vec<Option<Seam>>,
@@ -271,22 +271,12 @@ impl Shape {
     /// Signed distance to the surface, or a value closer to 0; negative inside. Where
     /// blends run out it can be somewhat too large; `range` never is.
     pub fn distance(&self, point: Vec3) -> f64 {
-        let p = self.inverse_rotation * (point - self.at) / self.scale;
-        self.op.distance(p) * self.scale
+        self.op.distance(self.enter(point)) * self.scale
     }
 
-    /// Outward unit normal from differences at the corners of a small tetrahedron.
-    pub(crate) fn normal(&self, p: Vec3, step: f64) -> Vec3 {
-        [
-            Vec3::new(1.0, 1.0, 1.0),
-            Vec3::new(1.0, -1.0, -1.0),
-            Vec3::new(-1.0, 1.0, -1.0),
-            Vec3::new(-1.0, -1.0, 1.0),
-        ]
-        .into_iter()
-        .map(|d| d * self.distance(p + d * step))
-        .sum::<Vec3>()
-        .normalize_or_zero()
+    /// A point in the shape's own space.
+    pub(crate) fn enter(&self, point: Vec3) -> Vec3 {
+        self.inverse_rotation * (point - self.at) / self.scale
     }
 
     /// Box guaranteed to contain the solid.
@@ -313,8 +303,7 @@ impl Shape {
     /// Lowest and highest value that `distance` could have here if blends ran out elsewhere.
     /// Both are bounds: no surface is within the first outside, or the second inside.
     pub(crate) fn range(&self, point: Vec3) -> (f64, f64) {
-        let p = self.inverse_rotation * (point - self.at) / self.scale;
-        let (low, high) = self.op.range(p);
+        let (low, high) = self.op.range(self.enter(point));
         (low * self.scale, high * self.scale)
     }
 
@@ -359,6 +348,18 @@ impl Shape {
             .into_iter()
             .map(|p| self.rotation * (p * self.scale) + self.at)
             .collect()
+    }
+
+    /// Imported meshes inside this shape.
+    pub(crate) fn meshes(&self) -> Vec<&MeshField> {
+        match &self.op {
+            Op::Mesh { field, .. } => vec![field],
+            Op::Union { children, .. }
+            | Op::Difference { children, .. }
+            | Op::Intersect { children, .. } => children.iter().flat_map(Self::meshes).collect(),
+            Op::Shell { child, .. } | Op::Offset { child, .. } => child.meshes(),
+            _ => Vec::new(),
+        }
     }
 
     fn placed(op: Op) -> Self {
@@ -444,7 +445,7 @@ impl Shape {
 }
 
 impl Op {
-    fn distance(&self, p: Vec3) -> f64 {
+    pub(crate) fn distance(&self, p: Vec3) -> f64 {
         match self {
             Op::Box { half, round } => {
                 let q = p.abs() - (*half - Vec3::splat(*round));
@@ -494,7 +495,7 @@ impl Op {
         }
     }
 
-    fn range(&self, p: Vec3) -> (f64, f64) {
+    pub(crate) fn range(&self, p: Vec3) -> (f64, f64) {
         match self {
             Op::Union { children, smooth } => range_of(children, smooth.width, Join::Union, p),
             Op::Intersect { children, smooth } => {
@@ -584,11 +585,36 @@ impl Op {
     }
 }
 
+/// Outward unit normal from differences at the corners of a small tetrahedron.
+pub(crate) fn normal(distance: impl Fn(Vec3) -> f64, p: Vec3, step: f64) -> Vec3 {
+    [
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(1.0, -1.0, -1.0),
+        Vec3::new(-1.0, 1.0, -1.0),
+        Vec3::new(-1.0, -1.0, 1.0),
+    ]
+    .into_iter()
+    .map(|d| d * distance(p + d * step))
+    .sum::<Vec3>()
+    .normalize_or_zero()
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum Join {
+pub(crate) enum Join {
     Union,
     Difference,
     Intersect,
+}
+
+impl Join {
+    /// Join the distances to the children so far and to child `index`.
+    pub(crate) fn apply(self, blend: &Blend, a: f64, b: f64, index: usize, p: Vec3) -> f64 {
+        match self {
+            Join::Union => blend.min(a, b, index, p),
+            Join::Intersect => -blend.min(-a, -b, index, p),
+            Join::Difference => -blend.min(-a, b, index, p),
+        }
+    }
 }
 
 /// Distance to the first children taken together, as many as there are.
@@ -598,12 +624,7 @@ fn joined(children: &[Shape], blend: &Blend, join: Join, p: Vec3) -> f64 {
     };
     let start = first.distance(p);
     others.iter().enumerate().fold(start, |a, (i, child)| {
-        let b = child.distance(p);
-        match join {
-            Join::Union => blend.min(a, b, i + 1, p),
-            Join::Intersect => -blend.min(-a, -b, i + 1, p),
-            Join::Difference => -blend.min(-a, b, i + 1, p),
-        }
+        join.apply(blend, a, child.distance(p), i + 1, p)
     })
 }
 
@@ -653,7 +674,7 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
 }
 
 /// Quadratic polynomial smooth minimum; exact `min` when `k` is zero.
-fn smooth_min(a: f64, b: f64, k: f64) -> f64 {
+pub(crate) fn smooth_min(a: f64, b: f64, k: f64) -> f64 {
     if k <= 0.0 {
         return a.min(b);
     }

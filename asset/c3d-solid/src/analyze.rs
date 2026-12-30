@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use c3d_asset_mesh::MeshAssetData;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Indexed, Vec3};
 
 /// Measurements of a triangle mesh in its own space (meters).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeshReport {
     /// Triangle count.
     pub triangles: usize,

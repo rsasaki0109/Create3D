@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 use c3d_core::parallel::parallel_map;
 
+use crate::local::Local;
 use crate::{Indexed, Shape, Vec3};
 
 pub struct Polygonized {
@@ -32,6 +33,8 @@ const EDGES: [(usize, usize); 12] = [
     (3, 2),
 ];
 
+/// Cells per side of the blocks that are looked at with the shape reduced to them.
+const BLOCK: usize = 4;
 const NO_SHEET: u8 = u8::MAX;
 /// How far from the surface, in cells, the tip of a curved edge may be estimated.
 const TIP: f64 = 0.05;
@@ -51,43 +54,33 @@ struct Crossing {
     normal: Vec3,
 }
 
-pub fn polygonize(shape: &Shape, resolution: u32) -> Result<Polygonized, String> {
-    let (min, max) = shape.bounds();
-    let size = max - min;
-    if !size.is_finite() || size.min_element() <= 0.0 {
-        return Err("the shape is empty: its pieces do not overlap".into());
+const EMPTY: &str = "nothing was meshed: the shape is empty (pieces do not overlap, or a \
+    difference removed everything) or thinner than one grid cell";
+
+/// Find out quickly whether `polygonize` will find anything.
+pub fn check(shape: &Shape, resolution: u32) -> Result<(), String> {
+    let grid = Grid::new(shape, resolution)?;
+    let found = grid.visit(&Local::whole(shape), [0; 3], grid.dims, &mut |_, _| true);
+    if found {
+        Ok(())
+    } else {
+        Err(EMPTY.into())
     }
-    let cell = size.max_element() / f64::from(resolution);
-    // Off-grid padding keeps axis-aligned faces from landing on grid nodes.
-    let cells = (size / cell + Vec3::splat(2.618)).ceil();
-    let dims = [
-        cells.x as usize + 1,
-        cells.y as usize + 1,
-        cells.z as usize + 1,
-    ];
-    let origin = (min + max) * 0.5 - cells * cell * 0.5 + Vec3::new(0.137, 0.173, 0.119) * cell;
-    let mut grid = Grid {
-        shape,
-        origin,
-        cell,
-        dims,
-        inside: vec![false; dims[0] * dims[1] * dims[2]],
-    };
+}
+
+pub fn polygonize(shape: &Shape, resolution: u32) -> Result<Polygonized, String> {
+    let mut grid = Grid::new(shape, resolution)?;
     grid.classify();
     if grid.touches_border() {
         return Err("the shape extends past its computed bounds; reduce `offset` distances".into());
     }
     let mesh = grid.contour();
     if mesh.triangles.is_empty() {
-        return Err(
-            "nothing was meshed: the shape is empty (pieces do not overlap, or a difference \
-             removed everything) or thinner than one grid cell"
-                .into(),
-        );
+        return Err(EMPTY.into());
     }
     Ok(Polygonized {
         mesh,
-        cell_size: cell,
+        cell_size: grid.cell,
     })
 }
 
@@ -157,7 +150,31 @@ fn sheets(config: u8) -> ([u8; 12], u8) {
     (label, roots.len() as u8)
 }
 
-impl Grid<'_> {
+impl<'a> Grid<'a> {
+    fn new(shape: &'a Shape, resolution: u32) -> Result<Self, String> {
+        let (min, max) = shape.bounds();
+        let size = max - min;
+        if !size.is_finite() || size.min_element() <= 0.0 {
+            return Err("the shape is empty: its pieces do not overlap".into());
+        }
+        let cell = size.max_element() / f64::from(resolution);
+        // Off-grid padding keeps axis-aligned faces from landing on grid nodes.
+        let cells = (size / cell + Vec3::splat(2.618)).ceil();
+        let dims = [
+            cells.x as usize + 1,
+            cells.y as usize + 1,
+            cells.z as usize + 1,
+        ];
+        let origin = (min + max) * 0.5 - cells * cell * 0.5 + Vec3::new(0.137, 0.173, 0.119) * cell;
+        Ok(Grid {
+            shape,
+            origin,
+            cell,
+            dims,
+            inside: Vec::new(),
+        })
+    }
+
     fn index(&self, n: [usize; 3]) -> usize {
         n[0] + self.dims[0] * (n[1] + self.dims[1] * n[2])
     }
@@ -168,12 +185,13 @@ impl Grid<'_> {
 
     /// Mark inside nodes, skipping blocks proven to be uniform by the distance bound.
     fn classify(&mut self) {
-        let mut inside = std::mem::take(&mut self.inside);
+        let mut inside = vec![false; self.dims[0] * self.dims[1] * self.dims[2]];
         let depth = 8;
         let slab = self.dims[0] * self.dims[1] * depth;
         let slabs: Vec<_> = inside.chunks_mut(slab).map(Mutex::new).collect();
         let slabs: Vec<_> = slabs.iter().enumerate().collect();
         let grid = &*self;
+        let whole = Local::whole(grid.shape);
         parallel_map(&slabs, |(i, chunk)| {
             let mut chunk = chunk.lock().expect("each slab is used once");
             let z0 = i * depth;
@@ -185,32 +203,46 @@ impl Grid<'_> {
                         (y + depth).min(grid.dims[1]),
                         z0 + layers,
                     ];
-                    grid.classify_block([x, y, z0], high, z0, &mut chunk);
+                    grid.visit(&whole, [x, y, z0], high, &mut |low, high| {
+                        for z in low[2]..high[2] {
+                            for y in low[1]..high[1] {
+                                let row = grid.dims[0] * (y + grid.dims[1] * (z - z0));
+                                chunk[row + low[0]..row + high[0]].fill(true);
+                            }
+                        }
+                        false
+                    });
                 }
             }
         });
         self.inside = inside;
     }
 
-    fn classify_block(&self, low: [usize; 3], high: [usize; 3], z0: usize, out: &mut [bool]) {
+    /// Call `found` with every block of inside nodes, until it returns true.
+    fn visit(
+        &self,
+        shape: &Local<'_>,
+        low: [usize; 3],
+        high: [usize; 3],
+        found: &mut dyn FnMut([usize; 3], [usize; 3]) -> bool,
+    ) -> bool {
         let last = [high[0] - 1, high[1] - 1, high[2] - 1];
         let (a, b) = (self.point(low), self.point(last));
         let center = (a + b) * 0.5;
         let extent = [high[0] - low[0], high[1] - low[1], high[2] - low[2]];
         let radius = (b - a).length() * 0.5 * (1.0 + 1e-9);
-        let (least, most) = self.shape.range(center);
         let single = extent == [1, 1, 1];
+        let (local, (least, most)) = if single {
+            (None, (0.0, 0.0))
+        } else {
+            let (local, range) = shape.within(center, radius);
+            (Some(local), range)
+        };
         if least > radius || most < -radius || single {
-            if most < -radius || single && self.shape.distance(center) < 0.0 {
-                for z in low[2]..high[2] {
-                    for y in low[1]..high[1] {
-                        let row = self.dims[0] * (y + self.dims[1] * (z - z0));
-                        out[row + low[0]..row + high[0]].fill(true);
-                    }
-                }
-            }
-            return;
+            let inside = most < -radius || single && shape.distance(center) < 0.0;
+            return inside && found(low, high);
         }
+        let local = local.as_ref().unwrap_or(shape);
         let ranges = |axis: usize| {
             let mid = low[axis] + extent[axis].div_ceil(2);
             [(low[axis], mid), (mid, high[axis])]
@@ -218,12 +250,17 @@ impl Grid<'_> {
         for (z, z1) in ranges(2) {
             for (y, y1) in ranges(1) {
                 for (x, x1) in ranges(0) {
-                    if x < x1 && y < y1 && z < z1 {
-                        self.classify_block([x, y, z], [x1, y1, z1], z0, out);
+                    if x < x1
+                        && y < y1
+                        && z < z1
+                        && self.visit(local, [x, y, z], [x1, y1, z1], found)
+                    {
+                        return true;
                     }
                 }
             }
         }
+        false
     }
 
     fn touches_border(&self) -> bool {
@@ -241,7 +278,7 @@ impl Grid<'_> {
     }
 
     /// Where the surface cuts the edge starting at `n` along `axis`.
-    fn crossing(&self, n: [usize; 3], axis: usize) -> Crossing {
+    fn crossing(&self, shape: &Local<'_>, n: [usize; 3], axis: usize) -> Crossing {
         let mut end = n;
         end[axis] += 1;
         let (mut a, mut b) = (self.point(n), self.point(end));
@@ -251,7 +288,7 @@ impl Grid<'_> {
         // The field is close to linear here, so interpolating beats bisection. A root
         // only counts once the sign flips right around it: seams inside a union also
         // reach zero without being surface.
-        let (mut da, mut db) = (self.shape.distance(a), self.shape.distance(b));
+        let (mut da, mut db) = (shape.distance(a), shape.distance(b));
         for round in 0..40 {
             let length = a.distance(b);
             if length <= self.cell * 1e-7 {
@@ -265,7 +302,7 @@ impl Grid<'_> {
                 (da / (da - db) + nudge).clamp(0.0, 1.0)
             };
             let mid = a + (b - a) * t;
-            let d = self.shape.distance(mid);
+            let d = shape.distance(mid);
             if d < 0.0 {
                 (a, da) = (mid, d);
             } else {
@@ -275,8 +312,42 @@ impl Grid<'_> {
         let point = (a + b) * 0.5;
         Crossing {
             point,
-            normal: self.shape.normal(point, self.cell * 1e-4),
+            normal: shape.normal(point, self.cell * 1e-4),
         }
+    }
+
+    /// Do something for every item, with the shape reduced to its surroundings.
+    fn near<T: Sync, R: Send + Clone>(
+        &self,
+        items: &[T],
+        cell: impl Fn(&T) -> [usize; 3],
+        run: impl Fn(&Local<'_>, &T) -> R + Sync,
+    ) -> Vec<R> {
+        let mut blocks: HashMap<[usize; 3], Vec<usize>> = HashMap::new();
+        for (index, item) in items.iter().enumerate() {
+            let block = cell(item).map(|n| n / BLOCK);
+            blocks.entry(block).or_default().push(index);
+        }
+        let blocks: Vec<_> = blocks.into_iter().collect();
+        let whole = Local::whole(self.shape);
+        // Vertices may lie up to a cell outside of theirs.
+        let radius = (BLOCK as f64 * 0.5 + 1.1) * 3f64.sqrt() * self.cell;
+        let done = parallel_map(&blocks, |(block, indices)| {
+            let center = self.point(block.map(|n| n * BLOCK)) + self.cell * BLOCK as f64 * 0.5;
+            let local = whole.within(center, radius).0;
+            let results = indices.iter().map(|index| run(&local, &items[*index]));
+            results.collect::<Vec<_>>()
+        });
+        let mut results: Vec<Option<R>> = vec![None; items.len()];
+        for ((_, indices), done) in blocks.iter().zip(done) {
+            for (index, result) in indices.iter().zip(done) {
+                results[*index] = Some(result);
+            }
+        }
+        let results = results.into_iter();
+        results
+            .map(|r| r.expect("every item is in a block"))
+            .collect()
     }
 
     fn contour(&self) -> Indexed {
@@ -302,7 +373,11 @@ impl Grid<'_> {
                 }
             }
         }
-        let crossings = parallel_map(&edges, |(n, axis)| self.crossing(*n, *axis));
+        let crossings = self.near(
+            &edges,
+            |(n, _)| *n,
+            |shape, (n, axis)| self.crossing(shape, *n, *axis),
+        );
 
         // Cells touching the surface, each with a run of vertices.
         let mut cells = Vec::new();
@@ -323,22 +398,26 @@ impl Grid<'_> {
                 }
             }
         }
-        let placed = parallel_map(&cells, |(cell, config)| {
-            let (labels, count) = &table[*config as usize];
-            (0..*count)
-                .map(|sheet| {
-                    let samples: Vec<Crossing> = (0..12)
-                        .filter(|e| labels[*e] == sheet)
-                        .map(|e| {
-                            let (corner, axis) = EDGES[e];
-                            let n = offset(*cell, corner);
-                            crossings[lookup[&(self.index(n), axis)]]
-                        })
-                        .collect();
-                    self.place_vertex(*cell, &samples)
-                })
-                .collect::<Vec<_>>()
-        });
+        let placed = self.near(
+            &cells,
+            |(cell, _)| *cell,
+            |shape, (cell, config)| {
+                let (labels, count) = &table[*config as usize];
+                (0..*count)
+                    .map(|sheet| {
+                        let samples: Vec<Crossing> = (0..12)
+                            .filter(|e| labels[*e] == sheet)
+                            .map(|e| {
+                                let (corner, axis) = EDGES[e];
+                                let n = offset(*cell, corner);
+                                crossings[lookup[&(self.index(n), axis)]]
+                            })
+                            .collect();
+                        self.place_vertex(shape, *cell, &samples)
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
         let mut mesh = Indexed {
             positions: placed.into_iter().flatten().collect(),
             triangles: Vec::with_capacity(edges.len() * 2),
@@ -431,7 +510,7 @@ impl Grid<'_> {
         same(low, 1) && same(high, 0)
     }
 
-    fn place_vertex(&self, cell: [usize; 3], samples: &[Crossing]) -> Vec3 {
+    fn place_vertex(&self, shape: &Local<'_>, cell: [usize; 3], samples: &[Crossing]) -> Vec3 {
         let count = samples.len() as f64;
         let mean = samples.iter().map(|s| s.point).sum::<Vec3>() / count;
         let mut matrix = [[0.0; 3]; 3];
@@ -461,12 +540,12 @@ impl Grid<'_> {
         if clamped == vertex {
             return vertex;
         }
-        if self.tip_beyond(cell, vertex) {
+        if self.tip_beyond(shape, cell, vertex) {
             return vertex;
         }
         let mut best = clamped;
         for _ in 0..3 {
-            let step = self.shape.normal(best, self.cell * 1e-4) * self.shape.distance(best);
+            let step = shape.normal(best, self.cell * 1e-4) * shape.distance(best);
             best = (best - step).clamp(low, high);
         }
         best
@@ -476,10 +555,10 @@ impl Grid<'_> {
 impl Grid<'_> {
     /// Whether a vertex outside its cell is the tip of an edge or corner of the shape that
     /// pokes into the next cell between its nodes, where pulling it back would cut it off.
-    fn tip_beyond(&self, cell: [usize; 3], vertex: Vec3) -> bool {
+    fn tip_beyond(&self, shape: &Local<'_>, cell: [usize; 3], vertex: Vec3) -> bool {
         let low = self.point(cell);
         let beyond = (vertex - vertex.clamp(low, low + Vec3::splat(self.cell))).abs();
-        beyond.max_element() < self.cell && self.shape.distance(vertex).abs() < self.cell * TIP
+        beyond.max_element() < self.cell && shape.distance(vertex).abs() < self.cell * TIP
     }
 }
 

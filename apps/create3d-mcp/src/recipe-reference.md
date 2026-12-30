@@ -18,6 +18,7 @@ Units are meters. +Y is up, +Z faces the viewer in the `front` view. Angles are 
 ```
 
 - `name`: letters, digits, `-`, `_`. Building the same name again updates that model.
+  Only parts whose shape changed are computed again, so small steps are quick.
 - `parts`: each part is one mesh with one surface look, see Surfaces.
 - `resolution`: grid cells along the part's longest side, 8..320, default 96. Flat faces and
   sharp edges are reproduced at any resolution; raise it for small holes, thin walls and fine

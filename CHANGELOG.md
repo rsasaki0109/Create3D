@@ -15,6 +15,7 @@ AI agents can model without Blender.
 - **Curved outlines** — points of `revolve` and `extrude` outlines can be rounded corners or lie on a smooth curve, so that a pot takes 7 points instead of 100. Outlines that cross themselves are refused, with the place
 - **Blends stay local** — `smooth` changes only the surroundings of where shapes cross. It used to thin floors and raise faces that merely had another surface close behind them
 - **Several motions of one part** — `joint` takes a list, so that a lid turns while it rises and a wheel steers and rolls. Parts without a `shape` are invisible and carry others
+- **Quick rebuilds** — building a model again computes only the parts whose shape changed: a toy car of 22 parts takes 2 s instead of 21 s after a change of color. The first build takes about 40% less time. Empty shapes are reported right away, all at once, instead of after meshing everything else
 - Gaps measured during an animation take about a third of the time, and `check_motion` on scenes with many parts about half
 - **Fix** — slanted sharp edges and round rims were cut short by up to half a grid cell in places, which looked ragged
 - **Fix** — small chamfers were partly shaded like the faces beside them, and flat faces next to rounded edges had faint streaks

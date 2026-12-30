@@ -53,11 +53,37 @@ pub struct Part {
     pub parent: Option<String>,
     /// How the part moves against its parent.
     pub joint: Option<Joint>,
+    /// Point that the part moves around: that of its own joint, or else of the closest part
+    /// that carries it and has one.
+    pub pivot: Vec3,
+    /// The evaluated shape, as text.
+    source: String,
     /// Name before `repeat` numbered it, and the number.
     copy: Option<(String, usize)>,
     /// Names of the joints, if given, and the parts that got them.
     joints: Vec<(String, String)>,
     pub(crate) path: String,
+}
+
+impl Part {
+    /// Name for the mesh and its measurements. Parts with the same key get the same ones,
+    /// around their pivots, no matter what the parts are called or look like.
+    pub fn key(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        // Another version of this code may build another mesh.
+        hasher.update(env!("C3D_SOLID_CODE").as_bytes());
+        hasher.update(&self.resolution.to_le_bytes());
+        for value in self.pivot.to_array() {
+            hasher.update(&value.to_le_bytes());
+        }
+        // Textures need UVs, which depend on how they are laid out, but not on the picture.
+        let layout = self.surface.texture.as_ref().map(|t| (t.size, t.turned));
+        hasher.update(format!("{layout:?}\n{}\n", self.source).as_bytes());
+        for mesh in self.shape.iter().flat_map(Shape::meshes) {
+            hasher.update(mesh.digest().as_bytes());
+        }
+        hasher.finalize().to_string()
+    }
 }
 
 /// Single-axis joint between a part and its parent.
@@ -268,6 +294,7 @@ impl Recipe {
                     .texture
                     .map(|value| parse_texture(value, &format!("{path}.texture")))
                     .transpose()?;
+                let source = raw.shape.as_ref().map(Value::to_string).unwrap_or_default();
                 let shape = raw
                     .shape
                     .map(|shape| Shape::parse(shape, &format!("{path}.shape"), meshes))
@@ -285,6 +312,8 @@ impl Recipe {
                     shape,
                     parent: raw.parent,
                     joint: None,
+                    pivot: Vec3::ZERO,
+                    source,
                     copy: copy.map(|i| (base, i)),
                     joints: Vec::new(),
                     path,
@@ -598,6 +627,7 @@ fn chain(part: &mut Part, joints: Vec<Value>) -> Result<Vec<Part>, SolidError> {
                 None => format!("{}_{name}", part.name),
             },
             shape: None,
+            source: String::new(),
             joint,
             copy,
             joints: Vec::new(),
@@ -757,7 +787,23 @@ fn resolve_parents(parts: &mut [Part]) -> Result<(), SolidError> {
             ));
         }
     }
+    let pivots: Vec<Vec3> = parts.iter().map(|part| pivot(parts, part)).collect();
+    for (part, pivot) in parts.iter_mut().zip(pivots) {
+        part.pivot = pivot;
+    }
     Ok(())
+}
+
+fn pivot(parts: &[Part], part: &Part) -> Vec3 {
+    let mut next = Some(part);
+    while let Some(part) = next {
+        if let Some(joint) = &part.joint {
+            return joint.at;
+        }
+        let parent = part.parent.as_ref();
+        next = parent.and_then(|name| parts.iter().find(|p| p.name == *name));
+    }
+    Vec3::ZERO
 }
 
 fn parse_joint(value: Value, path: &str) -> Result<(Option<String>, Joint), SolidError> {

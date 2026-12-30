@@ -12,6 +12,7 @@ mod analyze;
 mod decimate;
 mod expr;
 mod field;
+mod local;
 mod mesher;
 mod outline;
 mod polygon;
@@ -23,8 +24,9 @@ mod tube;
 
 use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;
+use c3d_core::math::DVec3;
 use c3d_core::parallel::parallel_map;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use analyze::{analyze_mesh, MeshReport};
@@ -65,6 +67,8 @@ pub struct BuiltPart {
     pub parent: Option<String>,
     /// How the part moves against its parent.
     pub joint: Option<Joint>,
+    /// Point that the part moves around, see [`Part::pivot`].
+    pub pivot: DVec3,
     /// None for an invisible part that only carries others.
     pub solid: Option<BuiltSolid>,
 }
@@ -72,14 +76,17 @@ pub struct BuiltPart {
 /// Mesh of a part.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuiltSolid {
-    /// Render mesh with vertices split along creases, and UVs if textured.
-    pub mesh: MeshAssetData,
+    /// Stays the same as long as the mesh does, see [`Part::key`].
+    pub key: String,
+    /// Render mesh with vertices split along creases, and UVs if textured. None if the
+    /// caller has it already.
+    pub mesh: Option<MeshAssetData>,
     /// Measurements of the solid.
     pub report: PartReport,
 }
 
 /// Measurements reported back to the author of a part.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PartReport {
     /// Topology and size of the final mesh.
     #[serde(flatten)]
@@ -92,7 +99,7 @@ pub struct PartReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_detail_loss: Option<f64>,
     /// Problems worth fixing, such as features too small for the resolution.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
@@ -107,27 +114,71 @@ pub struct BuiltModel {
 
 /// Build every part of a recipe, taking `mesh` shapes from `meshes`.
 pub fn build_recipe(recipe: &Recipe, meshes: &MeshSource<'_>) -> Result<BuiltModel, SolidError> {
+    rebuild_recipe(recipe, meshes, &|_| None)
+}
+
+/// Like [`build_recipe`], but without meshing the parts that `known` has a report for.
+///
+/// It is asked for the [`Part::key`] of every part. The caller must have the mesh as well,
+/// as only the report comes back.
+pub fn rebuild_recipe(
+    recipe: &Recipe,
+    meshes: &MeshSource<'_>,
+    known: &dyn Fn(&str) -> Option<PartReport>,
+) -> Result<BuiltModel, SolidError> {
     let parts = recipe.parts(meshes)?;
     let animations = recipe.animations(&parts)?;
-    let parts = parallel_map(&parts, build_part)
-        .into_iter()
-        .collect::<Result<_, _>>()?;
+    let parts: Vec<_> = parts
+        .iter()
+        .map(|part| {
+            let key = part.key();
+            let report = part.shape.as_ref().and_then(|_| known(&key));
+            (part, key, report)
+        })
+        .collect();
+    // Meshing takes long, so look for mistakes in every part before starting with it.
+    let mut mistakes = parallel_map(&parts, |(part, _, report)| {
+        let shape = part.shape.as_ref().filter(|_| report.is_none())?;
+        let mistake = mesher::check(shape, part.resolution).err()?;
+        Some(SolidError::new(&part.path, mistake))
+    })
+    .into_iter()
+    .flatten();
+    if let Some(mut first) = mistakes.next() {
+        for other in mistakes {
+            first.message += &format!("\n{other}");
+        }
+        return Err(first);
+    }
+    let parts = parallel_map(&parts, |(part, key, report)| {
+        build_part(part, key, report.as_ref())
+    })
+    .into_iter()
+    .collect::<Result<_, _>>()?;
     Ok(BuiltModel { parts, animations })
 }
 
-fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
-    let solid = part.shape.as_ref();
-    let solid = solid.map(|shape| build_solid(part, shape)).transpose()?;
+fn build_part(part: &Part, key: &str, known: Option<&PartReport>) -> Result<BuiltPart, SolidError> {
+    let solid = part.shape.as_ref().map(|shape| {
+        let (mesh, report) = match known {
+            Some(report) => (None, report.clone()),
+            None => build_solid(part, shape).map(|(mesh, report)| (Some(mesh), report))?,
+        };
+        let key = key.to_string();
+        Ok(BuiltSolid { key, mesh, report })
+    });
+    let solid = solid.transpose()?;
     Ok(BuiltPart {
         name: part.name.clone(),
         surface: part.surface.clone(),
         parent: part.parent.clone(),
         joint: part.joint.clone(),
+        pivot: part.pivot,
         solid,
     })
 }
 
-fn build_solid(part: &Part, shape: &Shape) -> Result<BuiltSolid, SolidError> {
+fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport), SolidError> {
     let solid = mesher::polygonize(shape, part.resolution)
         .map_err(|message| SolidError::new(&part.path, message))?;
     let cell_size = solid.cell_size;
@@ -186,16 +237,14 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<BuiltSolid, SolidError> {
              `resolution` (max {MAX_RESOLUTION}) or cut the mesh into several parts."
         ));
     }
-    Ok(BuiltSolid {
-        mesh,
-        report: PartReport {
-            mesh: report,
-            cell_size,
-            max_deviation,
-            max_detail_loss,
-            warnings,
-        },
-    })
+    let report = PartReport {
+        mesh: report,
+        cell_size,
+        max_deviation,
+        max_detail_loss,
+        warnings,
+    };
+    Ok((mesh, report))
 }
 
 pub(crate) use c3d_core::math::DVec3 as Vec3;

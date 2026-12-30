@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+blake3.workspace = true
 c3d-animation.workspace = true
 c3d-asset-mesh.workspace = true
 c3d-core.workspace = true
