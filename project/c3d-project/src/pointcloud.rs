@@ -195,13 +195,10 @@ impl ImportReport {
     /// Merge a point cloud import into a generic import report.
     pub fn from_point_cloud(report: &PointCloudImportReport) -> Self {
         Self {
-            mesh_assets: Vec::new(),
-            material_assets: Vec::new(),
-            texture_assets: Vec::new(),
             point_cloud_assets: vec![report.asset_id],
             chunk_assets: report.chunk_assets.clone(),
-            gaussian_splat_assets: Vec::new(),
             entity_count: 1,
+            ..Self::empty()
         }
     }
 }

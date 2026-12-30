@@ -1,22 +1,39 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::Path;
 
-use c3d_animation::Clip;
+use c3d_animation::{Clip, NodeAnimation};
+use c3d_core::EntityId;
 use c3d_export_gltf::{export_scene_glb, GltfExportReport};
 use c3d_export_gsplat::{export_scene_gsplat_ply, GsplatExportReport};
 use c3d_export_ply::{export_scene_ply, PlyExportOptions, PlyExportReport};
 use c3d_export_usd::{export_scene_usda, UsdExportReport};
+use c3d_scene_doc::SceneDoc;
 
+use crate::animation::moving_joint;
 use crate::error::{ProjectError, ProjectResult};
 use crate::Project;
 
 impl Project {
     /// Export mesh and point cloud entities and all animations to a binary GLB file.
     pub fn export_gltf(&self, path: impl AsRef<Path>) -> ProjectResult<GltfExportReport> {
+        self.export_gltf_with(path, false)
+    }
+
+    /// Like [`Project::export_gltf`]. With `separate`, the nodes of parts that move on their
+    /// own are beside the part that carries them instead of inside.
+    pub fn export_gltf_with(
+        &self,
+        path: impl AsRef<Path>,
+        separate: bool,
+    ) -> ProjectResult<GltfExportReport> {
         use c3d_asset_pointcloud::PointCloudChunkPayload;
 
+        let mut animations = self.baked_animations()?;
+        let scene = self.arranged(&mut animations, separate)?;
         export_scene_glb(
-            self.scene(),
-            &self.baked_animations()?,
+            &scene,
+            &animations,
             |asset_id| {
                 self.mesh_asset(asset_id)
                     .map_err(|err| c3d_export_gltf::ExportError::Asset(err.to_string()))
@@ -54,18 +71,23 @@ impl Project {
     /// Export mesh entities from the project scene to an ASCII USD file, with the
     /// first animation. USD has a single timeline.
     pub fn export_usd(&self, path: impl AsRef<Path>) -> ProjectResult<UsdExportReport> {
-        self.export_usd_with(path, self.animations()?.first())
+        self.export_usd_with(path, self.animations()?.first(), false)
     }
 
-    /// Export mesh entities and a chosen animation to an ASCII USD file.
+    /// Export mesh entities and a chosen animation to an ASCII USD file. For `separate`, see
+    /// [`Project::export_gltf_with`].
     pub fn export_usd_with(
         &self,
         path: impl AsRef<Path>,
         animation: Option<&Clip>,
+        separate: bool,
     ) -> ProjectResult<UsdExportReport> {
+        let animation = animation.map(|clip| self.bake_clip(clip));
+        let mut animations: Vec<_> = animation.into_iter().collect();
+        let scene = self.arranged(&mut animations, separate)?;
         export_scene_usda(
-            self.scene(),
-            animation.map(|clip| self.bake_clip(clip)).as_ref(),
+            &scene,
+            animations.first(),
             |asset_id| {
                 self.mesh_asset(asset_id)
                     .map_err(|err| c3d_export_usd::ExportError::Asset(err.to_string()))
@@ -86,6 +108,29 @@ impl Project {
             path,
         )
         .map_err(|err| ProjectError::Export(err.to_string()))
+    }
+
+    /// The scene as it goes into a file, with `animations` changed to match.
+    fn arranged(
+        &self,
+        animations: &mut [NodeAnimation],
+        separate: bool,
+    ) -> ProjectResult<Cow<'_, SceneDoc>> {
+        if !separate {
+            return Ok(Cow::Borrowed(self.scene()));
+        }
+        let channels = animations.iter().flat_map(|animation| &animation.channels);
+        let animated: HashSet<EntityId> = channels.map(|channel| channel.entity).collect();
+        let moves = |id| animated.contains(&id) || moving_joint(self.scene(), id).is_some();
+        let separated = crate::separate::separate(self.scene(), &moves)?;
+        for animation in animations {
+            for channel in &mut animation.channels {
+                if let Some(frame) = separated.frames.get(&channel.entity) {
+                    channel.entity = *frame;
+                }
+            }
+        }
+        Ok(Cow::Owned(separated.scene))
     }
 
     /// Export point cloud entities from the project scene to a PLY snapshot (binary by default).

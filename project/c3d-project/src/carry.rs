@@ -77,7 +77,13 @@ impl<'a> Poser<'a> {
             return matrix(joint.motion_transform());
         }
         let entity = self.scene.get(id);
-        entity.map_or(DMat4::IDENTITY, |entity| matrix(entity.transform))
+        entity.map_or(DMat4::IDENTITY, |entity| {
+            let mut transform = entity.transform;
+            for path in clip.paths.iter().filter(|path| path.entity == id) {
+                path.apply(time, &mut transform);
+            }
+            matrix(transform)
+        })
     }
 
     /// Local transform given by the last of `holds`, all of which have started.

@@ -111,13 +111,8 @@ impl ImportReport {
     /// Merge a URDF import into a generic import report.
     pub fn from_urdf(report: &UrdfImportReport) -> Self {
         Self {
-            mesh_assets: Vec::new(),
-            material_assets: Vec::new(),
-            texture_assets: Vec::new(),
-            point_cloud_assets: Vec::new(),
-            chunk_assets: Vec::new(),
-            gaussian_splat_assets: Vec::new(),
             entity_count: 1 + report.link_entities.len(),
+            ..Self::empty()
         }
     }
 }

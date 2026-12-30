@@ -1422,3 +1422,54 @@ fn expressions_know_inverse_trigonometry() {
     let raw = json!({ "a": "=asin(2)" });
     assert!(crate::expr::resolve_parameters(raw.as_object().expect("object")).is_err());
 }
+
+#[test]
+fn rounded_rims_leave_common_faces_flat() {
+    // A crank web: two disks and a bar, equally thick, with all rims rounded.
+    let disk = |x: f64, radius: f64| {
+        json!({ "op": "cylinder", "radius": radius, "height": 7, "round": 0.8,
+                "rotate": [90, 0, 0], "at": [x, 0, 0] })
+    };
+    let bar = json!({ "op": "box", "size": [20, 25, 7], "round": 0.8, "at": [10, 0, 0] });
+    let shape = json!({ "op": "union", "smooth": 4,
+                        "children": [disk(0.0, 14.0), disk(20.0, 12.5), bar] });
+    let web = Shape::parse(shape.clone(), "shape", &no_meshes).expect("valid");
+    let step = Vec3::splat(0.02);
+    for i in 0..=80 {
+        for j in 0..=60 {
+            let p = Vec3::new(f64::from(i) * 0.6 - 15.0, f64::from(j) * 0.5 - 15.0, 3.5);
+            assert!(web.distance(p) > -1e-9, "{} at {p}", web.distance(p));
+            // Right below, blends begin and end without a jump.
+            let below = p - Vec3::Z * 0.1;
+            let jump = (web.distance(below + step) - web.distance(below)).abs();
+            assert!(jump < 0.08, "{jump} at {below}");
+        }
+    }
+    // The shallow corner between the disk and the side of the bar is filled still.
+    let corner = Vec3::new((14.0f64.powi(2) - 12.5f64.powi(2)).sqrt(), 12.5, 0.0);
+    assert!(web.distance(corner) < -0.03, "{}", web.distance(corner));
+}
+
+#[test]
+fn flat_faces_with_rounded_rims_are_shaded_flat() {
+    let disk = json!({ "op": "cylinder", "radius": 10, "height": 10, "round": 0.7,
+                       "rotate": [90, 0, 0] });
+    let part = build_at(disk, 40);
+    let mesh = &part.mesh;
+    let mut found = 0;
+    for corners in mesh.indices.chunks(3) {
+        let [a, b, c] =
+            [0, 1, 2].map(|i| Vec3::from(mesh.positions[corners[i] as usize].map(f64::from)));
+        let across = (b - a).cross(c - a);
+        let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));
+        // Those that reach far across the front.
+        if across.z > across.length() * 0.99 && longest > 5.0 {
+            found += 1;
+            for i in corners {
+                let normal = mesh.normals[*i as usize];
+                assert!(normal[2] > 0.999_99, "{normal:?} on a side of {longest}");
+            }
+        }
+    }
+    assert!(found > 5, "{found}");
+}

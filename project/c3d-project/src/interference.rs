@@ -6,7 +6,7 @@ use c3d_core::math::{DMat4, DVec3, Mat4};
 use c3d_core::parallel::parallel_map;
 use c3d_core::EntityId;
 use c3d_scene_doc::SceneDoc;
-use c3d_scene_schema::{RobotJoint, RobotJointType};
+use c3d_scene_schema::{RobotJoint, RobotJointType, Transform};
 use c3d_solid::MeshField;
 use serde::Serialize;
 
@@ -332,7 +332,10 @@ impl Project {
     /// Whether an entity can move against what it is attached to.
     pub(crate) fn moves(&self, entity: EntityId, clip: Option<&Clip>) -> bool {
         moving_joint(self.scene(), entity).is_some()
-            || clip.is_some_and(|clip| clip.holds.iter().any(|hold| hold.target == entity))
+            || clip.is_some_and(|clip| {
+                clip.holds.iter().any(|hold| hold.target == entity)
+                    || clip.paths.iter().any(|path| path.entity == entity)
+            })
     }
 
     /// The scene with every joint at 0, the pose recipes are modeled in.
@@ -766,6 +769,16 @@ pub(crate) fn steps(scene: &SceneDoc, clip: &Clip) -> (usize, f64) {
             })
         })
         .fold(0.0, f64::max);
+    let turning = clip.paths.iter().flat_map(|path| {
+        let turned = move |i: usize| {
+            let mut transform = Transform::IDENTITY;
+            path.apply(fine * i as f64, &mut transform);
+            transform.rotation
+        };
+        (0..(frames * 4.0) as usize)
+            .map(move |i| f64::from(turned(i).angle_between(turned(i + 1)).abs()))
+    });
+    let fastest = turning.fold(fastest, f64::max);
     let total = clip.duration / fine * fastest;
     let steps = frames.max((total / TURN).ceil());
     let steps = ((steps / REPEATS).ceil() * REPEATS).min(MAX_STEPS as f64);
@@ -904,6 +917,7 @@ impl Linkage {
                 duration,
                 tracks,
                 holds: Vec::new(),
+                paths: Vec::new(),
             },
         })
     }

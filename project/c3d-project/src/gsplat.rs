@@ -192,13 +192,10 @@ impl ImportReport {
     /// Merge a Gaussian splat import into a generic import report.
     pub fn from_gaussian_splat(report: &GaussianSplatImportReport) -> Self {
         Self {
-            mesh_assets: Vec::new(),
-            material_assets: Vec::new(),
-            texture_assets: Vec::new(),
-            point_cloud_assets: Vec::new(),
             chunk_assets: report.chunk_assets.clone(),
             gaussian_splat_assets: vec![report.asset_id],
             entity_count: 1,
+            ..Self::empty()
         }
     }
 }

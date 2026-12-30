@@ -17,6 +17,10 @@ pub struct ImportReport {
     pub gaussian_splat_assets: Vec<AssetId>,
     /// Number of scene entities created.
     pub entity_count: usize,
+    /// Names of the animations that were saved.
+    pub animations: Vec<String>,
+    /// What was left out.
+    pub warnings: Vec<String>,
 }
 
 impl ImportReport {
@@ -30,6 +34,8 @@ impl ImportReport {
             chunk_assets: Vec::new(),
             gaussian_splat_assets: Vec::new(),
             entity_count: 0,
+            animations: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 }

@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use c3d_animation::{Channel, Clip};
 use c3d_asset_db::{AssetDb, AssetKind};
 use c3d_asset_material::{MaterialAsset, MaterialAssetData};
 use c3d_asset_mesh::{MeshAsset, MeshAssetData};
@@ -215,10 +216,35 @@ impl Project {
             mesh_ids.push(asset_id);
         }
 
-        let operations = import_result_to_scene_operations(import, &mesh_ids, &material_ids, ids);
+        let (operations, entities) =
+            import_result_to_scene_operations(import, &mesh_ids, &material_ids, ids);
         apply_operations(&mut self.scene, &operations)?;
 
+        let mut animations = Vec::new();
+        for animation in &import.animations {
+            let paths = animation.channels.iter().filter_map(|channel| {
+                Some(Channel {
+                    entity: *entities.get(&channel.entity)?,
+                    times: channel.times.clone(),
+                    values: channel.values.clone(),
+                    step: channel.step,
+                })
+            });
+            let clip = Clip {
+                name: animation.name.clone(),
+                duration: animation.duration,
+                tracks: Vec::new(),
+                holds: Vec::new(),
+                paths: paths.collect(),
+            };
+            if !clip.paths.is_empty() {
+                animations.push(self.store_imported_clip(clip)?);
+            }
+        }
+
         Ok(ImportReport {
+            animations,
+            warnings: import.warnings.clone(),
             mesh_assets: mesh_ids,
             material_assets: material_ids,
             texture_assets: texture_ids,

@@ -2,7 +2,8 @@ use std::f64::consts::FRAC_PI_4;
 
 use c3d_core::math::{Quat, Vec3};
 use c3d_core::EntityId;
-use c3d_scene_schema::{RobotJoint, RobotJointType};
+use c3d_scene_schema::{RobotJoint, RobotJointType, Transform};
+use serde::{Deserialize, Serialize};
 
 use crate::{Clip, Interpolation, Track};
 
@@ -21,10 +22,10 @@ pub struct NodeAnimation {
 }
 
 /// Local transform component of one entity over time.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Channel {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Channel<T = EntityId> {
     /// Animated entity.
-    pub entity: EntityId,
+    pub entity: T,
     /// Key times in seconds, strictly increasing, ending at the clip's end.
     pub times: Vec<f32>,
     /// One value per time.
@@ -34,12 +35,55 @@ pub struct Channel {
 }
 
 /// Animated transform component.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Values {
     /// Local translations.
     Translation(Vec<Vec3>),
     /// Local rotations, neighbors less than half a turn apart.
     Rotation(Vec<Quat>),
+}
+
+impl Values {
+    /// Number of values.
+    pub fn count(&self) -> usize {
+        match self {
+            Self::Translation(values) => values.len(),
+            Self::Rotation(values) => values.len(),
+        }
+    }
+
+    /// Whether all are proper numbers.
+    pub fn is_finite(&self) -> bool {
+        match self {
+            Self::Translation(values) => values.iter().all(|v| v.is_finite()),
+            Self::Rotation(values) => values.iter().all(|q| q.is_finite()),
+        }
+    }
+}
+
+impl<T> Channel<T> {
+    /// Change `transform` to what it is at a time. The first and last values hold outside
+    /// their range.
+    pub fn apply(&self, time: f64, transform: &mut Transform) {
+        let next = self.times.partition_point(|t| f64::from(*t) <= time);
+        let from = next.saturating_sub(1);
+        let to = next.min(self.times.len() - 1);
+        let (start, end) = (f64::from(self.times[from]), f64::from(self.times[to]));
+        let share = if self.step || to == from {
+            0.0
+        } else {
+            ((time - start) / (end - start)) as f32
+        };
+        match &self.values {
+            Values::Translation(values) => {
+                transform.translation = values[from].lerp(values[to], share);
+            }
+            Values::Rotation(values) => {
+                transform.rotation = values[from].slerp(values[to], share).normalize();
+            }
+        }
+    }
 }
 
 /// Turn joint values into transforms. Held things are left out: where they are
@@ -72,7 +116,7 @@ pub fn bake<'a>(clip: &Clip, joint: impl Fn(EntityId) -> Option<&'a RobotJoint>)
     NodeAnimation {
         name: clip.name.clone(),
         duration: clip.duration,
-        channels: channels.collect(),
+        channels: channels.chain(clip.paths.iter().cloned()).collect(),
     }
 }
 
@@ -104,7 +148,6 @@ fn times(track: &Track, duration: f64, rotates: bool) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use c3d_scene_schema::Transform;
 
     fn baked(kind: RobotJointType, interpolation: Interpolation, keys: &[[f64; 2]]) -> Channel {
         let mut joint = RobotJoint::fixed("j", "a", "b", Transform::IDENTITY);
@@ -119,6 +162,7 @@ mod tests {
                 keys: keys.to_vec(),
             }],
             holds: Vec::new(),
+            paths: Vec::new(),
         };
         bake(&clip, |_| Some(&joint)).channels.remove(0)
     }

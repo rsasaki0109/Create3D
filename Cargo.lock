@@ -888,6 +888,7 @@ dependencies = [
 name = "c3d-import-gltf"
 version = "0.1.10-beta"
 dependencies = [
+ "c3d-animation",
  "c3d-asset-material",
  "c3d-asset-mesh",
  "c3d-core",

@@ -9,8 +9,10 @@ use crate::{Indexed, Shape, Texture, Vec3};
 
 /// Faces meeting at more than this angle get separate normals.
 const CREASE_COS: f64 = 0.85;
-/// Faces are flat when the exact normal is within 0.1 degrees of their own.
+/// Faces are flat when the exact normals below them are within 0.1 degrees of each other.
 const FLAT_COS: f64 = 1.0 - 1.5e-6;
+/// How far such a face may be tilted against them.
+const TILT_COS: f64 = 0.98;
 
 /// Split vertices along creases and take normals from the exact surface.
 ///
@@ -38,8 +40,9 @@ pub fn render_mesh(
 
     let vertices: Vec<usize> = (0..corners.len()).collect();
     let whole = Local::whole(shape);
+    let planes = planes(mesh, &normals, &corners, &whole, cell);
     let split = parallel_map(&vertices, |v| {
-        split_vertex(mesh, &normals, &corners[*v], *v, &whole, cell)
+        split_vertex(mesh, &normals, &planes, &corners[*v], *v, &whole, cell)
     });
 
     let projection = texture.map(|texture| Projection::new(mesh, texture));
@@ -76,6 +79,78 @@ pub fn render_mesh(
     out
 }
 
+/// A flat part of the surface that a triangle covers.
+#[derive(Clone, Copy)]
+struct Plane {
+    normal: Vec3,
+    wide: bool,
+}
+
+/// Planes of the triangles around wide flat ones.
+///
+/// A corner of a triangle may be a little way down a rounded edge, which tilts it. So this
+/// goes by the exact normals below it, not by its own.
+fn planes(
+    mesh: &Indexed,
+    normals: &[Vec3],
+    corners: &[Vec<Corner>],
+    shape: &Local<'_>,
+    cell: f64,
+) -> Vec<Option<Plane>> {
+    let width = |face: usize| {
+        let [a, b, c] = mesh.triangles[face].map(|v| mesh.positions[v as usize]);
+        let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));
+        (b - a).cross(c - a).size() / longest.max(f64::MIN_POSITIVE)
+    };
+    let faces: Vec<usize> = (0..mesh.triangles.len()).collect();
+    let widths: Vec<f64> = faces.iter().map(|face| width(*face)).collect();
+    let is_wide = |face: usize| widths[face] > cell * 2.0;
+    let near = |face: usize| {
+        let around = mesh.triangles[face].iter();
+        around
+            .flat_map(|v| &corners[*v as usize])
+            .any(|(face, _)| is_wide(*face))
+    };
+    let mut planes = parallel_map(&faces, |face| {
+        // Slivers have unreliable normals.
+        if widths[*face] <= cell * 0.05 || !near(*face) {
+            return None;
+        }
+        let corners = mesh.triangles[*face].map(|v| mesh.positions[v as usize]);
+        let center = corners.iter().sum::<Vec3>() / 3.0;
+        let places = corners.map(|corner| (corner + center) * 0.5);
+        let reach = places
+            .iter()
+            .map(|p| p.distance(center))
+            .fold(0.0, f64::max);
+        let shape = shape.within(center, reach + cell * 0.01).0;
+        let exact = |p: Vec3| shape.normal(p, cell * 1e-3);
+        let normal = exact(center);
+        let flat = normal.dot(normals[*face]) >= TILT_COS
+            && places.iter().all(|p| exact(*p).dot(normal) >= FLAT_COS);
+        flat.then_some(Plane {
+            normal,
+            wide: is_wide(*face),
+        })
+    });
+    // Narrow triangles that belong to a wide face reach just as far.
+    let joined = parallel_map(&faces, |face| {
+        planes[*face].is_some_and(|plane| {
+            let around = mesh.triangles[*face].iter();
+            around
+                .flat_map(|v| &corners[*v as usize])
+                .filter_map(|(other, _)| planes[*other])
+                .any(|other| other.wide && other.normal.dot(plane.normal) >= FLAT_COS)
+        })
+    });
+    for (plane, joined) in planes.iter_mut().zip(joined) {
+        if let Some(plane) = plane {
+            plane.wide |= joined;
+        }
+    }
+    planes
+}
+
 /// A (face, slot) reference to one triangle corner.
 type Corner = (usize, usize);
 
@@ -83,6 +158,7 @@ type Corner = (usize, usize);
 fn split_vertex(
     mesh: &Indexed,
     normals: &[Vec3],
+    planes: &[Option<Plane>],
     around: &[Corner],
     vertex: usize,
     shape: &Local<'_>,
@@ -111,12 +187,7 @@ fn split_vertex(
         let b = mesh.positions[t[(slot + 2) % 3] as usize] - p;
         ((a + b) / 3.0, a, b)
     };
-    // Reduce the shape to what the samples can see, once for those close by.
-    let reach = around
-        .iter()
-        .map(|(face, slot)| inward(*face, *slot).0.size());
-    let reach = reach.fold(cell * 0.25, f64::max) + cell * 0.01;
-    let shape = shape.within(p, reach).0;
+    // Reduce the shape to what the samples can see.
     let close = shape.within(p, cell * 0.26).0;
     let mut out = Vec::new();
     for id in 0..around.len() {
@@ -137,17 +208,11 @@ fn split_vertex(
             // Slivers along rims have unreliable normals, but no area.
             let area = a.cross(b).size();
             normal += if usable { exact } else { facing } * a.angle_between(b) * area;
-            // The vertex itself may already be a little way up the rounded edge.
-            let is_flat = |share: f64| {
-                let exact = shape.normal(p + inward * share, cell * 1e-3);
-                exact.dot(facing) >= FLAT_COS
-            };
-            let width = area / a.size().max(b.size()).max(a.distance(b));
-            if width > cell * 0.05 && is_flat(0.5) && is_flat(1.0) {
+            if let Some(plane) = planes[*face] {
                 // Finely divided outlines have flat facets, too, but several of them meet.
-                flats_agree &= flat.is_none_or(|flat| flat.dot(facing) >= FLAT_COS);
-                flat = Some(facing);
-                wide |= width > cell * 2.0;
+                flats_agree &= flat.is_none_or(|flat| flat.dot(plane.normal) >= FLAT_COS);
+                flat = Some(plane.normal);
+                wide |= plane.wide;
             }
             users.push((*face, *slot));
         }

@@ -19,6 +19,7 @@ mod pointcloud;
 mod project;
 mod recovery;
 mod robot;
+mod separate;
 mod solid_source;
 mod template;
 mod viewer;

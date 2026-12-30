@@ -308,7 +308,8 @@ pub fn definitions() -> Value {
         ),
         tool(
             "import_gltf",
-            "Place a .glb or .gltf file in the scene as is, with its materials. To modify the \
+            "Place a .glb or .gltf file in the scene as is, with materials and animations, also to \
+             check an export: render, measure, and check_motion work on it. To modify the \
              geometry use mesh_import. Creates the project if missing.",
             false,
             json!({ "project": project, "path": { "type": "string" } }),
@@ -329,7 +330,8 @@ pub fn definitions() -> Value {
             json!({
                 "project": project, "path": { "type": "string" },
                 "animation": { "type": "string", "description": "For .usda and .gif; default: the first" },
-                "view": { "type": "string", "description": "For .gif: a view as in render, default iso" }
+                "view": { "type": "string", "description": "For .gif: a view as in render, default iso" },
+                "separate": { "type": "boolean", "description": "For .glb and .usda. The node of a part contains the parts it carries; with true, those with a joint are beside it, all on an empty node that moves" }
             }),
             &["project", "path"]
         )
@@ -1081,6 +1083,7 @@ fn animation_set(args: AnimationArgs) -> ToolResult {
         duration: args.duration,
         tracks,
         holds,
+        paths: Vec::new(),
     };
     project
         .save_animation(clip)
@@ -1166,11 +1169,18 @@ fn import_gltf(args: FileArgs) -> ToolResult {
         .import_gltf(&args.path, &mut UlidGenerator::new())
         .map_err(|err| err.to_string())?;
     project.save().map_err(|err| err.to_string())?;
-    Ok(vec![text(format!(
+    let mut message = format!(
         "imported {} entities, {} meshes",
         report.entity_count,
         report.mesh_assets.len()
-    ))])
+    );
+    if !report.animations.is_empty() {
+        message += &format!(", animations: {}", report.animations.join(", "));
+    }
+    for warning in &report.warnings {
+        message += &format!("\nwarning: {warning}");
+    }
+    Ok(vec![text(message)])
 }
 
 fn import_urdf(args: FileArgs) -> ToolResult {
@@ -1198,6 +1208,8 @@ struct ExportArgs {
     path: PathBuf,
     animation: Option<String>,
     view: Option<String>,
+    #[serde(default)]
+    separate: bool,
 }
 
 fn export(args: ExportArgs) -> ToolResult {
@@ -1213,10 +1225,10 @@ fn export(args: ExportArgs) -> ToolResult {
     let extension = args.path.extension().and_then(|e| e.to_str());
     let detail = match extension {
         Some("glb") => project
-            .export_gltf(&args.path)
+            .export_gltf_with(&args.path, args.separate)
             .map(|report| format!(", animations: {}", report.animation_count)),
         Some("usda") => project
-            .export_usd_with(&args.path, clip.as_ref())
+            .export_usd_with(&args.path, clip.as_ref(), args.separate)
             .map(|_| named.unwrap_or_default()),
         Some("gif") => {
             let clip = clip.ok_or("the project has no animation to show")?;

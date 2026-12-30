@@ -634,6 +634,7 @@ impl Recipe {
                         to: hold.to,
                     })
                     .collect(),
+                paths: Vec::new(),
             });
         }
         Ok(clips)
