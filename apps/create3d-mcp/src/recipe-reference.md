@@ -83,12 +83,16 @@ Fields of a part, next to `shape`. All colors are linear RGB in 0..1.
 
 | field | meaning |
 |---|---|
-| `color` | base color, `[r,g,b]`; multiplies the texture |
+| `color` | base color, `[r,g,b]` or `[r,g,b,opacity]`; multiplies the texture |
 | `metallic` | 0 plastic, wood, paint (default); 1 bare metal |
 | `roughness` | 0 mirror to 1 matte, default 0.6 |
 | `emissive` | light given off, for lamps and screens; each 0..1 as well. Does not light other parts |
 | `texture` | `{ "pattern": "wood", "size": 0.3, "colors": [[r,g,b],[r,g,b]] }` or `{ "image": "label" }` |
 
+- Opacity below 1 is glass: 0 to 0.1 for clear glass, 0.2 to 0.5 for tinted glass or colored
+  plastic. Reflections stay at full strength, so give it a low `roughness`. Light passes straight
+  through, without bending, and frosted glass does not blur. Bodies of glass should be hollow only
+  where the real thing is: every surface facing you covers a little more.
 - `size` is the width of one square tile in meters. Without it one tile covers each side, which
   suits labels and screens. `turned: true` rotates the texture by 90 degrees.
 - One tile holds: `checker` 2x2 squares, `stripes` one band of each color, `dots` one dot, `grid`
@@ -153,6 +157,9 @@ also repeated goes with the copy of the same number.
   into each other, and how far each joint can go; set `limits` to that.
 - Parts may overlap where they turn on each other if one of them is round about the axis there,
   like a pin in a hole. A square peg turning in a block is a collision.
+- `overlaps_at_rest` lists parts that move against each other but overlap in the rest pose, with the
+  depth and the place. Motion does not show that mistake. Where one is meant to turn or slide freely
+  in the other, separate them; leave only pins that are drawn into their holes on purpose.
 
 ### Reach: say where, not how far each joint turns
 
@@ -236,9 +243,10 @@ in an outer `difference` without `smooth`.
 - `shells`: connected surfaces. More than expected means floating pieces or sealed cavities.
 - Measurements are in model coordinates with every joint at 0.
 - `size`, `min`, `max`, `volume`, `area`: check them against what you intended.
-- `measure` finds the smallest gap between parts, also during an animation, the thinnest wall, the
-  material along a line, and how much a vessel holds up to where it runs over. Prefer it to
-  computing these from the recipe.
+- `measure` finds the smallest gap between parts, also during an animation, the box around parts,
+  the thinnest wall, the material along a line, and how much a vessel holds up to where it runs
+  over. Prefer it to computing these from the recipe. For gaps and boxes a part includes everything
+  attached to it without a joint, so one gap is enough for each two assemblies that move.
 - `max_detail_loss`: only with imported meshes, see above.
 - `max_deviation`: sampled distance between mesh and exact shape.
 - `render` with `look: "studio"` shows materials with shadows and reflections; use drafts for checking shapes.

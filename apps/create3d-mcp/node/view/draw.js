@@ -35,7 +35,7 @@ const FRAGMENT = `#version 300 es
 precision highp float;
 ${SHADOW}
 in vec3 at, facing; in vec2 tile;
-uniform vec3 eye, color, emissive; uniform float metallic, roughness; uniform bool textured; uniform sampler2D picture;
+uniform vec3 eye, color, emissive; uniform float metallic, roughness, opacity; uniform bool textured; uniform sampler2D picture;
 out vec4 result;
 vec3 studio(vec3 d, float blur) {
   vec3 around = mix(vec3(0.42, 0.41, 0.40), vec3(0.98, 1.0, 1.05), smoothstep(-0.5 - blur, 0.6 + blur, d.y));
@@ -56,12 +56,20 @@ void main() {
   float d = nh * nh * (a * a - 1.0) + 1.0, k = a * 0.5;
   float shine = a * a / (3.1416 * d * d) / (4.0 * (nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
   vec3 flat_ = base * (1.0 - metallic);
-  vec3 direct = (flat_ * (1.0 - fresnel) / 3.1416 + fresnel * min(shine, 40.0)) * nl * light(1.0 - nl) * 3.2;
+  float lamp = nl * light(1.0 - nl) * 3.2;
+  vec3 matte = flat_ * (1.0 - fresnel) / 3.1416 * lamp, glint = fresnel * min(shine, 40.0) * lamp;
   vec3 rim = mirror + (max(vec3(1.0 - rough), mirror) - mirror) * pow(1.0 - nv, 5.0);
-  vec3 all = flat_ * studio(n, 1.0) * 0.62 + rim * studio(reflect(-v, n), rough);
-  vec3 c = direct + all + emissive * 1.6;
+  matte += flat_ * studio(n, 1.0) * 0.62;
+  vec3 c = matte * opacity + glint + rim * studio(reflect(-v, n), rough) + emissive * 1.6;
+  float cover = 1.0;
+  if (opacity < 1.0) {
+    // What is behind glass shows as far as neither color nor reflections cover it.
+    float back = 1.0 - (1.0 - opacity) * (1.0 - dot(rim, vec3(0.2126, 0.7152, 0.0722)));
+    cover = clamp(max(back, dot(c, vec3(0.2126, 0.7152, 0.0722))), 0.02, 1.0);
+    c /= cover;
+  }
   c = c * (1.0 + c * 0.1) / (1.0 + c * 0.42);
-  result = vec4(pow(c, vec3(1.0 / 2.2)), 1.0);
+  result = vec4(pow(c, vec3(1.0 / 2.2)) * cover, cover);
 }`;
 
 const FLOOR = `#version 300 es
@@ -138,7 +146,9 @@ export class Drawing {
     }
     fill(gl.ELEMENT_ARRAY_BUFFER, corners);
     gl.bindVertexArray(null);
-    return { layout, buffers, count: corners.length, material };
+    const [low, high] = [Math.min, Math.max].map((pick) =>
+      [0, 1, 2].map((axis) => positions.reduce((best, value, i) => (i % 3 === axis ? pick(best, value) : best), pick === Math.min ? Infinity : -Infinity)));
+    return { layout, buffers, count: corners.length, material, middle: low.map((v, i) => (v + high[i]) / 2) };
   }
 
   /** Take a scene, in place of the one before. */
@@ -191,14 +201,19 @@ export class Drawing {
       if (places.shadows) gl.uniform1i(places.shadows, 0);
       return places;
     };
-    const pieces = (places, dress) => this.#scene.nodes.forEach(({ mesh }, node) => {
-      if (mesh === undefined || !world[node]) return;
-      gl.uniformMatrix4fv(places.world, false, world[node]);
-      for (const { layout, count, material } of this.#pieces[mesh]) {
-        dress?.(this.#scene.materials[material]);
-        gl.bindVertexArray(layout);
-        gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, 0);
-      }
+    const plain = { color: [0.7, 0.7, 0.7], metallic: 0, roughness: 0.5, emissive: [0, 0, 0], opacity: 1 };
+    const all = this.#scene.nodes.flatMap(({ mesh }, node) => (mesh === undefined || !world[node] ? []
+      : this.#pieces[mesh].map((piece) => ({ ...piece, at: world[node], look: this.#scene.materials[piece.material] ?? plain }))));
+    // Glass goes over everything else, the farthest first, and only its front counts.
+    const far = ({ at, middle: [x, y, z] }) =>
+      Math.hypot(...[0, 1, 2].map((i) => at[i] * x + at[4 + i] * y + at[8 + i] * z + at[12 + i] - eye[i]));
+    const solid = all.filter(({ look }) => look.opacity >= 1);
+    const glass = all.filter(({ look }) => look.opacity < 1).sort((a, b) => far(b) - far(a));
+    const pieces = (list, places, dress) => list.forEach(({ layout, count, at, look }) => {
+      gl.uniformMatrix4fv(places.world, false, at);
+      dress?.(look);
+      gl.bindVertexArray(layout);
+      gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, 0);
     });
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.#target);
@@ -206,7 +221,7 @@ export class Drawing {
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, null);
-    pieces(use(this.#programs.depth, lamp));
+    pieces(all.filter(({ look }) => look.opacity > 0.5), use(this.#programs.depth, lamp));
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, width, height);
@@ -216,8 +231,9 @@ export class Drawing {
     const places = use(this.#programs.part, camera);
     gl.uniform3fv(places.eye, eye);
     gl.uniform1i(places.picture, 1);
-    pieces(places, ({ color, metallic, roughness, emissive, picture } = { color: [0.7, 0.7, 0.7], metallic: 0, roughness: 0.5, emissive: [0, 0, 0] }) => {
+    const dress = ({ color, metallic, roughness, emissive, opacity, picture }) => {
       gl.uniform3fv(places.color, color);
+      gl.uniform1f(places.opacity, opacity);
       gl.uniform3fv(places.emissive, emissive);
       gl.uniform1f(places.metallic, metallic);
       gl.uniform1f(places.roughness, roughness);
@@ -225,7 +241,8 @@ export class Drawing {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, picture === undefined ? null : this.#pictures[picture]);
       gl.activeTexture(gl.TEXTURE0);
-    });
+    };
+    pieces(solid, places, dress);
 
     const wide = radius * 3;
     const floor = use(this.#programs.floor, camera);
@@ -235,6 +252,16 @@ export class Drawing {
       gl.enable(gl.BLEND);
       gl.bindVertexArray(this.#floor.layout);
       gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_INT, 0);
+      gl.disable(gl.BLEND);
+    }
+    if (glass.length) {
+      gl.useProgram(this.#programs.part.program);
+      gl.enable(gl.BLEND);
+      gl.enable(gl.CULL_FACE);
+      gl.depthMask(false);
+      pieces(glass, places, dress);
+      gl.depthMask(true);
+      gl.disable(gl.CULL_FACE);
       gl.disable(gl.BLEND);
     }
     gl.bindVertexArray(null);

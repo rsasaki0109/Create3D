@@ -68,8 +68,9 @@ const TOOLS = [
   {
     name: "check_motion",
     description: "Find parts that run into each other during the animation, or, if `animation` is " +
-      "false or there is none, when each joint is moved alone, with how far it can go. Overlap " +
-      "with every joint at 0 counts as intended.",
+      "false or there is none, when each joint is moved alone, with how far it can go. Parts " +
+      "that move against each other but overlap already with every joint at 0 are listed apart, in " +
+      "`overlaps_at_rest`: right for a pin drawn into its hole, else a mistake to fix.",
     input_schema: object({ animation: { type: "boolean" } }, ["animation"]),
   },
 ].map((tool) => ({ ...tool, eager_input_streaming: true }));

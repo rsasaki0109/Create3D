@@ -51,7 +51,7 @@ Neither version makes network connections of its own. The agent sees the picture
 | `scene_list`, `entity_transform`, `entity_delete` | Arrange the scene |
 | `render` | Look from any angle, zoom in with `focus`, or see an animation at several times |
 | `check_motion` | Find parts that collide when joints move, and how far each joint can go |
-| `measure` | Smallest gap between parts, also during an animation; thinnest wall; material along a line; how much a vessel holds |
+| `measure` | Smallest gap between parts with all that is attached to them, also during an animation; outer size; thinnest wall; material along a line; how much a vessel holds |
 | `animation_set` | Animate joints that did not come from a recipe, such as a URDF robot's |
 | `mesh_import` | Bring in GLB/glTF, STL, or Collada (or a scene entity) to cut, join, or hollow in recipes |
 | `image_import` | Make a PNG or JPEG usable as a part's texture |
@@ -107,7 +107,8 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
 - `check_motion` moves up to a few thousand surface points of each part through every other part.
   What counts is depth in places the parts did not occupy with all joints at 0, so pins may turn in
   their holes. Contacts shallower than 0.5% of the scene's diagonal are ignored by default,
-  because round parts are polygons.
+  because round parts are polygons. Parts that move against each other and overlap already with all
+  joints at 0 are no collision, but listed as `overlaps_at_rest`, with a warning.
 
 - `reach` finds joint angles that take a point along a path (inverse kinematics), for recipe parts
   and, through `animation_set`, for URDF links. Joint values are solved once and stored as an
@@ -122,7 +123,7 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
 
 - Curves are approximated on a grid; check `max_deviation`. Millimeter detail on a large part
   needs a higher `resolution` or its own part.
-- One surface look per part: color, metallic, roughness, emissive, and one base color texture.
+- One surface look per part: color with opacity, metallic, roughness, emissive, and one base color texture.
   Textures are projected from six sides; there is no hand-made UV layout and there are no normal maps.
 - No bevel-by-edge or sculpting.
 - Animation moves rigid parts by joints and grips. Let go in mid-air, things float; nothing falls or slips. No skinning or physics.
@@ -137,6 +138,8 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
   `max_detail_loss`. Holes are capped, and open sheets without thickness disappear.
 - Previews show meshes only, not point clouds or splats. Reflections come from a simple studio, not
   from the scene, and emissive parts do not light others.
+- Transparent parts let light through straight: no refraction, frosting, or colored shadows. The
+  desktop editor shows them solid.
 - The desktop editor shows textures as colors at vertices, so patterns look coarse there.
 - glTF import keeps the average of a metallic-roughness map and drops normal and emissive maps.
 - MCP edits have no undo; go back by building the earlier recipe.

@@ -423,8 +423,27 @@ fn collisions_are_found_and_fixed() {
 
     client.call("model_build", gate(3.0)).expect("build");
     let clear = client.call("check_motion", check).expect("check");
-    assert_eq!(clear[0]["text"], "No collisions.");
+    let text = clear[0]["text"].as_str().expect("text");
+    assert!(text.starts_with("No collisions deeper than"), "{text}");
     assert_eq!(clear.as_array().expect("content").len(), 2);
+
+    // Stuck in the wall from the start, and turning in place there.
+    let stuck = json!({ "project": project, "size": 64, "recipe": { "name": "gate", "resolution": 32,
+        "parts": [
+            { "name": "wall", "shape": { "op": "box", "size": [1, 1, 1] } },
+            { "name": "bar", "joint": { "type": "revolute", "axis": "y" },
+              "shape": { "op": "cylinder", "radius": 0.2, "height": 2 } }],
+        "animations": [{ "name": "open", "duration": 1, "tracks": [
+            { "part": "bar", "keys": [[0, 0], [1, 90]] }] }] } });
+    client.call("model_build", stuck).expect("build");
+    let check = json!({ "project": project, "animation": "open", "size": 64 });
+    let stuck = client.call("check_motion", check).expect("check");
+    assert!(
+        stuck[0]["text"].as_str().expect("text").contains("at rest"),
+        "{stuck}"
+    );
+    let warning = stuck[2]["text"].as_str().expect("text");
+    assert!(warning.contains("`wall` and `bar`"), "{warning}");
 }
 
 #[test]
@@ -447,6 +466,7 @@ fn measures_a_cup() {
             json!({ "project": project, "gaps": [["cup", "ball"], ["cup", "saucer"]],
                 "thickness": [{ "part": "cup", "within": [0, -0.05, 0, 0.02] }],
                 "lines": [{ "from": [-0.1, 0, 0], "to": [0, 0, 0] }],
+                "boxes": [{}, { "parts": ["ball"] }],
                 "capacity": [{ "parts": ["cup"] }] }),
         )
         .expect("measure");
@@ -462,6 +482,8 @@ fn measures_a_cup() {
     near(&found["thickness"][0]["thinnest"], 0.005, 0.02);
     near(&found["lines"][0]["solid"][0]["length"], 0.004, 0.05);
     near(&found["capacity"][0]["volume"], 0.0003868, 0.02);
+    near(&found["boxes"][0]["size"][0], 0.15, 0.01);
+    near(&found["boxes"][1]["size"][1], 0.02, 0.01);
     assert!(
         found["gaps"][0]["gap"].as_f64().expect("gap") < 0.025,
         "{found}"
@@ -474,6 +496,9 @@ fn measures_a_cup() {
         .call("measure", json!({ "project": project }))
         .expect_err("nothing asked");
     assert!(message.contains("gaps"), "{message}");
+    let timed = json!({ "project": project, "boxes": [{ "time": 1 }] });
+    let message = client.call("measure", timed).expect_err("no animation");
+    assert!(message.contains("animation"), "{message}");
 }
 
 #[test]

@@ -43,10 +43,11 @@ export function pack(glb) {
     }
     return [...pictures.keys()].indexOf(source);
   };
-  const materials = (gltf.materials ?? []).map(({ pbrMetallicRoughness: pbr = {}, emissiveFactor }) => ({
+  const materials = (gltf.materials ?? []).map(({ pbrMetallicRoughness: pbr = {}, emissiveFactor, alphaMode }) => ({
     color: (pbr.baseColorFactor ?? [1, 1, 1]).slice(0, 3),
     metallic: pbr.metallicFactor ?? 1,
     roughness: pbr.roughnessFactor ?? 1,
+    opacity: alphaMode === "BLEND" ? pbr.baseColorFactor?.[3] ?? 1 : 1,
     emissive: emissiveFactor ?? [0, 0, 0],
     ...(pbr.baseColorTexture && { picture: picture(pbr.baseColorTexture) }),
   }));

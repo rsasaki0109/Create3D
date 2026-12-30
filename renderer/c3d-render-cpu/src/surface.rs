@@ -16,6 +16,9 @@ pub struct Surface {
     pub roughness: f32,
     /// Linear RGB light given off.
     pub emissive: [f32; 3],
+    /// How much of the color covers what is behind: 1 for solid things, 0 for clear glass,
+    /// which only shows reflections. Light passes straight through, without bending.
+    pub opacity: f32,
     /// Repeating base color texture.
     pub texture: Option<Arc<TextureImage>>,
 }
@@ -27,6 +30,7 @@ impl Default for Surface {
             metallic: 0.0,
             roughness: 0.6,
             emissive: [0.0; 3],
+            opacity: 1.0,
             texture: None,
         }
     }

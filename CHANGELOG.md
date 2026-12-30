@@ -6,6 +6,7 @@ AI agents can model without Blender.
 - **`c3d-solid`** — JSON recipes with expressions, primitives, booleans, blends, shells, arrays; closed manifold meshes with sharp edges
 - **Imported meshes in booleans** — GLB, STL, Collada, or scene entities become recipe shapes; leaky, inverted, and overlapping meshes are handled
 - **Surfaces** — recipe parts take metallic, roughness, emissive, and textures: nine seamless patterns with real-world tile sizes, or imported images
+- **Transparent parts** — a fourth number in `color` is the opacity, for glass and clear plastic. Drafts, the studio look, the view in the chat, GLB, and USD show what is behind; shadows get lighter
 - **Joints and animation** — recipe parts take a `parent` and a `joint`, `repeat` builds copies that move on their own, and `animations` move them by keyframes or waves. GLB and USD exports play; URDF robots can be animated too
 - **Pick and place** — `held` in recipe animations and `animation_set` lets a part be taken, carried, handed over, and put down; `check_motion` measures whether it was really touched and set down on something
 - **Inverse kinematics** — `reach` in recipe animations and `animation_set` takes a point of a part along a path or through walking steps, can keep a tool pointing one way, respects joint limits, and explains what is in the way when it fails
@@ -16,7 +17,9 @@ AI agents can model without Blender.
 - **Blends stay local** — `smooth` changes only the surroundings of where shapes cross. It used to thin floors and raise faces that merely had another surface close behind them
 - **Several motions of one part** — `joint` takes a list, so that a lid turns while it rises and a wheel steers and rolls. Parts without a `shape` are invisible and carry others
 - **Quick rebuilds** — building a model again computes only the parts whose shape changed: a toy car of 22 parts takes 2 s instead of 21 s after a change of color. The first build takes about 40% less time. Empty shapes are reported right away, all at once, instead of after meshing everything else
-- Gaps measured during an animation take about a third of the time, and `check_motion` on scenes with many parts about half
+- **Overlaps at rest** — `check_motion` warns about parts that move against each other but are stuck in each other from the start, with the place. Parts attached to each other are left out of that list
+- **Whole assemblies measured** — gaps from `measure` include everything attached to the two parts and name the closest pieces; `boxes` gives the outer size of parts, also at a moment of an animation
+- Repeated poses of an animation are checked once. `check_motion` on an engine takes 3 s instead of 20 s; gaps during an animation take 25 to 70% less time than before, and about a third of what they took at first
 - **Fix** — the MCP package broke down in rare cases with "memory access out of bounds", because of a fault in Node.js when memory grows while several threads work
 - **Fix** — slanted sharp edges and round rims were cut short by up to half a grid cell in places, which looked ragged
 - **Fix** — small chamfers were partly shaded like the faces beside them, and flat faces next to rounded edges had faint streaks

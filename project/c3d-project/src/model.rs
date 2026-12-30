@@ -455,12 +455,13 @@ impl Project {
                 Some(Arc::new(TextureImage::new(&image.to_rgb8())))
             }
         };
-        let [r, g, b, _] = material.base_color;
+        let [r, g, b, opacity] = material.base_color;
         Ok(Surface {
             color: [r, g, b],
             metallic: material.metallic,
             roughness: material.roughness,
             emissive: material.emissive,
+            opacity,
             texture,
         })
     }
