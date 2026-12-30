@@ -5,7 +5,7 @@
 
 use std::f32::consts::PI;
 
-use c3d_core::math::{Vec2, Vec3};
+use c3d_core::math::{Length, Vec2, Vec3};
 use c3d_core::parallel::parallel_map;
 use c3d_texture::{linear_to_srgb, srgb_to_linear};
 use image::{Rgb, RgbImage};
@@ -24,6 +24,12 @@ const MAX_BOUNCES: usize = 5;
 const MAX_INDIRECT: f32 = 6.0;
 /// Most transparent surfaces one behind the other. Further ones let nothing through.
 const MAX_LAYERS: usize = 24;
+/// Samples of every pixel, before more are taken where that is needed.
+const FIRST_ROUND: u32 = 16;
+/// Noise worth more samples, as a share of the brightness that screens can show.
+const VISIBLE: f32 = 0.03;
+/// Pixels around a noisy one that also get more samples.
+const SPREAD: usize = 2;
 const FLOOR_COLOR: Vec3 = Vec3::splat(0.6);
 
 /// Numbers stored per pixel on a [`Film`].
@@ -53,10 +59,10 @@ impl Studio {
     /// Lamps placed relative to the camera, so that every view is well lit.
     fn new(toward_camera: Vec3) -> Self {
         let flat = Vec3::new(toward_camera.x, 0.0, toward_camera.z);
-        let front = flat.normalize_or(Vec3::Z);
+        let front = flat.unit_or(Vec3::Z);
         let right = Vec3::Y.cross(front);
         let lamp = |x: f32, y: f32, z: f32, angle: f32, radiance: Vec3, chance: f32| Lamp {
-            direction: (right * x + Vec3::Y * y + front * z).normalize(),
+            direction: (right * x + Vec3::Y * y + front * z).unit(),
             outer: angle.to_radians().cos(),
             inner: (angle * 0.75).to_radians().cos(),
             radiance,
@@ -129,7 +135,7 @@ impl Studio {
         let sin = (1.0 - cos * cos).max(0.0).sqrt();
         let (right, up) = frame(lamp.direction);
         let a = y * 2.0 * PI;
-        (right * (sin * a.cos()) + up * (sin * a.sin()) + lamp.direction * cos).normalize()
+        (right * (sin * a.cos()) + up * (sin * a.sin()) + lamp.direction * cos).unit()
     }
 
     /// How densely [`Studio::sample`] picks a direction.
@@ -196,7 +202,7 @@ impl Material {
                 0.0,
             );
         }
-        let half = (to_eye + to_light).normalize_or(n);
+        let half = (to_eye + to_light).unit_or(n);
         let (nh, vh) = (n.dot(half).max(0.0), to_eye.dot(half).max(0.0));
         let a2 = self.alpha * self.alpha;
         let distribution = a2 / (PI * (nh * nh * (a2 - 1.0) + 1.0).powi(2)).max(1e-12);
@@ -225,18 +231,18 @@ impl Material {
         if layer >= self.glossy {
             let r = x.sqrt();
             return (right * (r * a.cos()) + up * (r * a.sin()) + n * (1.0 - x).max(0.0).sqrt())
-                .normalize();
+                .unit();
         }
         // Facets as seen from the eye (Dupuy and Benyoub, "Sampling Visible GGX
         // Normals with Spherical Caps", 2023).
         let local = Vec3::new(to_eye.dot(right), to_eye.dot(up), to_eye.dot(n).max(1e-4));
-        let stretched = Vec3::new(local.x * self.alpha, local.y * self.alpha, local.z).normalize();
+        let stretched = Vec3::new(local.x * self.alpha, local.y * self.alpha, local.z).unit();
         let z = (1.0 - x) * (1.0 + stretched.z) - stretched.z;
         let r = (1.0 - z * z).clamp(0.0, 1.0).sqrt();
         let cap = Vec3::new(r * a.cos(), r * a.sin(), z) + stretched;
-        let half = Vec3::new(cap.x * self.alpha, cap.y * self.alpha, cap.z.max(1e-6)).normalize();
+        let half = Vec3::new(cap.x * self.alpha, cap.y * self.alpha, cap.z.max(1e-6)).unit();
         let half = right * half.x + up * half.y + n * half.z;
-        (half * (2.0 * to_eye.dot(half)) - to_eye).normalize()
+        (half * (2.0 * to_eye.dot(half)) - to_eye).unit()
     }
 }
 
@@ -432,7 +438,7 @@ impl Film {
                         noise(vec(11), v[14], per_floor),
                     ],
                     base: vec(15) * per_object,
-                    normal: vec(18).normalize_or_zero(),
+                    normal: vec(18).unit_or(Vec3::ZERO),
                     mixed: vec(18) / hits.max(1.0),
                     depth: v[21] / hits.max(1.0),
                     tint: vec(22) * per_object,
@@ -506,6 +512,74 @@ impl Stage {
             size: self.size,
             values: rows.concat(),
         }
+    }
+
+    /// Collect light with up to `most` samples, and fewer where that is already smooth.
+    pub fn expose_up_to(&self, most: u32) -> Film {
+        let mut done = most.min(FIRST_ROUND);
+        let mut film = self.expose(0..done);
+        while done < most {
+            let next = (done * 2).min(most);
+            // The last round must be worth it.
+            let next = if most - next < done { most } else { next };
+            let noisy = self.noisy(&film);
+            let rows: Vec<_> = film
+                .values
+                .chunks_exact(self.size as usize * CHANNELS)
+                .enumerate()
+                .collect();
+            let rows = parallel_map(&rows, |(y, row)| {
+                let mut row = row.to_vec();
+                for (x, values) in row.chunks_exact_mut(CHANNELS).enumerate() {
+                    let pixel = y * self.size as usize + x;
+                    if !noisy[pixel] {
+                        continue;
+                    }
+                    let mut sum = Exposure::default();
+                    for index in done..next {
+                        let sampler = Sampler::new(index, pixel as u32);
+                        self.take(x as u32, *y as u32, sampler, &mut sum);
+                    }
+                    for (value, new) in values.iter_mut().zip(sum.store()) {
+                        *value += new;
+                    }
+                }
+                row
+            });
+            film.values = rows.concat();
+            done = next;
+        }
+        film
+    }
+
+    /// Pixels that more light would change visibly, and those around them, as the denoiser
+    /// takes from there.
+    fn noisy(&self, film: &Film) -> Vec<bool> {
+        let size = self.size as usize;
+        let pixels = film.develop();
+        let noisy: Vec<bool> = pixels
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let back =
+                    luminance(background((i / size) as f32 / size as f32).map(srgb_to_linear));
+                let brightness =
+                    luminance(p.light()) * p.object + luminance(p.shade) * back * p.floor;
+                let [matte, glossy, shade] = p.noise;
+                let variance = matte * (luminance(p.base) * p.object).powi(2)
+                    + glossy * (luminance(p.tint) * p.object).powi(2)
+                    + shade * (back * p.floor).powi(2);
+                // Screens show steps in the dark larger than bright ones.
+                variance.sqrt() * 0.45 * brightness.max(0.02).powf(-0.55) > VISIBLE
+            })
+            .collect();
+        let near = |i: usize| i.saturating_sub(SPREAD)..(i + SPREAD + 1).min(size);
+        let wide: Vec<bool> = (0..noisy.len())
+            .map(|i| near(i % size).any(|x| noisy[i - i % size + x]))
+            .collect();
+        (0..noisy.len())
+            .map(|i| near(i / size).any(|y| wide[y * size + i % size]))
+            .collect()
     }
 
     /// Light from the room in a direction, for comparing with other renderers.
@@ -589,8 +663,8 @@ impl Stage {
         let weights = [1.0 - hit.u - hit.v, hit.u, hit.v];
         let blend = |v: [Vec3; 3]| v[0] * weights[0] + v[1] * weights[1] + v[2] * weights[2];
         let [a, b, c] = triangle.points;
-        let mut face = (b - a).cross(c - a).normalize_or(Vec3::Y);
-        let mut normal = blend(triangle.normals).normalize_or(face);
+        let mut face = (b - a).cross(c - a).unit_or(Vec3::Y);
+        let mut normal = blend(triangle.normals).unit_or(face);
         let back = face.dot(ray.direction) > 0.0;
         if back {
             face = -face;
@@ -601,7 +675,7 @@ impl Stage {
         let toward = -ray.direction;
         if normal.dot(toward) < 0.02 {
             // Seen from behind only because of smoothing.
-            normal = (normal + toward * (0.02 - normal.dot(toward))).normalize();
+            normal = (normal + toward * (0.02 - normal.dot(toward))).unit();
         }
         let surface = &*triangle.surface;
         let mut base = Vec3::from(surface.color);
@@ -1054,6 +1128,50 @@ mod tests {
             assert!((a - b).abs() <= 1e-3 * b.abs().max(1.0), "{a} {b}");
         }
         assert!(Film::from_values(16, vec![0.0; 5]).is_none());
+    }
+
+    #[test]
+    fn light_is_only_collected_where_it_shows() {
+        let glossy = Surface {
+            metallic: 1.0,
+            roughness: 0.3,
+            ..Surface::default()
+        };
+        let scene = [
+            sphere(Vec3::ZERO, 1.0, Surface::default()),
+            sphere(Vec3::new(1.6, 0.3, 0.8), 0.6, glossy),
+        ];
+        let stage = stage(&scene, true, 96);
+        let (first, most) = (stage.expose(0..FIRST_ROUND), stage.expose(0..128));
+        let film = stage.expose_up_to(128);
+        let same = |other: &Film| {
+            let pixels = film.values.chunks_exact(CHANNELS);
+            let equal = |(a, b): (&[f32], &[f32])| {
+                let close = |(a, b): (&f32, &f32)| (a - b).abs() <= 1e-3 * b.abs().max(1.0);
+                a.iter().zip(b).all(close)
+            };
+            let equal = pixels
+                .zip(other.values.chunks_exact(CHANNELS))
+                .filter(|p| equal(*p));
+            equal.count()
+        };
+        let (short, long) = (same(&first), same(&most));
+        assert!(short > 96 * 96 / 10, "{short}");
+        assert!(long > 0, "{long}");
+
+        let truth = stage.develop(&stage.expose(1000..2024));
+        let error = |film: &Film| {
+            let image = stage.develop(film);
+            let pairs = image.as_raw().iter().zip(truth.as_raw());
+            pairs
+                .map(|(a, b)| (f32::from(*a) - f32::from(*b)).powi(2))
+                .sum::<f32>()
+        };
+        let (all, some, few) = (error(&most), error(&film), error(&first));
+        assert!(some < all + (few - all) * 0.5, "{all} {some} {few}");
+
+        // Few samples are taken everywhere.
+        assert_eq!(stage.expose_up_to(8).values, stage.expose(0..8).values);
     }
 
     #[test]

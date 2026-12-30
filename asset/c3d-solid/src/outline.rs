@@ -267,15 +267,45 @@ fn round_corners(
                 "`points` {index} is rounded by {radius}; use a positive radius"
             ));
         }
-        if revolved && x == 0.0 {
-            return Err(format!(
-                "`points` {index} is on the axis and cannot have a radius; \
-                 [{x}, {y}, \"curve\"] rounds it"
-            ));
-        }
         let before = (after + count - 1) % count;
         let back: Vec<DVec2> = sides[before].iter().rev().map(|(p, _)| *p).collect();
         let ahead: Vec<DVec2> = sides[after].iter().map(|(p, _)| *p).collect();
+        if revolved && x == 0.0 {
+            // The other half of the outline is its mirror image.
+            let inward = back[1].x > 0.0;
+            let (side, axis) = if inward {
+                (&back, &ahead)
+            } else {
+                (&ahead, &back)
+            };
+            if side[1].x <= 0.0 || axis[1].x > 0.0 || side[1].y == y {
+                // Flat across the axis: nothing to round.
+                continue;
+            }
+            let mirrored: Vec<DVec2> = side.iter().map(|p| DVec2::new(-p.x, p.y)).collect();
+            let Some(arc) = fillet(&mirrored, side, radius) else {
+                return Err(does_not_fit(radius, *index));
+            };
+            let half = arc.points.len() / 2;
+            let mut points = arc.points[half..].to_vec();
+            if arc.points.len() % 2 == 0 {
+                points.insert(0, (arc.points[half - 1] + arc.points[half]) * 0.5);
+            }
+            points[0].x = 0.0;
+            // How much of the axis is left, up to the tip.
+            let length = axis[1].y - y;
+            let gone = ((points[0].y - y) / length).clamp(0.0, 1.0);
+            if inward {
+                points.reverse();
+                cuts[before].1 = Some((side.len() - 2 - arc.ahead.0, 1.0 - arc.ahead.1, *index));
+                cuts[after].0 = Some((0, gone, *index));
+            } else {
+                cuts[before].1 = Some((axis.len() - 2, 1.0 - gone, *index));
+                cuts[after].0 = Some((arc.ahead.0, arc.ahead.1, *index));
+            }
+            arcs[after] = points.into_iter().map(|p| (p, *index)).collect();
+            continue;
+        }
         let Some(arc) = fillet(&back, &ahead, radius) else {
             if (back[1] - back[0])
                 .normalize()
@@ -286,9 +316,7 @@ fn round_corners(
                 // Straight on: nothing to round.
                 continue;
             }
-            return Err(format!(
-                "a radius of {radius} does not fit at `points` {index}: its sides are too short"
-            ));
+            return Err(does_not_fit(radius, *index));
         };
         cuts[before].1 = Some((back.len() - 2 - arc.back.0, 1.0 - arc.back.1, *index));
         cuts[after].0 = Some((arc.ahead.0, arc.ahead.1, *index));
@@ -316,6 +344,10 @@ fn round_corners(
         outline.pop();
     }
     Ok(outline)
+}
+
+fn does_not_fit(radius: f64, index: usize) -> String {
+    format!("a radius of {radius} does not fit at `points` {index}: its sides are too short")
 }
 
 /// A place on a side: segment counted from the corner, and part of it.
@@ -467,6 +499,27 @@ mod tests {
     }
 
     #[test]
+    fn tips_on_the_axis_are_rounded() {
+        // Flat at the bottom, where a radius changes nothing. The sides are at 45 degrees.
+        let same = |points: &str| {
+            let cone = outline(points, true).unwrap();
+            let tip = 1.0 - 0.2 * (2f64.sqrt() - 1.0);
+            let top = cone.points().iter().map(|p| p.y).fold(0.0, f64::max);
+            assert!((top - tip).abs() < 1e-4, "{top}");
+            assert!(cone.distance(DVec2::new(0.0, tip), true).abs() < 1e-4);
+            assert!((cone.distance(DVec2::new(0.0, 0.7), true) + 0.2).abs() < 0.02);
+            assert!(cone.distance(DVec2::new(0.5, 0.5), true).abs() < 1e-9);
+            assert!(cone.distance(DVec2::ZERO, true).abs() < 1e-9);
+        };
+        same("[[0,0,0.1],[1,0],[0,1,0.2]]");
+        same("[[0,1,0.2],[1,0],[0,0,0.1]]");
+        // A dent.
+        let dent = outline("[[0,0],[1,0],[1,1],[0,0.5,0.1]]", true).unwrap();
+        assert!(dent.distance(DVec2::new(0.0, 0.501), true) < 0.0);
+        assert!(dent.distance(DVec2::new(0.0, 0.52), true) > 0.0);
+    }
+
+    #[test]
     fn faults_are_located() {
         let bow = outline("[[0,0],[1,1],[1,0],[0,1]]", false).unwrap_err();
         assert!(bow.contains("[0.50000, 0.50000]"), "{bow}");
@@ -475,8 +528,8 @@ mod tests {
         assert!(tight.contains("0 and 1 overlap"), "{tight}");
         let large = outline("[[0,0,2],[1,0],[1,1],[0,1]]", false).unwrap_err();
         assert!(large.contains("does not fit at `points` 0"), "{large}");
-        let axis = outline("[[0,0,0.1],[1,0],[0,1]]", true).unwrap_err();
-        assert!(axis.contains("on the axis"), "{axis}");
+        let tip = outline("[[0,0],[0.1,0],[0,1,3]]", true).unwrap_err();
+        assert!(tip.contains("does not fit at `points` 2"), "{tip}");
         // Touching itself in a point or along a line is fine.
         assert!(outline("[[0,0],[1,0],[0.5,0.5],[1,1],[0,1],[0.5,0.5]]", false).is_ok());
     }

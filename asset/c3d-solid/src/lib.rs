@@ -9,6 +9,7 @@
 #![warn(missing_docs)]
 
 mod analyze;
+mod blend;
 mod decimate;
 mod expr;
 mod field;
@@ -22,6 +23,7 @@ mod seam;
 mod shading;
 mod shape;
 mod tube;
+mod wide;
 
 use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;

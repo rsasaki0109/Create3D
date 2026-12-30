@@ -8,6 +8,7 @@ use std::f64::consts::PI;
 use c3d_asset_mesh::MeshAssetData;
 use c3d_core::math::DQuat;
 
+use crate::wide::Wide;
 use crate::{analyze_mesh, MeshReport, Vec3};
 
 const LEAF: usize = 4;
@@ -22,6 +23,8 @@ pub struct MeshField {
     turn: DQuat,
     bounds: (Vec3, Vec3),
     nodes: Vec<Node>,
+    /// The same groups of triangles, made to be searched quickly.
+    wide: Wide,
     report: MeshReport,
     /// Hash of the source mesh.
     digest: blake3::Hash,
@@ -83,11 +86,18 @@ impl MeshField {
         }
         let mut nodes = Vec::with_capacity(triangles.len());
         split(&mut triangles, 0, &mut nodes);
+        let wide = Wide::new(&|i| {
+            let node = &nodes[i];
+            let halves = (node.right != 0).then_some([i + 1, node.right as usize]);
+            let (first, count) = (node.first as usize, node.count as usize);
+            (node.min, node.max, halves, first..first + count)
+        });
         Ok(Self {
             triangles,
             turn,
             bounds,
             nodes,
+            wide,
             report: analyze_mesh(mesh),
             digest: digest(mesh),
         })
@@ -128,7 +138,7 @@ impl MeshField {
         let distance = self.closest_distance(p);
         // For closed meshes one ray gives the same number exactly, and much faster.
         let winding = if self.report.watertight {
-            f64::from(self.crossings(0, p).abs())
+            f64::from(self.crossings(p).abs())
         } else {
             self.winding(0, p).abs()
         };
@@ -155,7 +165,7 @@ impl MeshField {
     pub fn contains(&self, p: Vec3) -> bool {
         let p = self.turn * p;
         if self.report.watertight {
-            self.crossings(0, p) != 0
+            self.crossings(p) != 0
         } else {
             self.winding(0, p).abs() > 0.5
         }
@@ -221,7 +231,7 @@ impl MeshField {
         if best.0 > most {
             best = (most, usize::MAX);
         }
-        self.closest(0, p, &mut best);
+        self.closest(p, &mut best);
         (best.1 != usize::MAX).then(|| (best.0.sqrt(), best.1))
     }
 
@@ -324,61 +334,38 @@ impl MeshField {
 
     fn nearest_turned(&self, p: Vec3, hint: usize) -> (f64, usize) {
         let mut best = (triangle_distance_squared(&self.triangles[hint], p), hint);
-        self.closest(0, p, &mut best);
+        self.closest(p, &mut best);
         best
     }
 
     fn closest_distance(&self, p: Vec3) -> f64 {
         let mut best = (f64::INFINITY, 0);
-        self.closest(0, p, &mut best);
+        self.closest(p, &mut best);
         best.0.sqrt()
     }
 
     /// Finds the squared distance to the closest triangle, and its index.
-    fn closest(&self, index: usize, p: Vec3, best: &mut (f64, usize)) {
-        let node = &self.nodes[index];
-        if node.right == 0 {
-            for (i, triangle) in self.leaf(node).iter().enumerate() {
-                let distance = triangle_distance_squared(triangle, p);
+    fn closest(&self, p: Vec3, best: &mut (f64, usize)) {
+        self.wide.nearest(p, best.0, |triangles| {
+            for i in triangles {
+                let distance = triangle_distance_squared(&self.triangles[i], p);
                 if distance < best.0 {
-                    *best = (distance, node.first as usize + i);
+                    *best = (distance, i);
                 }
             }
-            return;
-        }
-        let gap = |child: usize| {
-            let node = &self.nodes[child];
-            p.distance_squared(p.clamp(node.min, node.max))
-        };
-        let (mut near, mut far) = (index + 1, node.right as usize);
-        let (mut near_gap, mut far_gap) = (gap(near), gap(far));
-        if far_gap < near_gap {
-            std::mem::swap(&mut near, &mut far);
-            std::mem::swap(&mut near_gap, &mut far_gap);
-        }
-        if near_gap < best.0 {
-            self.closest(near, p, best);
-        }
-        if far_gap < best.0 {
-            self.closest(far, p, best);
-        }
+            best.0
+        });
     }
 
     /// Signed count of surface crossings on the ray from `p` along +Z.
-    fn crossings(&self, index: usize, p: Vec3) -> i32 {
-        let node = &self.nodes[index];
-        if p.z > node.max.z
-            || p.x < node.min.x
-            || p.x > node.max.x
-            || p.y < node.min.y
-            || p.y > node.max.y
-        {
-            return 0;
-        }
-        if node.right == 0 {
-            return self.leaf(node).iter().map(|t| crossing(t, p)).sum();
-        }
-        self.crossings(index + 1, p) + self.crossings(node.right as usize, p)
+    fn crossings(&self, p: Vec3) -> i32 {
+        let mut count = 0;
+        self.wide.above(p, |triangles| {
+            for triangle in &self.triangles[triangles] {
+                count += crossing(triangle, p);
+            }
+        });
+        count
     }
 
     /// How many times the surface wraps around `p`: 1 inside a closed mesh, 0 outside.
@@ -519,5 +506,45 @@ fn triangle_closest([a, b, c]: &[Vec3; 3], p: Vec3) -> Vec3 {
         }
         let sum = va + vb + vc;
         *a + ab * (vb / sum) + ac * (vc / sum)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{build_recipe, Recipe};
+
+    #[test]
+    fn searches_miss_nothing() {
+        // Far from the origin, where single precision is coarse.
+        let recipe = Recipe::from_value(serde_json::json!({ "name": "t", "resolution": 24,
+            "parts": [{ "name": "a", "shape": { "op": "torus", "radius": 0.5, "tube": 0.2,
+                "rotate": [20, 0, 0], "at": [300, -40, 7] } }] }))
+        .expect("recipe");
+        let model = build_recipe(&recipe, &|_| Err("none".into())).expect("build");
+        let solid = model.parts[0].solid.as_ref().expect("solid");
+        let field = MeshField::new(solid.mesh.as_ref().expect("mesh")).expect("field");
+        let points = field.surface_points(1500);
+        let middle = Vec3::new(300.0, -40.0, 7.0);
+        for (i, p) in points.iter().enumerate().step_by(7) {
+            let p = middle + (*p - middle) * (0.8 + f64::from(i as u32 % 50) * 0.01);
+            let (distance, triangle) = field.nearest(p, 0);
+            let (closest, _) = field.closest_point(p, triangle);
+            assert!((closest.distance(p) - distance).abs() < 1e-9);
+            let turned = field.turn * p;
+            let all = field.triangles.iter();
+            let least = all.map(|t| triangle_distance_squared(t, turned));
+            let least = least.fold(f64::INFINITY, f64::min).sqrt();
+            assert!((least - distance).abs() < 1e-12, "{p}");
+            // From a triangle on the other side as well.
+            let other = field.nearest(p, field.corners().count() / 6).0;
+            assert!((other - distance).abs() < 1e-12);
+            let local = c3d_core::math::DQuat::from_rotation_x(-20f64.to_radians()) * (p - middle);
+            let ring = Vec3::new(local.x, 0.0, local.z).length() - 0.5;
+            let depth = 0.2 - ring.hypot(local.y);
+            if depth.abs() > 0.01 {
+                assert_eq!(field.contains(p), depth > 0.0, "{p}");
+            }
+        }
     }
 }

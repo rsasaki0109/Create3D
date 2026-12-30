@@ -240,6 +240,10 @@ fn call(name: &str, args: &[f64]) -> Result<f64, String> {
         ("sin", [x]) => x.to_radians().sin(),
         ("cos", [x]) => x.to_radians().cos(),
         ("tan", [x]) => x.to_radians().tan(),
+        ("asin", [x]) => x.asin().to_degrees(),
+        ("acos", [x]) => x.acos().to_degrees(),
+        ("atan", [x]) => x.atan().to_degrees(),
+        ("atan2", [y, x]) => y.atan2(*x).to_degrees(),
         ("sqrt", [x]) => x.sqrt(),
         ("abs", [x]) => x.abs(),
         ("floor", [x]) => x.floor(),
@@ -249,8 +253,8 @@ fn call(name: &str, args: &[f64]) -> Result<f64, String> {
         ("max", [first, rest @ ..]) => rest.iter().fold(*first, |a, b| a.max(*b)),
         _ => {
             return Err(format!(
-                "no function `{name}` with {} argument(s); available: sin, cos, tan (degrees), \
-                 sqrt, abs, floor, ceil, round, min, max",
+                "no function `{name}` with {} argument(s); available: sin, cos, tan, \
+                 asin, acos, atan, atan2(y, x) (degrees), sqrt, abs, floor, ceil, round, min, max",
                 args.len()
             ))
         }

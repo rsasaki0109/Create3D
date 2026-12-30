@@ -1250,9 +1250,43 @@ fn trains_racks_belts_and_screws_go_along() {
     // Keys are kept as they are written.
     assert!(clip.tracks.iter().all(|t| t.keys.len() == 3));
 
-    let clips = gears(parts, run("screw", Some("turn"))).expect("build");
+    let clips = gears(parts.clone(), run("screw", Some("turn"))).expect("build");
     let rise = clips[0].tracks.iter().find(|t| t.target == "screw_rise");
     assert!((rise.expect("track").keys[2][1] - 3.6).abs() < 1e-9);
+
+    // Joints may be named without `ratio` too, if they are the ones that turn the gears.
+    // Here `lift` carries both gears.
+    let named = |joint: &str| {
+        let mut parts = parts.clone();
+        parts[0]["joint"] = json!([
+            { "name": "lift", "type": "prismatic", "axis": "y" },
+            { "name": "turn", "type": "revolute", "axis": "y" }]);
+        parts[1]["parent"] = json!("motor_lift");
+        parts[2]["parent"] = json!("motor_lift");
+        parts[1]["geared"]["to_joint"] = json!(joint);
+        parts[3]["geared"]["to_joint"] = json!("turn");
+        gears(parts, run("motor", Some("turn")))
+    };
+    let wrong = named("lift").expect_err("does not turn").to_string();
+    assert!(wrong.contains("`motor_lift` does not turn"), "{wrong}");
+    let unknown = named("spin").expect_err("no such joint").to_string();
+    assert!(unknown.contains("lift, turn"), "{unknown}");
+    let named = named("turn");
+    assert!((end(&named.expect("build")[0], "middle") - -90.0).abs() < 1e-9);
+}
+
+#[test]
+fn booleans_take_a_single_child() {
+    let ball = json!({ "op": "sphere", "radius": 1 });
+    for op in ["union", "difference", "intersect"] {
+        let shape = json!({ "op": op, "smooth": 0.1, "children": [ball] });
+        let shape = Shape::parse(shape, "shape", &no_meshes).expect("one is enough");
+        assert_eq!(shape.distance(Vec3::new(3.0, 0.0, 0.0)), 2.0);
+        assert_eq!(shape.distance(Vec3::ZERO), -1.0);
+        let none = json!({ "op": op, "children": [] });
+        let error = Shape::parse(none, "shape", &no_meshes).expect_err("nothing there");
+        assert!(error.to_string().contains("`children` is empty"));
+    }
 }
 
 #[test]
@@ -1319,4 +1353,72 @@ fn gears_mesh_into_closed_solids() {
     let rack = json!({ "op": "rack", "teeth": 5, "module": 1, "height": 4 });
     let built = build_at(rack, 96);
     assert_eq!(built.report.mesh.shells, 1);
+}
+
+#[test]
+fn blends_fill_corners_and_leave_common_faces_flat() {
+    let plate = |at: [f64; 3], size: [f64; 3], round: f64| json!({"op": "box", "at": at, "size": size, "round": round});
+    // An L of two plates as thick as each other. The rims of one may be rounded.
+    for round in [0.0, 0.1] {
+        let shape = json!({"op": "union", "smooth": 1.0, "children": [
+            plate([0.0, 0.0, 2.0], [8.0, 1.0, 4.0], 0.0),
+            plate([-2.0, 0.0, 0.0], [4.0, 1.0, 8.0], round),
+        ]});
+        let shape = Shape::parse(shape, "shape", &no_meshes).unwrap();
+        for i in 0..41 {
+            for j in 0..41 {
+                let (x, z) = (f64::from(i) * 0.2 - 4.0, f64::from(j) * 0.2 - 4.0);
+                for y in [0.52, -0.52] {
+                    let d = shape.distance(Vec3::new(x, y, z));
+                    assert!(d > 0.0, "{round}: {d} at {x} {y} {z}");
+                }
+            }
+        }
+        // The inner corner is at x = 0, z = 0.
+        assert!(shape.distance(Vec3::new(0.15, 0.0, -0.15)) < 0.0);
+        assert!(shape.distance(Vec3::new(0.6, 0.0, -0.6)) > 0.2);
+    }
+}
+
+#[test]
+fn blends_do_not_jump() {
+    // Fields of plates jump in direction halfway between their faces, near which corners are
+    // rounded here.
+    let plate = json!({ "op": "cylinder", "radius": 43, "height": 5 });
+    let block = json!({ "op": "box", "size": [60, 20, 100], "at": [0, 0, 0] });
+    for op in ["union", "intersect", "difference"] {
+        let shape = json!({ "op": op, "smooth": 4, "children": [plate, block] });
+        let shape = Shape::parse(shape, "shape", &no_meshes).expect("valid");
+        // Around where the side of the block meets the rim of the plate.
+        for i in 0..40_000 {
+            let place = |k: f64| (f64::from(i) * k).fract() * 2.0 - 1.0;
+            let away = Vec3::new(place(0.754_877), place(0.569_84), place(0.430_159));
+            let p = Vec3::new(30.0, 0.0, 30.8) + away * Vec3::new(8.0, 5.0, 8.0);
+            // Right below the surface of a union, small jumps do not show.
+            let d = shape.distance(p);
+            if op == "union" && d < 0.0 && d > -1.0 {
+                continue;
+            }
+            let step = 0.01;
+            let jump = (shape.distance(p + Vec3::splat(step)) - shape.distance(p)).abs();
+            assert!(jump < 0.12, "{op}: {jump} at {p}");
+        }
+    }
+}
+
+#[test]
+fn expressions_know_inverse_trigonometry() {
+    for (text, expected) in [
+        ("asin(0.5)", 30.0),
+        ("acos(0.5)", 60.0),
+        ("atan(1)", 45.0),
+        ("atan2(1, -1)", 135.0),
+    ] {
+        let raw = json!({ "a": format!("={text}") });
+        let raw = raw.as_object().expect("object");
+        let found = crate::expr::resolve_parameters(raw).expect("valid")["a"];
+        assert!((found - expected).abs() < 1e-9, "{text}: {found}");
+    }
+    let raw = json!({ "a": "=asin(2)" });
+    assert!(crate::expr::resolve_parameters(raw.as_object().expect("object")).is_err());
 }

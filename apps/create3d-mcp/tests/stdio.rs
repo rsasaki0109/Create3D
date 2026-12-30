@@ -502,6 +502,28 @@ fn measures_a_cup() {
 }
 
 #[test]
+fn the_reference_comes_in_parts() {
+    let mut client = Client::start();
+    let mut read = |arguments: Value| {
+        let answer = client.call("recipe_reference", arguments)?;
+        Ok::<_, String>(answer[0]["text"].as_str().expect("text").to_string())
+    };
+    let topics = ["motion", "reach", "linkages", "gears", "held", "meshes"];
+    let basics = read(json!({})).expect("basics");
+    for topic in topics {
+        assert!(basics.contains(&format!("\n- `{topic}`: ")), "{topic}");
+        let alone = read(json!({ "topics": [topic] })).expect("topic");
+        assert!(alone.starts_with(&format!("## `{topic}`: ")), "{alone}");
+        assert_eq!(alone.matches("\n## ").count(), 0);
+    }
+    // The ones that others build on come first.
+    let two = read(json!({ "topics": ["gears", "motion"] })).expect("topics");
+    assert!(two.starts_with("## `motion`") && two.contains("\n## `gears`"));
+    let unknown = read(json!({ "topics": ["cloth"] })).expect_err("not there");
+    assert!(unknown.contains("`cloth`") && unknown.contains("linkages"));
+}
+
+#[test]
 fn refuses_to_take_over_a_foreign_directory() {
     let temp = tempfile::tempdir().expect("tempdir");
     std::fs::write(temp.path().join("notes.txt"), "mine").expect("write");

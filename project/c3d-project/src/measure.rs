@@ -19,6 +19,8 @@ use crate::Project;
 const COLUMNS: f64 = 200.0;
 /// Separate pools of water listed.
 const POOLS: usize = 5;
+/// Close points from which the closest place is looked for.
+const STARTS: usize = 12;
 /// Moments checked between the two next to the closest one.
 const FINER: usize = 16;
 
@@ -447,6 +449,10 @@ struct Near {
     best: f64,
     /// Distances and places of close points in the world.
     found: Vec<(f64, DVec3)>,
+    /// Points farther away than this will not be needed, as there are enough closer ones.
+    enough: f64,
+    /// Number of close points at which to see again how many are needed.
+    review: usize,
     /// Motion of the body that points are measured against.
     world: DMat4,
 }
@@ -454,7 +460,22 @@ struct Near {
 impl Near {
     fn limit(&self) -> f64 {
         // The closest place of all has a point at most this much farther away.
-        self.best + self.spacing
+        (self.best + self.spacing).min(self.enough)
+    }
+
+    /// The closest points that are not next to each other.
+    fn starts(&mut self) -> Vec<(f64, DVec3)> {
+        self.found.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut starts: Vec<(f64, DVec3)> = Vec::new();
+        for (distance, p) in &self.found {
+            if starts.iter().all(|(_, q)| q.distance(*p) >= *distance) {
+                starts.push((*distance, *p));
+                if starts.len() == STARTS {
+                    break;
+                }
+            }
+        }
+        starts
     }
 }
 
@@ -480,6 +501,14 @@ impl Search for Near {
         if self.deepest == 0.0 && depth.abs() <= self.limit() {
             self.found
                 .push((depth.abs(), self.world.transform_point3(spot)));
+            if self.found.len() >= self.review {
+                if let Some((farthest, _)) = self.starts().get(STARTS - 1) {
+                    self.enough = self.enough.min(*farthest);
+                }
+                let limit = self.limit();
+                self.found.retain(|(distance, _)| *distance <= limit);
+                self.review = (self.found.len() * 2).max(STARTS * 2);
+            }
         }
     }
 }
@@ -560,6 +589,8 @@ fn closest(
         spacing: a.spacing.max(b.spacing) * if sparse { 2.0 } else { 1.0 },
         best: known,
         found: Vec::new(),
+        enough: f64::INFINITY,
+        review: STARTS * 2,
         world: move_b,
     };
     points[0].search(&b.field, move_b.inverse() * move_a, &mut search);
@@ -572,9 +603,7 @@ fn closest(
         };
     }
     let limit = search.limit();
-    let mut near = search.found;
-    near.retain(|(distance, _)| *distance <= limit);
-    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+    search.found.retain(|(distance, _)| *distance <= limit);
     let (back_a, back_b) = (move_a.inverse(), move_b.inverse());
     // Neighboring places have neighboring closest triangles.
     let (mut hint_a, mut hint_b) = (0, 0);
@@ -592,15 +621,7 @@ fn closest(
         gap: f64::INFINITY,
         at: [DVec3::ZERO; 2],
     };
-    let mut starts: Vec<DVec3> = Vec::new();
-    for (distance, p) in near {
-        if starts.len() == 12 {
-            break;
-        }
-        if starts.iter().any(|q| q.distance(p) < distance) {
-            continue;
-        }
-        starts.push(p);
+    for (_, p) in search.starts() {
         // Going back and forth between the closest points only ever gets closer.
         let mut on_a = onto_a(p);
         let mut on_b = onto_b(on_a);

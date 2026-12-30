@@ -44,7 +44,7 @@ Neither version makes network connections of its own. The agent sees the picture
 
 | Tool | Purpose |
 |---|---|
-| `recipe_reference` | Recipe format; the agent reads this first |
+| `recipe_reference` | Recipe format; the agent reads the basics first, and topics such as `gears` or `linkages` when a model needs them |
 | `model_build` | Build or update a model; returns measurements and an image |
 | `model_set_parameters` | Change parameters and rebuild |
 | `model_get` | Read a model's recipe back |
