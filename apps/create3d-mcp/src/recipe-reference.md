@@ -104,7 +104,21 @@ Model everything assembled; that pose is 0 for every joint. Two part fields buil
 - `joint`: `{ "type": "revolute", "axis": "x", "at": [x,y,z], "limits": [-90, 90] }`. `at` is a
   point on the axis in model coordinates, `axis` is `"x"`, `"y"`, `"z"` or a vector. `revolute`
   turns in degrees, counterclockwise when the axis points at you; `prismatic` slides in meters.
-  Without `limits` it moves freely. One part has one joint; chain parts for more.
+  Without `limits` it moves freely.
+- To move a part in several ways at once, give `joint` a list, each entry with a `name`. The first
+  is next to the parent and carries the others. Tracks then say which `joint` they move:
+
+```json
+{ "name": "lid", "parent": "jar", "shape": { ... }, "joint": [
+    { "name": "rise", "type": "prismatic", "axis": "y" },
+    { "name": "turn", "type": "revolute", "axis": "y" } ] }
+{ "part": "lid", "joint": "rise", "keys": [[0, 0], [3, 0.012], [4, 0.042]], "ease": "linear" }
+{ "part": "lid", "joint": "turn", "keys": [[0, 0], [3, 1080]], "ease": "linear" }
+```
+
+  A front wheel has `steer` about a vertical axis first, then `roll`. All but the last joint get
+  invisible parts of their own, here `lid_rise`.
+- A part without a `shape` is invisible. It can carry several parts on one `joint`.
 
 `"repeat": 4` builds a part four times, named `leg_0` to `leg_3`, with `i` = 0..3 in its
 expressions. Unlike `polar_array`, each copy moves on its own. A repeated part whose `parent` is
@@ -124,7 +138,8 @@ also repeated goes with the copy of the same number.
 ]
 ```
 
-- A track names a jointed part, or a repeated part to move all copies; `i` works in its values.
+- A track names a jointed part, or a repeated part to move all copies, and one of its joints if it
+  has a list; `i` works in its values.
 - `keys` are `[seconds, value]`, values as in `limits`. `ease`: `smooth` (default, never passes
   beyond the keys), `linear` (constant speed, for spinning), `step` (jumps).
 - `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings

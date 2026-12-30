@@ -6,11 +6,11 @@ fn no_meshes(name: &str) -> Result<std::sync::Arc<MeshField>, String> {
     Err(format!("no mesh `{name}`"))
 }
 
-fn build(shape: Value) -> BuiltPart {
+fn build(shape: Value) -> BuiltSolid {
     build_at(shape, 48)
 }
 
-fn build_at(shape: Value, resolution: u32) -> BuiltPart {
+fn build_at(shape: Value, resolution: u32) -> BuiltSolid {
     let recipe = Recipe::from_value(json!({
         "name": "test", "resolution": resolution,
         "parts": [{ "name": "part", "shape": shape }]
@@ -19,7 +19,9 @@ fn build_at(shape: Value, resolution: u32) -> BuiltPart {
     let part = build_recipe(&recipe, &no_meshes)
         .expect("build")
         .parts
-        .remove(0);
+        .remove(0)
+        .solid
+        .expect("solid");
     assert!(part.report.mesh.watertight, "{:?}", part.report);
     part.mesh.validate().expect("valid asset");
     // The stored f32 render mesh must stay closed too, unless flagged.
@@ -39,6 +41,11 @@ fn error(recipe: Value) -> String {
         .and_then(|r| build_recipe(&r, &no_meshes))
         .expect_err("must fail")
         .to_string()
+}
+
+fn solid_of(recipe: &Recipe) -> BuiltSolid {
+    let mut model = build_recipe(recipe, &no_meshes).expect("build");
+    model.parts.remove(0).solid.expect("solid")
 }
 
 fn close(actual: f64, expected: f64, relative: f64) {
@@ -208,7 +215,7 @@ fn parameters_drive_geometry() {
               "child": { "op": "box", "size": ["=width", "=half", "=max(half, 0.1) + 2 * 0.1"] } } }]
     }))
     .expect("recipe");
-    let report = &build_recipe(&recipe, &no_meshes).expect("build").parts[0].report;
+    let report = solid_of(&recipe).report;
     assert_eq!(report.mesh.shells, 3);
     close(report.mesh.volume, 3.0 * 0.4 * 0.2 * 0.4, 1e-5);
 }
@@ -234,7 +241,9 @@ fn undersampled_details_are_reported() {
     let part = build_recipe(&recipe, &no_meshes)
         .expect("build")
         .parts
-        .remove(0);
+        .remove(0)
+        .solid
+        .expect("solid");
     assert!(part.report.warnings[0].contains("smallest feature"));
 }
 
@@ -293,14 +302,15 @@ fn sample_recipe_builds() {
     let text = include_str!("../../../samples/recipes/quadcopter.json");
     let recipe = Recipe::from_value(serde_json::from_str(text).expect("json")).expect("recipe");
     for part in build_recipe(&recipe, &no_meshes).expect("build").parts {
-        assert!(part.report.mesh.watertight, "{}", part.name);
-        assert!(part.report.mesh.triangles < 15_000, "{}", part.name);
-        assert!(part.report.max_deviation < part.report.cell_size * 0.5);
+        let report = part.solid.expect("solid").report;
+        assert!(report.mesh.watertight, "{}", part.name);
+        assert!(report.mesh.triangles < 15_000, "{}", part.name);
+        assert!(report.max_deviation < report.cell_size * 0.5);
     }
 }
 
 /// Build a shape that refers to `source` as the mesh "src".
-fn build_with(source: &MeshAssetData, shape: Value, resolution: u32) -> BuiltPart {
+fn build_with(source: &MeshAssetData, shape: Value, resolution: u32) -> BuiltSolid {
     let field = std::sync::Arc::new(MeshField::new(source).expect("field"));
     let recipe = Recipe::from_value(json!({ "name": "t", "resolution": resolution,
         "parts": [{ "name": "a", "shape": shape }] }))
@@ -308,7 +318,9 @@ fn build_with(source: &MeshAssetData, shape: Value, resolution: u32) -> BuiltPar
     let part = build_recipe(&recipe, &|_| Ok(field.clone()))
         .expect("build")
         .parts
-        .remove(0);
+        .remove(0)
+        .solid
+        .expect("solid");
     assert!(part.report.mesh.watertight, "{:?}", part.report);
     part
 }
@@ -439,7 +451,7 @@ fn lost_import_detail_is_reported() {
     );
 }
 
-fn textured(texture: Value) -> BuiltPart {
+fn textured(texture: Value) -> BuiltSolid {
     let recipe = Recipe::from_value(json!({ "name": "t", "parts": [{ "name": "a",
         "resolution": 24, "texture": texture, "shape": { "op": "box", "size": [2, 1, 1] } }] }))
     .expect("recipe");
@@ -447,10 +459,12 @@ fn textured(texture: Value) -> BuiltPart {
         .expect("build")
         .parts
         .remove(0)
+        .solid
+        .expect("solid")
 }
 
 /// UV of the corner of a side, found by its position and normal.
-fn uv_at(part: &BuiltPart, position: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+fn uv_at(part: &BuiltSolid, position: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
     let near = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
     let mesh = &part.mesh;
     let index = (0..mesh.positions.len())
@@ -840,4 +854,84 @@ fn ranges_of_blended_fields_are_bounds() {
             "{p} {step} {change}"
         );
     }
+}
+
+#[test]
+fn lists_of_joints_become_a_chain() {
+    let wheel = json!({ "repeat": 2, "parent": "car", "joint": [
+        { "name": "steer", "type": "revolute", "axis": "y", "at": ["=i", 0, 0], "limits": [-30, 30] },
+        { "name": "roll", "type": "revolute", "axis": "z", "at": ["=i", 0, 0] } ] });
+    let parts = json!([ball("wheel", wheel), ball("car", json!({}))]);
+    let clip = |tracks: Value| json!([{ "name": "go", "duration": 1, "tracks": tracks }]);
+    let model = jointed(
+        parts.clone(),
+        clip(json!([
+            { "part": "wheel", "joint": "steer", "wave": { "swing": 20 } },
+            { "part": "wheel", "joint": "roll", "keys": [[0, 0], [1, 360]] }
+        ])),
+    )
+    .expect("model");
+    let shown: Vec<_> = model
+        .parts
+        .iter()
+        .map(|part| {
+            (
+                part.name.as_str(),
+                part.parent.as_deref(),
+                part.solid.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("wheel_steer_0", Some("car"), false),
+            ("wheel_0", Some("wheel_steer_0"), true),
+            ("wheel_steer_1", Some("car"), false),
+            ("wheel_1", Some("wheel_steer_1"), true),
+            ("car", None, true),
+        ]
+    );
+    let steer = model.parts[2].joint.as_ref().expect("joint");
+    assert_eq!((steer.axis, steer.at), (Vec3::Y, Vec3::X));
+    let targets: Vec<_> = model.animations[0]
+        .tracks
+        .iter()
+        .map(|t| t.target.as_str())
+        .collect();
+    assert_eq!(
+        targets,
+        ["wheel_steer_0", "wheel_steer_1", "wheel_0", "wheel_1"]
+    );
+
+    let fault = |track: Value| {
+        jointed(parts.clone(), clip(json!([track])))
+            .expect_err("must fail")
+            .to_string()
+    };
+    assert!(fault(json!({ "part": "wheel", "wave": { "swing": 1 } })).contains("steer, roll"));
+    let track = json!({ "part": "wheel", "joint": "lift", "wave": { "swing": 1 } });
+    assert!(fault(track).contains("steer, roll"));
+    let track = json!({ "part": "wheel", "joint": "steer", "wave": { "swing": 40 } });
+    assert!(fault(track).contains("limits"));
+
+    let unnamed = json!([{ "type": "revolute", "axis": "y" }]);
+    let error = jointed(json!([ball("a", json!({ "joint": unnamed }))]), json!([]));
+    assert!(error
+        .expect_err("must fail")
+        .to_string()
+        .contains("parts[0].joint[0]"));
+}
+
+#[test]
+fn parts_without_a_shape_carry_others() {
+    let joint = json!({ "type": "prismatic", "axis": "y" });
+    let lift = json!({ "name": "lift", "joint": joint });
+    let clip = json!([{ "name": "go", "duration": 1, "tracks": [
+        { "part": "lift", "keys": [[0, 0], [1, 1]] }] }]);
+    let parts = json!([lift, ball("lid", json!({ "parent": "lift" }))]);
+    let model = jointed(parts, clip).expect("model");
+    assert!(model.parts[0].solid.is_none() && model.parts[1].solid.is_some());
+    let error = jointed(json!([lift]), json!([])).expect_err("must fail");
+    assert!(error.to_string().contains("shape"));
 }

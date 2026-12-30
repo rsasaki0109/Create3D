@@ -15,7 +15,9 @@ use c3d_scene_ops::{apply_operations, SceneOperation};
 use c3d_scene_schema::{
     MaterialBinding, MeshRef, Name, RobotJoint, RobotJointLimits, RobotJointType, Transform,
 };
-use c3d_solid::{build_recipe, BuiltPart, Joint, JointKind, PartReport, Recipe, TextureSource};
+use c3d_solid::{
+    build_recipe, BuiltPart, BuiltSolid, Joint, JointKind, PartReport, Recipe, TextureSource,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProjectError, ProjectResult};
@@ -153,24 +155,27 @@ impl Project {
             let is_new = entity.is_none();
 
             let pivot = pivot(part, &by_name);
-            let (mesh_id, material_id) = self.store_part(ids, &recipe.name, part, pivot, assets)?;
-            let refs = (mesh_id, material_id);
+            let refs = part
+                .solid
+                .as_ref()
+                .map(|solid| self.store_part(ids, &recipe.name, part, solid, pivot, assets))
+                .transpose()?;
             if is_new {
                 let parent = parent_id(part);
-                operations.push(create(entity_id, Some(parent), &part.name, Some(refs)));
+                operations.push(create(entity_id, Some(parent), &part.name, refs));
             } else {
                 if let Some(mut snapshot) = loose.remove(&entity_id) {
                     snapshot.parent = Some(parent_id(part));
                     operations.push(restore(snapshot));
                 }
-                if assets.is_none() {
-                    changes.push(SceneOperation::SetMeshRef {
+                if assets != refs {
+                    changes.push(SceneOperation::RestoreMeshRef {
                         entity_id,
-                        mesh_ref: MeshRef::new(mesh_id),
+                        mesh_ref: refs.map(|(mesh, _)| MeshRef::new(mesh)),
                     });
-                    changes.push(SceneOperation::SetMaterialBinding {
+                    changes.push(SceneOperation::RestoreMaterialBinding {
                         entity_id,
-                        material_binding: MaterialBinding::new(material_id),
+                        material_binding: refs.map(|(_, material)| MaterialBinding::new(material)),
                     });
                 }
             }
@@ -259,10 +264,12 @@ impl Project {
         self.store_model_clips(&recipe.name, clips)?;
         let reports = built
             .iter()
-            .map(|part| ModelPartReport {
-                name: part.name.clone(),
-                entity_id: ids_by_name[&part.name],
-                report: part.report.clone(),
+            .filter_map(|part| {
+                Some(ModelPartReport {
+                    name: part.name.clone(),
+                    entity_id: ids_by_name[&part.name],
+                    report: part.solid.as_ref()?.report.clone(),
+                })
             })
             .collect();
         let parts = ids_by_name;
@@ -422,11 +429,12 @@ impl Project {
         ids: &mut UlidGenerator,
         model: &str,
         part: &BuiltPart,
+        solid: &BuiltSolid,
         pivot: Vec3,
         existing: Option<(AssetId, AssetId)>,
     ) -> ProjectResult<(AssetId, AssetId)> {
         let surface = &part.surface;
-        let mut mesh = part.mesh.clone();
+        let mut mesh = solid.mesh.clone();
         for position in &mut mesh.positions {
             *position = (Vec3::from(*position) - pivot).to_array();
         }
@@ -682,6 +690,50 @@ mod tests {
             "name": "beam", "parameters": { "width": width }, "parts": parts
         }))
         .expect("recipe")
+    }
+
+    #[test]
+    fn a_part_can_turn_while_it_rises() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        let lid = |joint: serde_json::Value| {
+            Recipe::from_value(json!({ "name": "jar", "resolution": 16, "parts": [
+                { "name": "lid", "joint": joint,
+                  "shape": { "op": "box", "size": [1, 1, 1], "at": [2, 0, 0] } }] }))
+            .expect("recipe")
+        };
+        let turn = json!({ "name": "turn", "type": "revolute", "axis": "y", "at": [1, 0, 0] });
+        let first = project
+            .build_model(&mut ids, &lid(turn.clone()))
+            .expect("build");
+        let part = first.parts[0].entity_id;
+        // The second joint puts an invisible part between the lid and the model.
+        let rise = json!({ "name": "rise", "type": "prismatic", "axis": "y" });
+        let mut recipe = lid(json!([rise, turn]));
+        recipe.animations = vec![json!({ "name": "open", "duration": 1, "tracks": [
+            { "part": "lid", "joint": "rise", "keys": [[0, 0], [1, 0.5]] },
+            { "part": "lid", "joint": "turn", "keys": [[0, 0], [1, 90]] }] })];
+        let report = project.build_model(&mut ids, &recipe).expect("rebuild");
+        assert_eq!(
+            report.parts.len(),
+            1,
+            "only parts with a shape are measured"
+        );
+        assert_eq!(report.parts[0].entity_id, part);
+        let clip = project.animation("jar.open").expect("clip");
+        let scene = project.posed_scene(&clip, 1.0).expect("pose");
+        let center = world_matrix(&scene, part).transform_point3(Vec3::X);
+        assert!(
+            center.distance(Vec3::new(1.0, 0.5, -1.0)) < 1e-5,
+            "{center}"
+        );
+        // Back to one joint, and the invisible part is gone.
+        project
+            .build_model(&mut ids, &lid(json!({ "type": "revolute", "axis": "y" })))
+            .expect("build");
+        assert_eq!(project.scene().entity_count(), 2);
+        assert!(project.scene().contains(part));
     }
 
     #[test]

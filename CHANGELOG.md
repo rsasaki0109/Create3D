@@ -14,6 +14,8 @@ AI agents can model without Blender.
 - **Tubes** — the `tube` shape follows a smooth curve through a few points, with a radius that may change along it, for handles, spouts, and pipes
 - **Curved outlines** — points of `revolve` and `extrude` outlines can be rounded corners or lie on a smooth curve, so that a pot takes 7 points instead of 100. Outlines that cross themselves are refused, with the place
 - **Blends stay local** — `smooth` changes only the surroundings of where shapes cross. It used to thin floors and raise faces that merely had another surface close behind them
+- **Several motions of one part** — `joint` takes a list, so that a lid turns while it rises and a wheel steers and rolls. Parts without a `shape` are invisible and carry others
+- Gaps measured during an animation take about a third of the time, and `check_motion` on scenes with many parts about half
 - **Fix** — slanted sharp edges and round rims were cut short by up to half a grid cell in places, which looked ragged
 - **Fix** — small chamfers were partly shaded like the faces beside them, and flat faces next to rounded edges had faint streaks
 - **`c3d-render-cpu`** — multi-view PNG previews without a GPU

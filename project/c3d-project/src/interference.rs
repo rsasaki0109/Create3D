@@ -11,6 +11,7 @@ use c3d_solid::MeshField;
 use serde::Serialize;
 
 use crate::animation::moving_joint;
+use crate::cloud::{Cloud, Search};
 use crate::error::{ProjectError, ProjectResult};
 use crate::model::world_matrix;
 use crate::solid_source::append;
@@ -135,7 +136,9 @@ pub(crate) struct Body {
     pub(crate) name: String,
     rest: DMat4,
     pub(crate) field: MeshField,
-    pub(crate) points: Vec<DVec3>,
+    pub(crate) points: Cloud,
+    /// Distance between neighboring points, about.
+    pub(crate) spacing: f64,
 }
 
 /// Deepest new penetration of a pair at one moment.
@@ -322,7 +325,8 @@ impl Project {
                     entity: *entity,
                     name: name.clone(),
                     rest: world.as_dmat4(),
-                    points: field.surface_points(POINTS),
+                    points: Cloud::new(field.surface_points(POINTS)),
+                    spacing: (field.report().area / POINTS as f64).sqrt(),
                     field,
                 })
                 .ok_or_else(|| name.clone())
@@ -447,22 +451,26 @@ pub(crate) fn motions(bodies: &[Body], scene: &SceneDoc) -> Vec<DMat4> {
     bodies.iter().map(motion).collect()
 }
 
+/// Looks for the point that is deepest inside, or closest to a solid.
+struct Deepest(f64);
+
+impl Search for Deepest {
+    fn wants(&self, _: f64, most: f64) -> bool {
+        most > self.0
+    }
+
+    fn visit(&mut self, _: DVec3, _: DVec3, depth: f64) {
+        self.0 = self.0.max(depth);
+    }
+}
+
 /// Gap between two bodies, 0 if they touch or overlap.
 fn distance(a: &Body, b: &Body, move_a: DMat4, move_b: DMat4) -> f64 {
-    let one_way = |a: &Body, b: &Body, a_in_b: DMat4| {
-        let points = a.points.iter().map(|p| a_in_b.transform_point3(*p));
-        points
-            .map(|p| {
-                if b.field.contains(p) {
-                    0.0
-                } else {
-                    b.field.unsigned(p)
-                }
-            })
-            .fold(f64::INFINITY, f64::min)
-    };
     let a_in_b = move_b.inverse() * move_a;
-    one_way(a, b, a_in_b).min(one_way(b, a, a_in_b.inverse()))
+    let mut deepest = Deepest(f64::NEG_INFINITY);
+    a.points.search(&b.field, a_in_b, &mut deepest);
+    b.points.search(&a.field, a_in_b.inverse(), &mut deepest);
+    (-deepest.0).max(0.0)
 }
 
 /// Hits of every pair at every pose. Pairs that never collide are left out.
@@ -493,44 +501,70 @@ fn hit(a: &Body, b: &Body, move_a: DMat4, move_b: DMat4, tolerance: f64) -> Hit 
     if a_in_b.abs_diff_eq(DMat4::IDENTITY, 1e-5) {
         return Hit::default();
     }
-    // Deepest points in places new to `a`, as seen from `b`, and new to `b`, as seen from `a`.
-    let mut new = [Hit::default(); 2];
-    let mut enter = |mover: &Body, other: &Body, relative: DMat4, world: DMat4, own: usize| {
-        enter(mover, other, relative, tolerance, |p, depth, spot| {
-            if depth <= new[0].depth.min(new[1].depth) {
-                return;
-            }
-            let at = world.transform_point3(spot);
-            for (side, body, place) in [(own, mover, spot), (1 - own, other, p)] {
-                if depth > new[side].depth && !body.field.contains(place) {
-                    let depth = depth.min(body.field.unsigned(place));
-                    if depth > new[side].depth {
-                        new[side] = Hit { depth, at };
-                    }
-                }
-            }
-        });
+    let mut enter = Enter {
+        bodies: [a, b],
+        world: move_b,
+        tolerance,
+        new: [Hit::default(); 2],
     };
-    enter(a, b, a_in_b, move_b, 0);
-    enter(b, a, a_in_b.inverse(), move_a, 1);
+    if may_meet(a, b, a_in_b) {
+        a.points.search(&b.field, a_in_b, &mut enter);
+    }
+    enter.bodies = [b, a];
+    enter.world = move_a;
+    enter.new.swap(0, 1);
+    let b_in_a = a_in_b.inverse();
+    if may_meet(b, a, b_in_a) {
+        b.points.search(&a.field, b_in_a, &mut enter);
+    }
     // A pin turning in its hole gets nowhere new, though the part around it does as
     // seen from the pin. So parts only collide if both get somewhere new.
-    if new[0].depth < new[1].depth {
-        new[0]
+    let [one, other] = enter.new;
+    if one.depth < other.depth {
+        one
     } else {
-        new[1]
+        other
     }
 }
 
-/// Visit surface points of `mover`, moved relative to `other`, that are inside `other`.
-/// Passes the point at rest, its depth, and where it is now, relative to `other`.
-fn enter(
-    mover: &Body,
-    other: &Body,
-    relative: DMat4,
+/// Looks for the deepest points of a mover inside another body, in places new to each.
+struct Enter<'a> {
+    /// The mover, and the body it may enter.
+    bodies: [&'a Body; 2],
+    /// Motion of the body it may enter.
+    world: DMat4,
     tolerance: f64,
-    mut visit: impl FnMut(DVec3, f64, DVec3),
-) {
+    /// Deepest points in places new to each of `bodies`, as seen from the other.
+    new: [Hit; 2],
+}
+
+impl Search for Enter<'_> {
+    fn wants(&self, _: f64, most: f64) -> bool {
+        most > self.tolerance.max(self.new[0].depth.min(self.new[1].depth))
+    }
+
+    fn visit(&mut self, point: DVec3, spot: DVec3, depth: f64) {
+        if !self.wants(depth, depth) {
+            return;
+        }
+        let at = self.world.transform_point3(spot);
+        for (new, (body, place)) in self
+            .new
+            .iter_mut()
+            .zip(self.bodies.into_iter().zip([spot, point]))
+        {
+            if depth > new.depth && !body.field.contains(place) {
+                let depth = depth.min(body.field.unsigned(place));
+                if depth > new.depth {
+                    *new = Hit { depth, at };
+                }
+            }
+        }
+    }
+}
+
+/// Whether the box around `mover`, moved relative to `other`, meets the box around that.
+fn may_meet(mover: &Body, other: &Body, relative: DMat4) -> bool {
     let (low, high) = other.field.bounds();
     let (from, to) = mover.field.bounds();
     let corners = (0..8).map(|i| {
@@ -540,28 +574,16 @@ fn enter(
     let (near, far) = corners.fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(lo, hi), p| {
         (lo.min(p), hi.max(p))
     });
-    if near.cmpgt(high).any() || far.cmplt(low).any() {
-        return;
-    }
-    for point in &mover.points {
-        let spot = relative.transform_point3(*point);
-        // Nothing can be deeper than its distance to the box around `other`.
-        if (spot - low).min(high - spot).min_element() > tolerance {
-            let depth = other.field.depth(spot);
-            if depth > tolerance {
-                visit(*point, depth, spot);
-            }
-        }
-    }
+    !(near.cmpgt(high).any() || far.cmplt(low).any())
 }
 
 fn overlaps(bodies: &[Body], pairs: &[(usize, usize)], tolerance: f64) -> Vec<Overlap> {
     let depths = parallel_map(pairs, |&(a, b)| {
-        let one_way = |a: &Body, b: &Body| {
-            let depths = a.points.iter().map(|p| b.field.depth(*p));
-            depths.fold(0.0, f64::max)
-        };
-        one_way(&bodies[a], &bodies[b]).max(one_way(&bodies[b], &bodies[a]))
+        let mut deepest = Deepest(tolerance);
+        for (a, b) in [(&bodies[a], &bodies[b]), (&bodies[b], &bodies[a])] {
+            a.points.search(&b.field, DMat4::IDENTITY, &mut deepest);
+        }
+        deepest.0
     });
     let mut overlaps: Vec<_> = pairs
         .iter()

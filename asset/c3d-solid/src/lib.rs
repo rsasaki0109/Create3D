@@ -65,6 +65,13 @@ pub struct BuiltPart {
     pub parent: Option<String>,
     /// How the part moves against its parent.
     pub joint: Option<Joint>,
+    /// None for an invisible part that only carries others.
+    pub solid: Option<BuiltSolid>,
+}
+
+/// Mesh of a part.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuiltSolid {
     /// Render mesh with vertices split along creases, and UVs if textured.
     pub mesh: MeshAssetData,
     /// Measurements of the solid.
@@ -109,7 +116,19 @@ pub fn build_recipe(recipe: &Recipe, meshes: &MeshSource<'_>) -> Result<BuiltMod
 }
 
 fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
-    let solid = mesher::polygonize(&part.shape, part.resolution)
+    let solid = part.shape.as_ref();
+    let solid = solid.map(|shape| build_solid(part, shape)).transpose()?;
+    Ok(BuiltPart {
+        name: part.name.clone(),
+        surface: part.surface.clone(),
+        parent: part.parent.clone(),
+        joint: part.joint.clone(),
+        solid,
+    })
+}
+
+fn build_solid(part: &Part, shape: &Shape) -> Result<BuiltSolid, SolidError> {
+    let solid = mesher::polygonize(shape, part.resolution)
         .map_err(|message| SolidError::new(&part.path, message))?;
     let cell_size = solid.cell_size;
     let indexed = decimate::decimate(solid.mesh, cell_size * 0.2);
@@ -120,12 +139,12 @@ fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
         corners.sum::<Vec3>() / 3.0
     });
     let points: Vec<Vec3> = centers.chain(indexed.positions.iter().copied()).collect();
-    let max_deviation = parallel_map(&points, |p| part.shape.distance(*p).abs())
+    let max_deviation = parallel_map(&points, |p| shape.distance(*p).abs())
         .into_iter()
         .fold(0.0, f64::max);
 
     let mut warnings = Vec::new();
-    let smallest = part.shape.smallest_feature();
+    let smallest = shape.smallest_feature();
     if smallest < cell_size * 2.0 {
         warnings.push(format!(
             "smallest feature is {smallest:.6} m but the grid cell is {cell_size:.6} m; \
@@ -142,18 +161,12 @@ fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
     }
     // Compare the other way round too: imported detail finer than the grid is
     // missing from the result, which `max_deviation` cannot see.
-    let kept: Vec<Vec3> = part
-        .shape
+    let kept: Vec<Vec3> = shape
         .mesh_points(4000)
         .into_iter()
-        .filter(|p| part.shape.distance(*p).abs() < cell_size * 1e-3)
+        .filter(|p| shape.distance(*p).abs() < cell_size * 1e-3)
         .collect();
-    let mesh = shading::render_mesh(
-        &indexed,
-        &part.shape,
-        cell_size,
-        part.surface.texture.as_ref(),
-    );
+    let mesh = shading::render_mesh(&indexed, shape, cell_size, part.surface.texture.as_ref());
     if report.watertight && !analyze_mesh(&mesh).watertight {
         warnings.push(
             "the solid touches itself along an edge or at a point, which slicers and physics \
@@ -173,11 +186,7 @@ fn build_part(part: &Part) -> Result<BuiltPart, SolidError> {
              `resolution` (max {MAX_RESOLUTION}) or cut the mesh into several parts."
         ));
     }
-    Ok(BuiltPart {
-        name: part.name.clone(),
-        surface: part.surface.clone(),
-        parent: part.parent.clone(),
-        joint: part.joint.clone(),
+    Ok(BuiltSolid {
         mesh,
         report: PartReport {
             mesh: report,

@@ -46,18 +46,24 @@ pub struct Part {
     pub surface: Surface,
     /// Grid cells along the longest axis.
     pub resolution: u32,
-    /// Solid to mesh, in model coordinates with every joint at 0.
-    pub shape: Shape,
+    /// Solid to mesh, in model coordinates with every joint at 0. A part without one is
+    /// invisible and only carries others.
+    pub shape: Option<Shape>,
     /// Part that carries this one.
     pub parent: Option<String>,
     /// How the part moves against its parent.
     pub joint: Option<Joint>,
     /// Name before `repeat` numbered it, and the number.
     copy: Option<(String, usize)>,
+    /// Names of the joints, if given, and the parts that got them.
+    joints: Vec<(String, String)>,
     pub(crate) path: String,
 }
 
 /// Single-axis joint between a part and its parent.
+///
+/// A part with several joints becomes a chain: an invisible part carries each joint but
+/// the last.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Joint {
     /// Turning or sliding.
@@ -93,6 +99,7 @@ impl JointKind {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawJoint {
+    name: Option<String>,
     #[serde(rename = "type")]
     kind: JointKind,
     #[serde(default)]
@@ -161,7 +168,7 @@ struct RawPart {
     texture: Option<Value>,
     #[serde(default)]
     resolution: Option<u32>,
-    shape: Value,
+    shape: Option<Value>,
     parent: Option<String>,
     joint: Option<Value>,
 }
@@ -261,17 +268,11 @@ impl Recipe {
                     .texture
                     .map(|value| parse_texture(value, &format!("{path}.texture")))
                     .transpose()?;
-                if parts.len() == MAX_PARTS {
-                    return Err(SolidError::new(
-                        path,
-                        format!("over {MAX_PARTS} parts after `repeat`"),
-                    ));
-                }
-                let joint = raw
-                    .joint
-                    .map(|value| parse_joint(value, &format!("{path}.joint")))
+                let shape = raw
+                    .shape
+                    .map(|shape| Shape::parse(shape, &format!("{path}.shape"), meshes))
                     .transpose()?;
-                parts.push(Part {
+                let mut part = Part {
                     name: raw.name,
                     surface: Surface {
                         color,
@@ -281,13 +282,51 @@ impl Recipe {
                         texture,
                     },
                     resolution,
-                    shape: Shape::parse(raw.shape, &format!("{path}.shape"), meshes)?,
+                    shape,
                     parent: raw.parent,
-                    joint,
+                    joint: None,
                     copy: copy.map(|i| (base, i)),
+                    joints: Vec::new(),
                     path,
-                });
+                };
+                match raw.joint {
+                    Some(Value::Array(joints)) => {
+                        for carrier in chain(&mut part, joints)? {
+                            if !names.insert(carrier.name.clone()) {
+                                return Err(SolidError::new(
+                                    carrier.path,
+                                    format!(
+                                        "this joint needs an invisible part `{}`, but there is \
+                                         a part with that name; rename one",
+                                        carrier.name
+                                    ),
+                                ));
+                            }
+                            parts.push(carrier);
+                        }
+                    }
+                    Some(joint) => {
+                        let (name, joint) = parse_joint(joint, &format!("{}.joint", part.path))?;
+                        part.joint = Some(joint);
+                        part.joints
+                            .extend(name.map(|name| (name, part.name.clone())));
+                    }
+                    None => {}
+                }
+                parts.push(part);
+                if parts.len() > MAX_PARTS {
+                    return Err(SolidError::new(
+                        &parts[MAX_PARTS].path,
+                        format!("over {MAX_PARTS} parts after `repeat` and lists of joints"),
+                    ));
+                }
             }
+        }
+        if parts.iter().all(|part| part.shape.is_none()) {
+            return Err(SolidError::new(
+                "parts",
+                "at least one part needs a `shape`",
+            ));
         }
         resolve_parents(&mut parts)?;
         Ok(parts)
@@ -325,6 +364,9 @@ impl Recipe {
                 let Some(Value::String(name)) = name else {
                     return Err(fail("needs `part`, the name of a part".into()));
                 };
+                let wanted = value
+                    .as_object_mut()
+                    .and_then(|track| track.remove("joint"));
                 let numbered = || parts.iter().enumerate();
                 let mut targets: Vec<(usize, &Part)> =
                     numbered().filter(|(_, p)| p.name == name).collect();
@@ -335,6 +377,17 @@ impl Recipe {
                 }
                 if targets.is_empty() {
                     return Err(fail(format!("there is no part `{name}`")));
+                }
+                let moves = value.get("held").is_none() && value.get("reach").is_none();
+                if moves {
+                    for (index, part) in &mut targets {
+                        *index = part
+                            .moved_by(wanted.as_ref(), parts, *index)
+                            .map_err(fail)?;
+                        *part = &parts[*index];
+                    }
+                } else if wanted.is_some() {
+                    return Err(fail("`joint` only goes with `keys` or `wave`".into()));
                 }
                 let held = value.as_object_mut().and_then(|track| track.remove("held"));
                 if let Some(held) = held {
@@ -468,6 +521,94 @@ impl Recipe {
         }
         Ok(clips)
     }
+}
+
+impl Part {
+    /// The part that gets a track for this one: itself, or the one with the wanted joint.
+    fn moved_by(
+        &self,
+        wanted: Option<&Value>,
+        parts: &[Part],
+        index: usize,
+    ) -> Result<usize, String> {
+        let names: Vec<_> = self.joints.iter().map(|(name, _)| name.as_str()).collect();
+        let names = names.join(", ");
+        match wanted {
+            None if self.joints.len() <= 1 => Ok(index),
+            None => Err(format!(
+                "part `{}` has several joints; add `joint` with one of: {names}",
+                self.name
+            )),
+            Some(_) if self.joints.is_empty() => Err(format!(
+                "part `{}` has no named joints; leave out `joint`",
+                self.name
+            )),
+            Some(wanted) => {
+                let found = self
+                    .joints
+                    .iter()
+                    .find(|(name, _)| wanted.as_str() == Some(name));
+                found
+                    .and_then(|(_, part)| parts.iter().position(|p| p.name == *part))
+                    .ok_or_else(|| {
+                        format!(
+                            "part `{}` has no joint {wanted}; its joints: {names}",
+                            self.name
+                        )
+                    })
+            }
+        }
+    }
+}
+
+/// Give a part several joints, and return the invisible parts that carry it by them.
+fn chain(part: &mut Part, joints: Vec<Value>) -> Result<Vec<Part>, SolidError> {
+    let list = format!("{}.joint", part.path);
+    if joints.is_empty() {
+        return Err(SolidError::new(list, "must not be an empty list"));
+    }
+    let mut carriers: Vec<Part> = Vec::new();
+    let last = joints.len() - 1;
+    for (index, value) in joints.into_iter().enumerate() {
+        let path = format!("{list}[{index}]");
+        let (name, joint) = parse_joint(value, &path)?;
+        let name = name
+            .filter(|name| valid_name(name) && part.joints.iter().all(|(other, _)| other != name))
+            .ok_or_else(|| {
+                SolidError::new(
+                    &path,
+                    "each joint in a list needs its own `name` of letters, digits, `-` or `_`, \
+                     for animations to use",
+                )
+            })?;
+        let joint = Some(joint);
+        if index == last {
+            part.joint = joint;
+            part.joints.push((name, part.name.clone()));
+            break;
+        }
+        // As for all copies, the number comes last.
+        let copy = part
+            .copy
+            .as_ref()
+            .map(|(base, i)| (format!("{base}_{name}"), *i));
+        let carrier = Part {
+            name: match &copy {
+                Some((base, i)) => format!("{base}_{i}"),
+                None => format!("{}_{name}", part.name),
+            },
+            shape: None,
+            joint,
+            copy,
+            joints: Vec::new(),
+            path,
+            ..part.clone()
+        };
+        part.parent = Some(carrier.name.clone());
+        part.joints.push((name, carrier.name.clone()));
+        carriers.push(carrier);
+    }
+    Ok(carriers)
 }
 
 fn held_reach(name: &str) -> String {
@@ -619,7 +760,7 @@ fn resolve_parents(parts: &mut [Part]) -> Result<(), SolidError> {
     Ok(())
 }
 
-fn parse_joint(value: Value, path: &str) -> Result<Joint, SolidError> {
+fn parse_joint(value: Value, path: &str) -> Result<(Option<String>, Joint), SolidError> {
     let fail = |message: &str| SolidError::new(path, message);
     let raw: RawJoint = serde_json::from_value(value).map_err(|err| fail(&err.to_string()))?;
     let axis = match &raw.axis {
@@ -643,12 +784,13 @@ fn parse_joint(value: Value, path: &str) -> Result<Joint, SolidError> {
             "`limits` are [low, high] around 0, the pose the part is modeled in",
         ));
     }
-    Ok(Joint {
+    let joint = Joint {
         kind: raw.kind,
         at: Vec3::from(raw.at),
         axis,
         limits: raw.limits.map(|l| l.map(|v| v * raw.kind.unit())),
-    })
+    };
+    Ok((raw.name, joint))
 }
 
 fn parse_texture(value: Value, path: &str) -> Result<Texture, SolidError> {
