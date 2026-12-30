@@ -447,11 +447,16 @@ impl GlbBuilder {
             pbr["baseColorTexture"] = json!({ "index": texture_index });
         }
         let material_index = self.materials.len();
-        self.materials.push(json!({
+        let mut entry = json!({
             "name": format!("material-{material_index}"),
             "pbrMetallicRoughness": pbr,
             "emissiveFactor": resolved.emissive.map(|v| v.clamp(0.0, 1.0))
-        }));
+        });
+        if color[3] < 1.0 {
+            // Otherwise the opacity would be ignored.
+            entry["alphaMode"] = json!("BLEND");
+        }
+        self.materials.push(entry);
         Ok(material_index)
     }
 
@@ -813,7 +818,7 @@ mod tests {
         };
         let material = MaterialAssetData {
             version: 1,
-            base_color: [0.2, 0.4, 0.8, 1.0],
+            base_color: [0.2, 0.4, 0.8, 0.25],
             base_color_texture: Some(texture_id),
             metallic: 0.25,
             roughness: 0.5,
@@ -877,6 +882,7 @@ mod tests {
             0.5
         );
         assert_eq!(gltf["materials"][0]["emissiveFactor"][1], 1.0);
+        assert_eq!(gltf["materials"][0]["alphaMode"], "BLEND");
     }
 
     #[test]

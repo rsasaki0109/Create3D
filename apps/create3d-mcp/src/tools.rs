@@ -745,11 +745,12 @@ fn check_motion(args: CheckArgs) -> ToolResult {
     report.collisions.truncate(LISTED);
     let mut value = serde_json::to_value(&report).map_err(|err| err.to_string())?;
     round(&mut value);
+    let deep = format!("{:.2} mm", report.tolerance * 1000.0);
     let mut content = vec![text(match total {
         0 if !report.overlaps_at_rest.is_empty() => {
-            "Motion adds no collisions, but see the overlaps at rest.".to_string()
+            format!("Motion adds no collisions deeper than {deep}, but see the overlaps at rest.")
         }
-        0 => "No collisions.".to_string(),
+        0 => format!("No collisions deeper than {deep}. Set `tolerance` for finer fits."),
         _ if total > LISTED => format!("{total} colliding pairs; the {LISTED} deepest are listed."),
         _ => format!("{total} colliding pairs, deepest first."),
     })];

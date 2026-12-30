@@ -98,7 +98,11 @@ pub fn import_gltf_bytes(bytes: &[u8]) -> ImportResult<GltfImportResult> {
     let mut materials = Vec::new();
     for (index, material) in document.materials().enumerate() {
         let pbr = material.pbr_metallic_roughness();
-        let base_color = pbr.base_color_factor();
+        let mut base_color = pbr.base_color_factor();
+        if material.alpha_mode() != gltf::material::AlphaMode::Blend {
+            // The opacity counts for nothing, or only decides about holes in a texture.
+            base_color[3] = 1.0;
+        }
         let texture_index = pbr.base_color_texture().map(|info| info.texture().index());
         // Only the average of a metallic-roughness map is kept.
         let (rough, metal) = pbr.metallic_roughness_texture().map_or((1.0, 1.0), |info| {
@@ -305,7 +309,9 @@ mod tests {
             r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,1]}}],
             "nodes":[{{"mesh":0,"translation":[1,0,0]}},{{"mesh":1}}],
             "meshes":[{{"primitives":[{},{}]}},{{"primitives":[{}]}}],
-            "materials":[{{"pbrMetallicRoughness":{{"metallicFactor":0.5,"roughnessFactor":0.25}}}},{{}},{{}}],
+            "materials":[{{"pbrMetallicRoughness":{{"metallicFactor":0.5,"roughnessFactor":0.25}}}},
+            {{"pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,0.25]}}}},
+            {{"pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,0.25]}},"alphaMode":"BLEND"}}],
             "buffers":[{{"byteLength":48}}],
             "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":12}}],
             "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
@@ -341,5 +347,8 @@ mod tests {
         assert_eq!(import.meshes[2].material_index, Some(2));
         assert_eq!(import.materials[0].data.metallic, 0.5);
         assert_eq!(import.materials[0].data.roughness, 0.25);
+        // Opacity only counts if the material says so.
+        assert_eq!(import.materials[1].data.base_color[3], 1.0);
+        assert_eq!(import.materials[2].data.base_color[3], 0.25);
     }
 }

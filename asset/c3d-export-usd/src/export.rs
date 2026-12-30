@@ -363,6 +363,12 @@ fn format_material_block(
         "{deeper}float inputs:metallic = {}\n",
         fmt_f32(resolved.metallic)
     ));
+    if color[3] < 1.0 {
+        block.push_str(&format!(
+            "{deeper}float inputs:opacity = {}\n",
+            fmt_f32(color[3])
+        ));
+    }
     let [r, g, b] = resolved.emissive.map(fmt_f32);
     block.push_str(&format!(
         "{deeper}color3f inputs:emissiveColor = ({r}, {g}, {b})\n"
@@ -651,7 +657,7 @@ mod tests {
         };
         let material = MaterialAssetData {
             version: 1,
-            base_color: [1.0, 1.0, 1.0, 1.0],
+            base_color: [1.0, 1.0, 1.0, 0.25],
             base_color_texture: Some(texture_id),
             metallic: 0.25,
             roughness: 0.5,
@@ -703,6 +709,7 @@ mod tests {
         let contents = fs::read_to_string(&output).expect("read usda");
         assert!(contents.contains("UsdUVTexture"));
         assert!(contents.contains("primvars:st"));
+        assert!(contents.contains("inputs:opacity = 0.25"));
         assert!(temp.path().join("textured_textures").is_dir());
     }
 }

@@ -546,20 +546,22 @@ impl Solids<'_> {
     fn collide(&self, scenes: &[SceneDoc]) -> Vec<((usize, usize), Vec<Hit>)> {
         let motions: Vec<Vec<DMat4>> = parallel_map(scenes, |scene| motions(self.bodies, scene));
         // Bodies that go along with the same thing share their motion.
-        let mut kinds: Vec<([Option<EntityId>; 2], (usize, usize))> = Vec::new();
+        let mut kinds: Vec<[Option<EntityId>; 2]> = Vec::new();
+        let mut examples: Vec<(usize, usize)> = Vec::new();
         let kind_of: Vec<usize> = self
             .pairs
             .iter()
             .map(|&(a, b)| {
                 let frames = [self.frames[a], self.frames[b]];
-                let known = kinds.iter().position(|(other, _)| *other == frames);
+                let known = kinds.iter().position(|other| *other == frames);
                 known.unwrap_or_else(|| {
-                    kinds.push((frames, (a, b)));
+                    kinds.push(frames);
+                    examples.push((a, b));
                     kinds.len() - 1
                 })
             })
             .collect();
-        let first: Vec<Vec<usize>> = parallel_map(&kinds, |(_, (a, b))| {
+        let first: Vec<Vec<usize>> = parallel_map(&examples, |(a, b)| {
             let relative: Vec<DMat4> = motions
                 .iter()
                 .map(|motion| motion[*b].inverse() * motion[*a])

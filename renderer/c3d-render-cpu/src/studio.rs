@@ -22,6 +22,8 @@ const MAX_BOUNCES: usize = 5;
 /// Brightest light accepted from one bounced path. Rare, extreme paths would
 /// otherwise leave bright specks.
 const MAX_INDIRECT: f32 = 6.0;
+/// Most transparent surfaces one behind the other. Further ones let nothing through.
+const MAX_LAYERS: usize = 24;
 const FLOOR_COLOR: Vec3 = Vec3::splat(0.6);
 
 /// Numbers stored per pixel on a [`Film`].
@@ -165,7 +167,7 @@ struct Reflected {
 impl Material {
     fn new(surface: &Surface, base: Vec3, normal: Vec3, to_eye: Vec3) -> Self {
         let mirror = Vec3::splat(0.04).lerp(base, surface.metallic);
-        let matte = base * (1.0 - surface.metallic);
+        let matte = base * (1.0 - surface.metallic) * surface.opacity;
         let roughness = surface.roughness.clamp(0.04, 1.0);
         let shine = luminance(fresnel(mirror, normal.dot(to_eye).max(0.0)));
         let glossy = if surface.metallic >= 1.0 {
@@ -255,6 +257,22 @@ struct Spot<'a> {
     normal: Vec3,
     base: Vec3,
     surface: &'a Surface,
+    /// Share of the light from behind that passes, 0 for solid things.
+    clear: f32,
+}
+
+impl Spot<'_> {
+    /// Color of the matte layer.
+    fn matte(&self) -> Vec3 {
+        self.base * (1.0 - self.surface.metallic) * self.surface.opacity
+    }
+}
+
+/// Something a path stopped at.
+struct Stop<'a> {
+    spot: Spot<'a>,
+    /// Makes up for the paths that went through instead.
+    weight: f32,
 }
 
 /// A scene ready to be photographed.
@@ -266,6 +284,8 @@ pub struct Stage {
     /// Height of the floor, if there is one.
     floor: Option<f32>,
     floor_surface: Surface,
+    /// Whether anything is transparent.
+    glass: bool,
     size: u32,
     /// Distance that counts as touching.
     skin: f32,
@@ -452,6 +472,7 @@ impl Stage {
         let floor = (floor && camera.eye.y > framing.lowest && camera.forward.y < 0.05)
             .then_some(framing.lowest - skin);
         Self {
+            glass: triangles.iter().any(|t| t.surface.opacity < 1.0),
             triangles,
             bvh: Bvh::new(&corners),
             studio: Studio::new(-camera.forward),
@@ -558,6 +579,7 @@ impl Stage {
                     normal: Vec3::Y,
                     base: FLOOR_COLOR,
                     surface: &self.floor_surface,
+                    clear: 0.0,
                 };
                 return Some((distance, spot));
             }
@@ -569,7 +591,8 @@ impl Stage {
         let [a, b, c] = triangle.points;
         let mut face = (b - a).cross(c - a).normalize_or(Vec3::Y);
         let mut normal = blend(triangle.normals).normalize_or(face);
-        if face.dot(ray.direction) > 0.0 {
+        let back = face.dot(ray.direction) > 0.0;
+        if back {
             face = -face;
         }
         if normal.dot(face) < 0.0 {
@@ -587,19 +610,72 @@ impl Stage {
             let uv: Vec2 = a * weights[0] + b * weights[1] + c * weights[2];
             base *= texture.sample(uv, 0.0);
         }
+        // Glass counts where light enters it and not again where it leaves.
+        let clear = if surface.opacity >= 1.0 {
+            0.0
+        } else if back {
+            1.0
+        } else {
+            let mirror = Vec3::splat(0.04).lerp(base, surface.metallic);
+            let shine = luminance(fresnel(mirror, normal.dot(toward)));
+            (1.0 - surface.opacity) * (1.0 - shine)
+        };
         let spot = Spot {
             point: blend(triangle.points),
             face,
             normal,
             base,
             surface,
+            clear,
         };
         Some((hit.distance, spot))
     }
 
-    fn blocked(&self, ray: Ray) -> bool {
+    /// The same ray from just behind a spot.
+    fn past(&self, spot: &Spot<'_>, ray: Ray) -> Ray {
+        Ray {
+            origin: spot.point + ray.direction * self.skin,
+            direction: ray.direction,
+        }
+    }
+
+    /// What a path runs into. Transparent things stop as many paths as light.
+    fn stop(&self, mut ray: Ray, sampler: &mut Sampler) -> Option<Stop<'_>> {
+        for _ in 0..MAX_LAYERS {
+            let (_, spot) = self.find(ray)?;
+            if spot.clear == 0.0 {
+                return Some(Stop { spot, weight: 1.0 });
+            }
+            if spot.clear < 1.0 && sampler.pair()[0] >= spot.clear {
+                let weight = 1.0 / (1.0 - spot.clear);
+                return Some(Stop { spot, weight });
+            }
+            ray = self.past(&spot, ray);
+        }
+        self.find(ray).map(|(_, spot)| Stop { spot, weight: 1.0 })
+    }
+
+    /// Share of the light that comes through from far away.
+    fn open(&self, mut ray: Ray) -> f32 {
         // Whatever goes down ends at the floor.
-        (self.floor.is_some() && ray.direction.y < 0.0) || self.bvh.blocked(ray, f32::INFINITY)
+        if self.floor.is_some() && ray.direction.y < 0.0 {
+            return 0.0;
+        }
+        if !self.glass {
+            return f32::from(u8::from(!self.bvh.blocked(ray, f32::INFINITY)));
+        }
+        let mut share = 1.0;
+        for _ in 0..MAX_LAYERS {
+            let Some((_, spot)) = self.find(ray) else {
+                return share;
+            };
+            share *= spot.clear;
+            if share == 0.0 {
+                break;
+            }
+            ray = self.past(&spot, ray);
+        }
+        0.0
     }
 
     /// Follow one path of light backwards from the camera.
@@ -613,6 +689,9 @@ impl Stage {
         let Some((distance, spot)) = self.find(ray) else {
             return;
         };
+        if spot.clear > 0.0 {
+            return self.take_through(y, ray, (distance, spot), sampler, sum);
+        }
         sum.depth += distance;
         sum.normal += spot.normal;
         if std::ptr::eq(spot.surface, &self.floor_surface) {
@@ -630,7 +709,80 @@ impl Stage {
         sum.tint += tint;
         sum.glow += Vec3::from(spot.surface.emissive);
         sum.object += 1.0;
-        sum.base += spot.base * (1.0 - spot.surface.metallic);
+        sum.base += spot.matte();
+        sum.matte += matte;
+        sum.matte_squared += luminance(matte).powi(2);
+        sum.glossy += glossy;
+        sum.glossy_squared += luminance(glossy).powi(2);
+    }
+
+    /// [`Stage::take`] where the first thing is transparent. Every layer is lit, so that
+    /// there is no noise from choosing one.
+    fn take_through(
+        &self,
+        row: u32,
+        ray: Ray,
+        first: (f32, Spot<'_>),
+        mut sampler: Sampler,
+        sum: &mut Exposure,
+    ) {
+        let back = background(row as f32 / self.size as f32);
+        let back = Vec3::from(back.to_array().map(srgb_to_linear));
+        let (mut base, mut matte, mut glossy) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+        let (mut depth, mut normal) = (0.0, Vec3::ZERO);
+        // Share of the light from the next layer that reaches the camera.
+        let mut share = 1.0;
+        let mut travelled = 0.0;
+        let mut next = Some(first);
+        let mut last = None;
+        for layer in 0..=MAX_LAYERS {
+            let Some((distance, spot)) = next else {
+                break;
+            };
+            travelled += distance;
+            let clear = if layer == MAX_LAYERS { 0.0 } else { spot.clear };
+            if clear < 1.0 {
+                let own = share * (1.0 - clear);
+                depth += travelled * own;
+                normal += spot.normal * own;
+                last = Some((travelled, spot.normal));
+                if std::ptr::eq(spot.surface, &self.floor_surface) {
+                    let shade = self.floor_shade(&spot, &mut sampler).max(Vec3::ZERO);
+                    base += untone(back) * share;
+                    matte += untone(back * shade) * share;
+                } else {
+                    let light = self.light_at(&spot, -ray.direction, &mut sampler, 0);
+                    base += spot.matte() * share;
+                    matte += spot.matte() * light.0 * share;
+                    glossy += light.1 * share;
+                    sum.glow += Vec3::from(spot.surface.emissive) * share;
+                }
+            }
+            share *= clear;
+            if share < 1e-3 {
+                share = 0.0;
+                break;
+            }
+            next = self.find(self.past(&spot, ray));
+        }
+        if share > 0.0 {
+            base += untone(back) * share;
+            matte += untone(back) * share;
+            let Some((distance, facing)) = last else {
+                // Only backs, which cannot be seen, in front of nothing.
+                return;
+            };
+            depth += distance * share;
+            normal += facing * share;
+        }
+        // As for solid things, colors are kept apart from light.
+        let base = base.max(Vec3::splat(0.01));
+        let matte = matte / base;
+        sum.depth += depth;
+        sum.normal += normal;
+        sum.object += 1.0;
+        sum.tint += Vec3::ONE;
+        sum.base += base;
         sum.matte += matte;
         sum.matte_squared += luminance(matte).powi(2);
         sum.glossy += glossy;
@@ -660,7 +812,7 @@ impl Stage {
             origin: spot.point + spot.face * self.skin,
             direction,
         };
-        let Some((_, hit)) = self.find(ray) else {
+        let Some(hit) = self.stop(ray, sampler) else {
             return Vec3::ONE;
         };
         let missing = self.studio.radiance(direction) - self.arriving(&hit, -direction, sampler, 1);
@@ -668,11 +820,12 @@ impl Stage {
         (Vec3::ONE - missing * weight / self.studio.floor_light).max(Vec3::splat(-4.0))
     }
 
-    /// Light a spot sends out.
-    fn arriving(&self, spot: &Spot<'_>, to_eye: Vec3, sampler: &mut Sampler, depth: usize) -> Vec3 {
+    /// Light sent out from where a path stopped.
+    fn arriving(&self, stop: &Stop<'_>, to_eye: Vec3, sampler: &mut Sampler, depth: usize) -> Vec3 {
+        let Stop { spot, weight } = stop;
         let (matte, glossy) = self.light_at(spot, to_eye, sampler, depth);
-        let matte = spot.base * (1.0 - spot.surface.metallic) * matte;
-        (matte + glossy + Vec3::from(spot.surface.emissive)).min(Vec3::splat(MAX_INDIRECT))
+        let light = spot.matte() * matte + glossy + Vec3::from(spot.surface.emissive);
+        (light * *weight).min(Vec3::splat(MAX_INDIRECT))
     }
 
     /// Light reflected toward the eye by the matte layer, without its color, and by
@@ -693,9 +846,14 @@ impl Stage {
         if direction.dot(spot.face) > 0.0 {
             let (reflected, density) = material.evaluate(to_eye, direction);
             let lamp = self.studio.density(direction);
-            if density > 0.0 && !self.blocked(Ray { origin, direction }) {
+            let open = if density > 0.0 {
+                self.open(Ray { origin, direction })
+            } else {
+                0.0
+            };
+            if open > 0.0 {
                 // Both strategies can find this light; share the credit.
-                let light = self.studio.radiance(direction) / (lamp + density);
+                let light = self.studio.radiance(direction) * open / (lamp + density);
                 matte += light * reflected.matte;
                 glossy += light * reflected.glossy;
             }
@@ -707,15 +865,13 @@ impl Stage {
         if direction.dot(spot.face) > 0.0 {
             let (reflected, density) = material.evaluate(to_eye, direction);
             if density > 0.0 {
-                let light = match self.find(Ray { origin, direction }) {
+                let light = match self.stop(Ray { origin, direction }, sampler) {
                     None => {
                         let lamp = self.studio.density(direction);
                         self.studio.radiance(direction) / (lamp + density)
                     }
                     Some(_) if depth + 1 >= MAX_BOUNCES => Vec3::ZERO,
-                    Some((_, next)) => {
-                        self.arriving(&next, -direction, sampler, depth + 1) / density
-                    }
+                    Some(next) => self.arriving(&next, -direction, sampler, depth + 1) / density,
                 };
                 matte += light * reflected.matte;
                 glossy += light * reflected.glossy;
@@ -733,6 +889,18 @@ fn tone(light: Vec3) -> Vec3 {
             v
         } else {
             1.0 - (1.0 - bend) * (-(v - bend) / (1.0 - bend)).exp()
+        }
+    }))
+}
+
+/// The light that [`tone`] turns into a color.
+fn untone(color: Vec3) -> Vec3 {
+    let bend = 0.7;
+    Vec3::from(color.to_array().map(|v| {
+        if v <= bend {
+            v
+        } else {
+            bend - (1.0 - bend) * (1.0 - (v - bend) / (1.0 - bend)).max(1e-3).ln()
         }
     }))
 }
@@ -806,6 +974,73 @@ mod tests {
                 "metallic {metallic} roughness {roughness}: {mean}"
             );
         }
+    }
+
+    fn glass(color: [f32; 3], opacity: f32) -> Surface {
+        Surface {
+            color,
+            opacity,
+            roughness: 0.2,
+            ..Surface::default()
+        }
+    }
+
+    /// The same for a white ball inside white glass, seen through it.
+    #[test]
+    fn white_glass_neither_loses_nor_gains_light() {
+        let white = Surface {
+            color: [1.0; 3],
+            roughness: 1.0,
+            ..Surface::default()
+        };
+        for opacity in [0.0, 0.4] {
+            let scene = [
+                sphere(Vec3::ZERO, 1.0, glass([1.0; 3], opacity)),
+                sphere(Vec3::ZERO, 0.8, white.clone()),
+            ];
+            let mut stage = stage(&scene, false, 24);
+            let dark = |x: f32| Lamp {
+                direction: Vec3::new(x, 1.0, 0.0).normalize(),
+                outer: 0.9,
+                inner: 0.95,
+                radiance: Vec3::ZERO,
+                chance: 1.0 / 3.0,
+            };
+            stage.studio = Studio::with([Vec3::ONE; 3], [dark(-2.0), dark(0.0), dark(2.0)]);
+            let light = stage.light(&stage.expose(0..256), false);
+            let middle: Vec<f32> = (8..16)
+                .flat_map(|y| (8..16).map(move |x| y * 24 + x))
+                .map(|i: usize| light[i][1])
+                .collect();
+            let mean = middle.iter().sum::<f32>() / middle.len() as f32;
+            assert!((0.94..=1.02).contains(&mean), "opacity {opacity}: {mean}");
+        }
+    }
+
+    #[test]
+    fn glass_shows_what_is_behind_and_hardly_darkens_the_floor() {
+        let size = 64;
+        let picture = |surface: Surface, floor: bool| {
+            let stage = stage(&[sphere(Vec3::ZERO, 1.0, surface)], floor, size);
+            let film = stage.expose(0..32);
+            let shades = film.develop();
+            let floor = shades.iter().filter(|p| p.floor > 0.99);
+            let darkest = floor.map(|p| p.shade.x).fold(1.0, f32::min);
+            (stage.develop(&film), darkest)
+        };
+        let middle = |image: &RgbImage| image.get_pixel(size / 2, size / 2).0.map(f32::from);
+        let back = background(0.5) * 255.0;
+        // Nothing but a weak reflection covers the background.
+        let clear = middle(&picture(glass([0.0; 3], 0.0), false).0);
+        assert!((clear[0] - back.x).abs() < 12.0, "{clear:?} {back}");
+        let red = middle(&picture(glass([0.8, 0.0, 0.0], 0.5), false).0);
+        assert!(red[0] > red[1] + 25.0 && red[1] > 60.0, "{red:?}");
+        let shadow = |opacity| picture(glass([0.5; 3], opacity), true).1;
+        let (light, half, dark) = (shadow(0.0), shadow(0.5), shadow(1.0));
+        assert!(
+            light > half + 0.1 && half > dark + 0.1,
+            "{light} {half} {dark}"
+        );
     }
 
     #[test]

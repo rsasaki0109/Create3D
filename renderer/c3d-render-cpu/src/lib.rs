@@ -490,7 +490,23 @@ fn render_draft(triangles: &[Triangle], camera: &Camera, framing: &Framing, size
         .map(|i| background((i / side) as f32 / side as f32))
         .collect();
 
-    for triangle in triangles {
+    let (solid, mut glass): (Vec<&Triangle>, Vec<&Triangle>) =
+        triangles.iter().partition(|t| t.surface.opacity >= 1.0);
+    // Glass is laid over the rest, the farthest first.
+    let away = |t: &Triangle| {
+        let middle = (t.points[0] + t.points[1] + t.points[2]) / 3.0;
+        (middle - camera.eye).dot(camera.forward)
+    };
+    glass.sort_by(|a, b| away(b).total_cmp(&away(a)));
+    // Depth of the closest glass, if it is in front of everything else.
+    let mut panes = if glass.is_empty() {
+        Vec::new()
+    } else {
+        vec![f32::INFINITY; depth.len()]
+    };
+
+    for triangle in solid.into_iter().chain(glass) {
+        let clear = triangle.surface.opacity < 1.0;
         // Anything reaching behind the near plane is too close to be drawn.
         let forward = |p: Vec3| -world_to_view.transform_point3(p).z;
         if triangle.points.iter().any(|p| forward(*p) < near) {
@@ -520,6 +536,9 @@ fn render_draft(triangles: &[Triangle], camera: &Camera, framing: &Framing, size
         // Screen y points down, so front faces have negative area. Back faces stay
         // visible in magenta: they reveal holes and inside-out meshes.
         let back = area > 0.0;
+        if clear && back {
+            continue;
+        }
         let low = screen[0].min(screen[1]).min(screen[2]);
         let high = screen[0].max(screen[1]).max(screen[2]);
         let range = |low: f32, high: f32| {
@@ -542,8 +561,7 @@ fn render_draft(triangles: &[Triangle], camera: &Camera, framing: &Framing, size
                 if z >= depth[slot] {
                     continue;
                 }
-                depth[slot] = z;
-                color[slot] = if back {
+                let shown = if back {
                     Vec3::new(0.85, 0.1, 0.65)
                 } else {
                     let weights: [f32; 3] = std::array::from_fn(|i| w[i] * inv_w[i]);
@@ -558,13 +576,25 @@ fn render_draft(triangles: &[Triangle], camera: &Camera, framing: &Framing, size
                         toward_camera.unwrap_or_else(|| (camera.eye - point).normalize_or(Vec3::Y));
                     let linear =
                         shade(&triangle.surface, normal, to_eye, uv, uv_per_pixel, &lights);
-                    Vec3::from(linear.to_array().map(linear_to_srgb))
+                    let shown = Vec3::from(linear.to_array().map(linear_to_srgb));
+                    if clear {
+                        // More at the rims, as reflections are strongest there, and
+                        // always enough to be seen.
+                        let rim = (1.0 - normal.dot(to_eye).clamp(0.0, 1.0)).powi(3) * 0.5;
+                        let cover = 1.0 - (1.0 - triangle.surface.opacity) * (1.0 - rim);
+                        panes[slot] = panes[slot].min(z);
+                        color[slot] = color[slot].lerp(shown, cover.max(0.15));
+                        continue;
+                    }
+                    shown
                 };
+                depth[slot] = z;
+                color[slot] = shown;
             }
         }
     }
     // Back to distance from the camera, so depth steps mean the same everywhere.
-    for d in depth.iter_mut().filter(|d| d.is_finite()) {
+    for d in depth.iter_mut().chain(&mut panes).filter(|d| d.is_finite()) {
         *d = if camera.parallel {
             near + *d * (far - near)
         } else {
@@ -572,6 +602,9 @@ fn render_draft(triangles: &[Triangle], camera: &Camera, framing: &Framing, size
         };
     }
     outline(&depth, &mut color, side, radius * 0.008);
+    if !panes.is_empty() {
+        outline(&panes, &mut color, side, radius * 0.008);
+    }
 
     RgbImage::from_fn(size, size, |x, y| {
         let mut sum = Vec3::ZERO;
@@ -787,5 +820,36 @@ mod tests {
             render_png(&[], &[view], 64, None, Look::Draft),
             Err(RenderError::Empty)
         );
+    }
+
+    #[test]
+    fn drafts_show_through_glass_from_the_front() {
+        let pane = |z: f32, flip: bool, opacity: f32| Instance {
+            transform: Mat4::from_translation(Vec3::Z * z),
+            surface: Arc::new(Surface {
+                color: [0.8, 0.0, 0.0],
+                opacity,
+                ..Surface::default()
+            }),
+            ..quad(flip)
+        };
+        let wall = center_pixel(&[quad(false)], "front");
+        // The wall is green, the glass red; the order in the scene does not matter.
+        for scene in [
+            [pane(0.5, false, 0.5), quad(false)],
+            [quad(false), pane(0.5, false, 0.5)],
+        ] {
+            let mixed = center_pixel(&scene, "front");
+            assert!(
+                mixed[0] > wall[0] + 40 && mixed[1] > 60,
+                "{mixed:?} {wall:?}"
+            );
+        }
+        // Backs of glass, and glass behind the wall, change nothing.
+        for hidden in [pane(0.5, true, 0.5), pane(-0.5, false, 0.5)] {
+            assert_eq!(center_pixel(&[quad(false), hidden], "front"), wall);
+        }
+        let clear = center_pixel(&[quad(false), pane(0.5, false, 0.0)], "front");
+        assert_ne!(clear, wall);
     }
 }

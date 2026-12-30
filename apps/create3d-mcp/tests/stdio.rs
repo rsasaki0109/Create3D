@@ -423,7 +423,8 @@ fn collisions_are_found_and_fixed() {
 
     client.call("model_build", gate(3.0)).expect("build");
     let clear = client.call("check_motion", check).expect("check");
-    assert_eq!(clear[0]["text"], "No collisions.");
+    let text = clear[0]["text"].as_str().expect("text");
+    assert!(text.starts_with("No collisions deeper than"), "{text}");
     assert_eq!(clear.as_array().expect("content").len(), 2);
 
     // Stuck in the wall from the start, and turning in place there.

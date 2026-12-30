@@ -123,7 +123,7 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
 
 - Curves are approximated on a grid; check `max_deviation`. Millimeter detail on a large part
   needs a higher `resolution` or its own part.
-- One surface look per part: color, metallic, roughness, emissive, and one base color texture.
+- One surface look per part: color with opacity, metallic, roughness, emissive, and one base color texture.
   Textures are projected from six sides; there is no hand-made UV layout and there are no normal maps.
 - No bevel-by-edge or sculpting.
 - Animation moves rigid parts by joints and grips. Let go in mid-air, things float; nothing falls or slips. No skinning or physics.
@@ -138,6 +138,8 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
   `max_detail_loss`. Holes are capped, and open sheets without thickness disappear.
 - Previews show meshes only, not point clouds or splats. Reflections come from a simple studio, not
   from the scene, and emissive parts do not light others.
+- Transparent parts let light through straight: no refraction, frosting, or colored shadows. The
+  desktop editor shows them solid.
 - The desktop editor shows textures as colors at vertices, so patterns look coarse there.
 - glTF import keeps the average of a metallic-roughness map and drops normal and emissive maps.
 - MCP edits have no undo; go back by building the earlier recipe.
