@@ -120,34 +120,7 @@ impl Project {
         let rest = self.rest_scene()?;
         let entities: Vec<_> = rest.entities().collect();
         let index_of = |id: EntityId| entities.iter().position(|entity| entity.id == id);
-        let links: Vec<Link> = entities
-            .iter()
-            .map(|entity| {
-                let world = crate::model::world_matrix(&rest, entity.id).as_dmat4();
-                let joint = moving_joint(self.scene(), entity.id).map(|joint| {
-                    // The joint's axis does not move when the joint does.
-                    let axis = DVec3::from(joint.axis).normalize_or_zero();
-                    let axis = world.transform_vector3(axis);
-                    let turns = joint.joint_type != RobotJointType::Prismatic;
-                    LinkJoint {
-                        turns,
-                        at: world.transform_point3(DVec3::ZERO),
-                        axis: if turns {
-                            axis.normalize_or_zero()
-                        } else {
-                            axis
-                        },
-                        limits: joint.limits.map(|l| [l.lower, l.upper]),
-                        position: joint.position,
-                    }
-                });
-                Link {
-                    name: self.label(entity.id),
-                    parent: entity.parent.and_then(index_of),
-                    joint,
-                }
-            })
-            .collect();
+        let links = self.links(&rest);
         let mut goals: Vec<Goal> = Vec::new();
         for (entity, reach) in reaches {
             let find = |id| index_of(id).ok_or_else(|| fail(format!("no entity {id}")));
@@ -182,7 +155,7 @@ impl Project {
                 })
             })
             .collect();
-        let solved = solve(&links, &known, &goals, duration).map_err(fail)?;
+        let solved = solve(&links, &known, &goals, &[], duration).map_err(fail)?;
         Ok(solved
             .into_iter()
             .map(|track| Track {
@@ -191,6 +164,40 @@ impl Project {
                 keys: track.keys,
             })
             .collect())
+    }
+
+    /// All entities in the order of the scene, as a skeleton with every joint at 0.
+    pub(crate) fn links(&self, rest: &SceneDoc) -> Vec<Link> {
+        let entities: Vec<_> = rest.entities().collect();
+        let index_of = |id: EntityId| entities.iter().position(|entity| entity.id == id);
+        entities
+            .iter()
+            .map(|entity| {
+                let world = crate::model::world_matrix(rest, entity.id).as_dmat4();
+                let joint = moving_joint(self.scene(), entity.id).map(|joint| {
+                    // The joint's axis does not move when the joint does.
+                    let axis = DVec3::from(joint.axis).normalize_or_zero();
+                    let axis = world.transform_vector3(axis);
+                    let turns = joint.joint_type != RobotJointType::Prismatic;
+                    LinkJoint {
+                        turns,
+                        at: world.transform_point3(DVec3::ZERO),
+                        axis: if turns {
+                            axis.normalize_or_zero()
+                        } else {
+                            axis
+                        },
+                        limits: joint.limits.map(|l| [l.lower, l.upper]),
+                        position: joint.position,
+                    }
+                });
+                Link {
+                    name: self.label(entity.id),
+                    parent: entity.parent.and_then(index_of),
+                    joint,
+                }
+            })
+            .collect()
     }
 
     /// Name for messages.

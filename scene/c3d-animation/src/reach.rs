@@ -8,6 +8,8 @@ use crate::{Interpolation, Track, MAX_DURATION};
 /// Accepted miss as a share of the chain's reach, and in radians for `aim`.
 const TOLERANCE: f64 = 2e-4;
 const AIM_TOLERANCE: f64 = 0.005;
+/// Tighter than for `reach`: a pin that comes out of its hole is easy to see.
+const PIN_TOLERANCE: f64 = 5e-5;
 const SAMPLES_PER_SECOND: f64 = 30.0;
 const MIN_SAMPLES: f64 = 24.0;
 /// Times between samples are halved up to this gap where joints turn fast.
@@ -15,6 +17,8 @@ const MIN_GAP: f64 = 1e-3;
 /// Largest turn of a joint between two samples; more within `MIN_GAP` is a jump.
 const MAX_TURN: f64 = PI / 4.0;
 const MAX_SAMPLES: usize = 40_000;
+/// Steps from the rest pose of a linkage to the start of a clip.
+const PRE_ROLL: u32 = 48;
 /// Pull towards the rest pose. It picks one pose among many that reach the
 /// goal, and is far too weak to move the point noticeably.
 const REST_PULL: f64 = 1e-3;
@@ -43,6 +47,19 @@ pub struct LinkJoint {
     pub limits: Option<[f64; 2]>,
     /// Value when no track moves the joint and no goal may.
     pub position: f64,
+}
+
+/// Two links that meet in a point beyond what carries them, closing a loop.
+///
+/// They stay together there, free to turn against each other in any way.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pin {
+    /// The pinned link, and the one it is pinned to.
+    pub links: [usize; 2],
+    /// The point where they meet, with every joint at 0.
+    pub at: DVec3,
+    /// Unit direction in which the point may slide, fixed to the second link.
+    pub slide: Option<DVec3>,
 }
 
 /// Where a point of a part should be over time, as an author writes it.
@@ -249,15 +266,18 @@ impl Goal {
 /// Find joint values that take every goal's point along its path.
 ///
 /// Joints with a track in `tracks` follow it; the others on the way from a
-/// goal's link up to its `from` are free. Goals that share joints are met together.
-/// Fails if a goal is out of reach or joints would have to jump.
+/// goal's link up to its `from` are free. So are those between two pinned links, if
+/// anything there moves. Goals and pins that share joints are met together.
+/// Fails if a goal is out of reach, a pin comes apart, or joints would have to jump.
 pub fn solve(
     links: &[Link],
     tracks: &[Track<usize>],
     goals: &[Goal],
+    pins: &[Pin],
     duration: f64,
 ) -> Result<Vec<Track<usize>>, String> {
-    let chain = Chain::new(links, tracks, goals, duration)?;
+    let chain = Chain::new(links, tracks, goals, pins, duration)?;
+    chain.check_rest()?;
     let mut times: Vec<f64> = {
         let count = (duration * SAMPLES_PER_SECOND).ceil().max(MIN_SAMPLES);
         (0..=count as usize)
@@ -274,49 +294,25 @@ pub fn solve(
         return Err("the clip has too many keys to solve".into());
     }
 
-    let mut frames: Vec<(f64, Vec<f64>)> = vec![(0.0, chain.first_pose()?)];
+    let mut frames: Frames = vec![(0.0, chain.first_pose()?)];
     for time in times.into_iter().skip(1) {
-        // Between two samples joints move evenly. Where that would take the point
-        // off its path, sample more finely.
-        let mut pending = vec![time];
-        while let Some(&next) = pending.last() {
-            let (before, pose) = frames.last().expect("frames");
-            let solved = chain.follow(next, pose)?;
-            let middle = (before + next) / 2.0;
-            let halfway: Vec<f64> = pose
-                .iter()
-                .zip(&solved)
-                .map(|(a, b)| (a + b) / 2.0)
-                .collect();
-            let turned = (0..pose.len())
-                .filter(|i| chain.joint(*i).turns)
-                .map(|i| (solved[i] - pose[i]).abs())
-                .fold(0.0, f64::max);
-            if turned <= MAX_TURN && chain.miss(&halfway, middle).0 <= 2.0 {
-                frames.push((next, solved));
-                pending.pop();
-            } else if next - before < MIN_GAP {
-                return Err(format!(
-                    "joints would have to jump at {next:.3} s. The path probably passes too close \
-                     to a joint's axis or a fully stretched pose; move it away from there"
-                ));
-            } else {
-                pending.push(middle);
-            }
-            if frames.len() > MAX_SAMPLES {
-                return Err("the motion is too fast to solve".into());
-            }
-        }
+        chain.advance(&mut frames, time)?;
     }
-    // Close loops exactly.
+    // Close loops exactly, also after whole turns.
     let first = frames[0].1.clone();
     let last = &mut frames.last_mut().expect("frames").1;
-    if first
+    let closed: Vec<f64> = (0..first.len())
+        .map(|i| {
+            let turns = ((last[i] - first[i]) / TAU).round() * TAU;
+            first[i] + if chain.joint(i).turns { turns } else { 0.0 }
+        })
+        .collect();
+    if closed
         .iter()
         .zip(last.iter())
         .all(|(a, b)| (a - b).abs() < 1e-3)
     {
-        *last = first;
+        *last = closed;
     }
     let tracks = chain.free.iter().enumerate().map(|(i, link)| Track {
         target: *link,
@@ -326,10 +322,45 @@ pub fn solve(
     Ok(tracks.collect())
 }
 
+/// Poses of a linkage while one joint moves away from 0 and pins make others follow.
+///
+/// `values` start at 0. Each pose lists links and the values of their joints. The list ends
+/// early where the linkage locks.
+pub fn drive(links: &[Link], pins: &[Pin], link: usize, values: &[f64]) -> Vec<Vec<(usize, f64)>> {
+    let track = [Track {
+        target: link,
+        interpolation: Interpolation::Linear,
+        keys: values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| [i as f64, *value])
+            .collect(),
+    }];
+    let mut poses = Vec::new();
+    let Ok(chain) = Chain::new(links, &track, &[], pins, values.len() as f64) else {
+        return poses;
+    };
+    let mut frames: Frames = vec![(0.0, vec![0.0; chain.free.len()])];
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 && chain.advance(&mut frames, i as f64).is_err() {
+            break;
+        }
+        let pose = &frames.last().expect("frames").1;
+        let others = chain.free.iter().copied().zip(pose.iter().copied());
+        poses.push(std::iter::once((link, *value)).chain(others).collect());
+    }
+    poses
+}
+
+/// Times and the values of all free joints then.
+type Frames = Vec<(f64, Vec<f64>)>;
+
 struct Chain<'a> {
     links: &'a [Link],
     tracks: &'a [Track<usize>],
     goals: &'a [Goal],
+    /// The pins of loops in which something moves.
+    pins: Vec<&'a Pin>,
     duration: f64,
     /// Links to place, carriers first.
     order: Vec<usize>,
@@ -337,6 +368,12 @@ struct Chain<'a> {
     free: Vec<usize>,
     /// For each goal, which free joints move it.
     moves: Vec<Vec<bool>>,
+    /// For each pin, 1 for free joints that move the first link, -1 for the second, and 0
+    /// for those that move neither or both.
+    turns: Vec<Vec<f64>>,
+    /// Free joints that other joints leave no choice. They go on as they moved before
+    /// where a linkage could fold either way; the others are drawn to rest.
+    driven: Vec<bool>,
     /// Typical distance from joints to points; errors are measured against it.
     scale: f64,
 }
@@ -346,6 +383,8 @@ struct Placed {
     /// Goal points, then errors relative to the tolerances.
     points: Vec<DVec3>,
     aims: Vec<DVec3>,
+    /// The points of the first pinned links, and how far they are off.
+    pins: Vec<(DVec3, DVec3)>,
 }
 
 impl<'a> Chain<'a> {
@@ -353,6 +392,7 @@ impl<'a> Chain<'a> {
         links: &'a [Link],
         tracks: &'a [Track<usize>],
         goals: &'a [Goal],
+        pins: &'a [Pin],
         duration: f64,
     ) -> Result<Self, String> {
         let mut order: Vec<usize> = Vec::new();
@@ -360,15 +400,7 @@ impl<'a> Chain<'a> {
         let mut chains = Vec::new();
         for goal in goals {
             let name = &links[goal.link].name;
-            let mut carriers = Vec::new();
-            let mut next = Some(goal.link);
-            while let Some(link) = next {
-                if carriers.len() > links.len() {
-                    return Err(format!("`{name}` carries itself"));
-                }
-                carriers.push(link);
-                next = links[link].parent;
-            }
+            let carriers = carriers(links, goal.link)?;
             let end = match goal.from {
                 None => carriers.len(),
                 Some(from) => {
@@ -402,31 +434,210 @@ impl<'a> Chain<'a> {
             }
             chains.push(carriers);
         }
+        let reaching = free.len();
+
+        // A loop moves if any joint in it does, and then all of its joints without a track
+        // are free, which may move further loops.
+        let mut waiting = Vec::new();
+        for pin in pins {
+            let [a, b] = pin.links;
+            waiting.push((pin, carriers(links, a)?, carriers(links, b)?));
+        }
+        let mut loops = Vec::new();
+        let mut leading = Vec::new();
+        while let Some(index) = waiting.iter().position(|(_, a, b)| {
+            between(links, a, b)
+                .any(|link| free.contains(&link) || tracks.iter().any(|t| t.target == link))
+        }) {
+            let (pin, a, b) = waiting.swap_remove(index);
+            for link in between(links, &a, &b) {
+                if tracks.iter().any(|t| t.target == link) {
+                    leading.push(link);
+                } else if !free.contains(&link) {
+                    free.push(link);
+                }
+            }
+            for link in a.iter().rev().chain(b.iter().rev()) {
+                if !order.contains(link) {
+                    order.push(*link);
+                }
+            }
+            loops.push((pin, a, b));
+        }
         let moves = chains
             .iter()
-            .map(|chain| free.iter().map(|link| chain.contains(link)).collect())
+            .map(|chain: &Vec<usize>| free.iter().map(|link| chain.contains(link)).collect())
             .collect();
-        let scale = goals
+        let turns = loops
             .iter()
-            .flat_map(|goal| {
+            .map(|(_, a, b)| {
+                let side = |link: &usize| f64::from(u8::from(a.contains(link)));
+                let other = |link: &usize| f64::from(u8::from(b.contains(link)));
+                free.iter().map(|link| side(link) - other(link)).collect()
+            })
+            .collect();
+        let pins: Vec<&Pin> = loops.iter().map(|(pin, ..)| *pin).collect();
+        let points = goals.iter().map(|goal| goal.point);
+        let scale = points
+            .chain(pins.iter().map(|pin| pin.at))
+            .flat_map(|point| {
                 free.iter()
+                    .chain(&leading)
                     .filter_map(|link| links[*link].joint.as_ref())
                     .filter(|joint| joint.turns)
-                    .map(|joint| joint.at.distance(goal.point))
+                    .map(move |joint| joint.at.distance(point))
             })
             .fold(0.0, f64::max);
         // Chains of sliding joints only have no size of their own.
         let scale = if scale > 1e-6 { scale } else { 1.0 };
-        Ok(Self {
+        let count = free.len();
+        let mut chain = Self {
             links,
             tracks,
             goals,
+            pins,
             duration,
             order,
             free,
             moves,
+            turns,
+            driven: vec![false; count],
             scale,
+        };
+        if chain.determined(reaching) {
+            chain.driven[reaching..].fill(true);
+        }
+        Ok(chain)
+    }
+
+    /// Whether the pins leave no choice for the joints from `first` on, given the others.
+    fn determined(&self, first: usize) -> bool {
+        // A single pose may happen to be a stretched one.
+        (1..4).any(|guess| {
+            let pose: Vec<f64> = (0..self.free.len())
+                .map(|i| {
+                    let golden = (guess as f64 * 0.618_034 + i as f64 * 0.414_214).fract();
+                    (golden - 0.5) * 0.4 / self.weight(i)
+                })
+                .collect();
+            self.stiff(&pose, first)
         })
+    }
+
+    /// Whether the joints from `first` on cannot give way in a pose while the others rest.
+    fn stiff(&self, pose: &[f64], first: usize) -> bool {
+        let n = pose.len();
+        let (mut matrix, mut gradient) = (vec![0.0; n * n], vec![0.0; n]);
+        self.cost(pose, pose, 0.0, 0.0, Some((&mut matrix, &mut gradient)));
+        for i in first..n {
+            if matrix[i * n + i] < 1e-6 * self.weight(i).powi(2) {
+                return false;
+            }
+            for row in i + 1..n {
+                let factor = matrix[row * n + i] / matrix[i * n + i];
+                for column in i..n {
+                    matrix[row * n + column] -= factor * matrix[i * n + column];
+                }
+            }
+        }
+        true
+    }
+
+    /// Refuse linkages that could go either way from the start.
+    fn check_rest(&self) -> Result<(), String> {
+        let Some(first) = self.driven.iter().position(|driven| *driven) else {
+            return Ok(());
+        };
+        if self.stiff(&vec![0.0; self.free.len()], first) {
+            return Ok(());
+        }
+        let pins: Vec<String> = self
+            .pins
+            .iter()
+            .map(|pin| {
+                let [a, b] = pin.links.map(|link| &self.links[link].name);
+                format!("`{a}` to `{b}`")
+            })
+            .collect();
+        Err(format!(
+            "in the modeled pose, the linkage pinned from {} is stretched out flat or at a dead \
+             center, from where it could fold either way. Model it turned a little further, or \
+             give the track to another joint of it, such as the crank instead of the piston",
+            pins.join(" and ")
+        ))
+    }
+
+    /// Value of a tracked joint. From time -1 to 0 it goes from rest to where it starts.
+    fn tracked(&self, track: &Track<usize>, time: f64) -> f64 {
+        if time < 0.0 {
+            track.sample(0.0, self.duration) * (1.0 + time)
+        } else {
+            track.sample(time, self.duration)
+        }
+    }
+
+    /// Where a goal's point should be. Before time 0 it comes from its rest position.
+    fn wanted(&self, goal: &Goal, time: f64) -> DVec3 {
+        let position = goal.position(time.max(0.0), self.duration);
+        goal.point.lerp(position, (1.0 + time).min(1.0))
+    }
+
+    /// Where a goal's aim should point, as in [`Self::wanted`].
+    fn toward(axis: DVec3, toward: DVec3, time: f64) -> DVec3 {
+        let between = axis.lerp(toward, (1.0 + time).min(1.0));
+        between.try_normalize().unwrap_or(toward)
+    }
+
+    /// Add frames up to `time`.
+    fn advance(&self, frames: &mut Frames, time: f64) -> Result<(), String> {
+        // Between two samples joints move evenly. Where that would take the point
+        // off its path, sample more finely.
+        let mut pending = vec![time];
+        while let Some(&next) = pending.last() {
+            let (before, pose) = frames.last().expect("frames");
+            let ahead: Vec<f64> = match frames.len().checked_sub(2).map(|i| &frames[i]) {
+                Some((earlier, last)) => {
+                    let share = (next - before) / (before - earlier);
+                    let on = |i: usize| pose[i] + (pose[i] - last[i]) * share;
+                    (0..pose.len())
+                        .map(|i| if self.driven[i] { on(i) } else { pose[i] })
+                        .collect()
+                }
+                None => pose.clone(),
+            };
+            let solved = self.follow(next, pose, &ahead)?;
+            let middle = (before + next) / 2.0;
+            let halfway: Vec<f64> = pose
+                .iter()
+                .zip(&solved)
+                .map(|(a, b)| (a + b) / 2.0)
+                .collect();
+            let turned = (0..pose.len())
+                .filter(|i| self.joint(*i).turns)
+                .map(|i| (solved[i] - pose[i]).abs())
+                .fold(0.0, f64::max);
+            if turned <= MAX_TURN && self.miss(&halfway, middle).0 <= 2.0 {
+                frames.push((next, solved));
+                pending.pop();
+            } else if next - before < MIN_GAP {
+                let time = next.max(0.0);
+                let why = if self.pins.is_empty() {
+                    "The path probably passes too close to a joint's axis or a fully stretched \
+                     pose; move it away from there"
+                } else {
+                    "The linkage probably passes a stretched pose, from where it could fold \
+                     either way; change its lengths, or give a track to a joint that keeps \
+                     turning"
+                };
+                return Err(format!("joints would have to jump at {time:.3} s. {why}"));
+            } else {
+                pending.push(middle);
+            }
+            if frames.len() > MAX_SAMPLES {
+                return Err("the motion is too fast to solve".into());
+            }
+        }
+        Ok(())
     }
 
     fn joint(&self, index: usize) -> &LinkJoint {
@@ -460,7 +671,7 @@ impl<'a> Chain<'a> {
                     let value = if let Some(i) = self.free.iter().position(|f| *f == link) {
                         pose[i]
                     } else if let Some(track) = self.tracks.iter().find(|t| t.target == link) {
-                        track.sample(time, self.duration)
+                        self.tracked(track, time)
                     } else {
                         joint.position
                     };
@@ -484,37 +695,73 @@ impl<'a> Chain<'a> {
                 poses[g.link].transform_vector3(axis).normalize()
             })
         });
+        let pins = self.pins.iter().map(|pin| {
+            let [a, b] = pin.links.map(|link| poses[link]);
+            let point = a.transform_point3(pin.at);
+            let off = point - b.transform_point3(pin.at);
+            let along = pin.slide.map_or(DVec3::ZERO, |slide| {
+                let slide = b.transform_vector3(slide);
+                slide * slide.dot(off)
+            });
+            (point, off - along)
+        });
         Placed {
             points: points.collect(),
             aims: aims.collect(),
+            pins: pins.collect(),
             poses,
         }
     }
 
-    /// Largest miss as a multiple of the tolerance, and the goal that misses.
+    /// Largest miss as a multiple of the tolerance, and the goal that misses, or the pin
+    /// if the number is beyond the goals.
     fn miss(&self, pose: &[f64], time: f64) -> (f64, usize) {
         let placed = self.place(pose, time);
         let mut worst = (0.0, 0);
         for (i, goal) in self.goals.iter().enumerate() {
-            let target = goal.position(time, self.duration);
+            let target = self.wanted(goal, time);
             let mut miss = placed.points[i].distance(target) / (self.scale * TOLERANCE);
-            if let Some((_, toward)) = goal.aim {
+            if let Some((axis, toward)) = goal.aim {
+                let toward = Self::toward(axis, toward, time);
                 miss = miss.max(placed.aims[i].distance(toward) / AIM_TOLERANCE);
             }
             if miss > worst.0 {
                 worst = (miss, i);
             }
         }
+        for (i, (_, off)) in placed.pins.iter().enumerate() {
+            let miss = off.length() / (self.scale * PIN_TOLERANCE);
+            if miss > worst.0 {
+                worst = (miss, self.goals.len() + i);
+            }
+        }
         worst
     }
 
     /// Pose at the start: the closest to rest among those that several guesses lead to.
+    ///
+    /// Linkages could be put together in several ways. Theirs is the way they are at rest,
+    /// so they are moved from there to the start.
     fn first_pose(&self) -> Result<Vec<f64>, String> {
+        if !self.pins.is_empty() {
+            let mut frames: Frames = vec![(-1.0, vec![0.0; self.free.len()])];
+            let mut moved = true;
+            for i in 1..=PRE_ROLL {
+                let time = f64::from(i) / f64::from(PRE_ROLL) - 1.0;
+                moved &= self.advance(&mut frames, time).is_ok();
+                if !moved {
+                    break;
+                }
+            }
+            if moved {
+                return Ok(frames.pop().expect("frames").1);
+            }
+        }
         self.search(0.0, None)
     }
 
-    fn follow(&self, time: f64, pose: &[f64]) -> Result<Vec<f64>, String> {
-        let solved = self.settle(pose.to_vec(), time, &[REST_PULL]);
+    fn follow(&self, time: f64, pose: &[f64], ahead: &[f64]) -> Result<Vec<f64>, String> {
+        let solved = self.settle(ahead.to_vec(), time, &[REST_PULL]);
         if self.miss(&solved, time).0 <= 1.0 {
             return Ok(solved);
         }
@@ -566,20 +813,42 @@ impl<'a> Chain<'a> {
 
     fn explain(&self, pose: &[f64], time: f64) -> String {
         let (_, index) = self.miss(pose, time);
-        let goal = &self.goals[index];
         let placed = self.place(pose, time);
-        let target = goal.position(time, self.duration);
+        let Some(goal) = self.goals.get(index) else {
+            let index = index - self.goals.len();
+            let [a, b] = self.pins[index].links.map(|link| &self.links[link].name);
+            let gap = placed.pins[index].1.length();
+            let moves: Vec<bool> = self.turns[index].iter().map(|side| *side != 0.0).collect();
+            let why = if moves.contains(&true) {
+                self.stuck(pose, &moves)
+            } else {
+                ". Every joint between them has a track of its own; remove one, so that it can \
+                 follow"
+                    .into()
+            };
+            return format!(
+                "`{a}` cannot stay pinned to `{b}` at {time:.3} s; they come apart by at least \
+                 {gap:.4} m{why}"
+            );
+        };
+        let target = self.wanted(goal, time);
         let gap = placed.points[index].distance(target);
         let mut message = format!(
             "`{}` cannot reach [{:.4}, {:.4}, {:.4}] at {time:.3} s; it gets within {gap:.4} m",
             self.links[goal.link].name, target.x, target.y, target.z
         );
-        if let Some((_, toward)) = goal.aim {
+        if let Some((axis, toward)) = goal.aim {
+            let toward = Self::toward(axis, toward, time);
             let off = placed.aims[index].angle_between(toward).to_degrees();
             message += &format!(" and {off:.1} degrees of its `aim`");
         }
+        message + &self.stuck(pose, &self.moves[index])
+    }
+
+    /// Names those of some joints that are at their limits.
+    fn stuck(&self, pose: &[f64], moves: &[bool]) -> String {
         let stuck: Vec<String> = (0..pose.len())
-            .filter(|i| self.moves[index][*i])
+            .filter(|i| moves[*i])
             .filter(|i| {
                 let [low, high] = self.limits(*i);
                 let slack = 1e-4 / self.weight(*i);
@@ -591,16 +860,20 @@ impl<'a> Chain<'a> {
                 format!("`{name}` ({:.4})", pose[i] * unit)
             })
             .collect();
-        if !stuck.is_empty() {
-            message += &format!(". Joints at their limits: {}", stuck.join(", "));
+        if stuck.is_empty() {
+            String::new()
+        } else {
+            format!(". Joints at their limits: {}", stuck.join(", "))
         }
-        message
     }
 
     /// Squared error, and its derivatives as normal equations if wanted.
+    ///
+    /// Driven joints are pulled towards `ahead`.
     fn cost(
         &self,
         pose: &[f64],
+        ahead: &[f64],
         time: f64,
         pull: f64,
         mut normal: Option<(&mut [f64], &mut [f64])>,
@@ -641,7 +914,7 @@ impl<'a> Chain<'a> {
                     .collect()
             };
             let point = placed.points[g];
-            let error = (point - goal.position(time, self.duration)) / self.scale;
+            let error = (point - self.wanted(goal, time)) / self.scale;
             add(
                 error,
                 &slopes(
@@ -649,10 +922,32 @@ impl<'a> Chain<'a> {
                     1.0 / self.scale,
                 ),
             );
-            if let Some((_, toward)) = goal.aim {
+            if let Some((axis, toward)) = goal.aim {
+                let toward = Self::toward(axis, toward, time);
                 let aim = placed.aims[g];
                 add(aim - toward, &slopes(&|axis, _| axis.cross(aim), 0.0));
             }
+        }
+        for (pin, (turns, (point, off))) in
+            self.pins.iter().zip(self.turns.iter().zip(&placed.pins))
+        {
+            let slide = pin
+                .slide
+                .map(|slide| placed.poses[pin.links[1]].transform_vector3(slide));
+            let slopes: Vec<DVec3> = (0..n)
+                .map(|i| {
+                    // As seen from the second link, its joints move the point the other way.
+                    let (axis, at) = axes[i];
+                    let slope = if self.joint(i).turns {
+                        axis.cross(*point - at)
+                    } else {
+                        axis
+                    };
+                    let along = slide.map_or(DVec3::ZERO, |slide| slide * slide.dot(slope));
+                    (slope - along) * turns[i] / self.scale
+                })
+                .collect();
+            add(*off / self.scale, &slopes);
         }
         for i in 0..n {
             let weight = pull * self.weight(i);
@@ -662,12 +957,14 @@ impl<'a> Chain<'a> {
             } else {
                 0.0
             };
-            let turns = if self.joint(i).limits.is_some() {
+            let toward = if self.driven[i] {
+                ahead[i]
+            } else if self.joint(i).limits.is_some() {
                 0.0
             } else {
                 turns
             };
-            let away = (pose[i] - turns) * weight;
+            let away = (pose[i] - toward) * weight;
             cost += away * away;
             if let Some((matrix, gradient)) = &mut normal {
                 gradient[i] += away * weight;
@@ -680,6 +977,7 @@ impl<'a> Chain<'a> {
     /// Levenberg-Marquardt within the joint limits.
     fn settle(&self, mut pose: Vec<f64>, time: f64, pulls: &[f64]) -> Vec<f64> {
         let n = pose.len();
+        let ahead = pose.clone();
         for (i, value) in pose.iter_mut().enumerate() {
             let [low, high] = self.limits(i);
             *value = value.clamp(low, high);
@@ -688,7 +986,13 @@ impl<'a> Chain<'a> {
             let mut damping = 1e-6;
             for _ in 0..80 {
                 let (mut matrix, mut gradient) = (vec![0.0; n * n], vec![0.0; n]);
-                let cost = self.cost(&pose, time, pull, Some((&mut matrix, &mut gradient)));
+                let cost = self.cost(
+                    &pose,
+                    &ahead,
+                    time,
+                    pull,
+                    Some((&mut matrix, &mut gradient)),
+                );
                 // Joints pressed against a limit stay there.
                 let held: Vec<bool> = (0..n)
                     .map(|i| {
@@ -707,7 +1011,7 @@ impl<'a> Chain<'a> {
                             (pose[i] - step[i].clamp(-most, most)).clamp(low, high)
                         })
                         .collect();
-                    if self.cost(&next, time, pull, None) < cost {
+                    if self.cost(&next, &ahead, time, pull, None) < cost {
                         moved = (0..n)
                             .map(|i| ((next[i] - pose[i]) * self.weight(i)).abs())
                             .fold(0.0, f64::max);
@@ -724,6 +1028,33 @@ impl<'a> Chain<'a> {
         }
         pose
     }
+}
+
+/// A link and everything that carries it, up to the root.
+fn carriers(links: &[Link], link: usize) -> Result<Vec<usize>, String> {
+    let mut carriers = Vec::new();
+    let mut next = Some(link);
+    while let Some(link) = next {
+        if carriers.len() > links.len() {
+            return Err(format!("`{}` carries itself", links[link].name));
+        }
+        carriers.push(link);
+        next = links[link].parent;
+    }
+    Ok(carriers)
+}
+
+/// Links with a joint that carry only one of two links.
+fn between<'a>(
+    links: &'a [Link],
+    a: &'a [usize],
+    b: &'a [usize],
+) -> impl Iterator<Item = usize> + 'a {
+    let one = a.iter().filter(|link| !b.contains(link));
+    let other = b.iter().filter(|link| !a.contains(link));
+    one.chain(other)
+        .copied()
+        .filter(|link| links[*link].joint.is_some())
 }
 
 /// Solve `(matrix + damping) * step = gradient`, with no step for held joints.
@@ -834,7 +1165,7 @@ mod tests {
     fn a_straight_leg_bends_the_allowed_way() {
         let path = json!({ "keys": [[0, [0, -1.9, 0]], [1, [0, -1.2, 0.5]], [2, [0, -1.9, 0]]] });
         let goal = goal(2, [0.0, -2.0, 0.0], path, 2.0);
-        let tracks = solve(&leg(), &[], std::slice::from_ref(&goal), 2.0).expect("solve");
+        let tracks = solve(&leg(), &[], std::slice::from_ref(&goal), &[], 2.0).expect("solve");
         assert_eq!(tracks.len(), 2);
         assert!(worst(&leg(), &tracks, &goal, 2.0) < 5e-3);
         // Law of cosines for the half-way pose, 1.3 from the hip.
@@ -867,6 +1198,7 @@ mod tests {
             &links,
             std::slice::from_ref(&bob),
             std::slice::from_ref(&goal),
+            &[],
             1.0,
         )
         .expect("solve");
@@ -903,7 +1235,7 @@ mod tests {
             "aim": { "axis": [0, 1, 0], "toward": [0, -1, 0] }
         });
         let goal = goal(4, [0.0, 2.0, 0.0], path, 3.0);
-        let tracks = solve(&links, &[], std::slice::from_ref(&goal), 3.0).expect("solve");
+        let tracks = solve(&links, &[], std::slice::from_ref(&goal), &[], 3.0).expect("solve");
         assert!(worst(&links, &tracks, &goal, 3.0) < 5e-3);
         for track in &tracks {
             assert_eq!(track.keys[0][1], track.keys.last().expect("keys")[1]);
@@ -926,7 +1258,7 @@ mod tests {
             .collect();
         let path = json!({ "keys": keys, "ease": "linear" });
         let goal = goal(0, [1.0, 0.0, 0.0], path, 2.0);
-        let tracks = solve(&links, &[], &[goal], 2.0).expect("solve");
+        let tracks = solve(&links, &[], &[goal], &[], 2.0).expect("solve");
         let end = tracks[0].keys.last().expect("key")[1];
         assert!((end - 2.0 * TAU).abs() < 1e-2, "{end}");
     }
@@ -950,7 +1282,7 @@ mod tests {
             goal(1, [0.0, 1.0, 0.0], json!({ "keys": [[0, [2, 1, 0]]] }), 1.0),
             goal(2, [1.0, 1.0, 0.0], json!({ "keys": [[0, [4, 0, 0]]] }), 1.0),
         ];
-        let tracks = solve(&links, &[], &goals, 1.0).expect("solve");
+        let tracks = solve(&links, &[], &goals, &[], 1.0).expect("solve");
         for goal in &goals {
             assert!(worst(&links, &tracks, goal, 1.0) < 2e-3);
         }
@@ -960,7 +1292,7 @@ mod tests {
     fn failures_say_what_is_in_the_way() {
         let run = |to: [f64; 3]| {
             let goal = goal(2, [0.0, -2.0, 0.0], json!({ "keys": [[0, to]] }), 1.0);
-            solve(&leg(), &[], &[goal], 1.0).expect_err("out of reach")
+            solve(&leg(), &[], &[goal], &[], 1.0).expect_err("out of reach")
         };
         let far = run([0.0, -2.5, 0.0]);
         assert!(
@@ -982,7 +1314,7 @@ mod tests {
             interpolation: Interpolation::Linear,
             keys: vec![[0.0, 0.0]],
         };
-        let error = solve(&leg(), &[track], &[goal], 1.0).expect_err("no joint left");
+        let error = solve(&leg(), &[track], &[goal], &[], 1.0).expect_err("no joint left");
         assert!(error.contains("nothing can move `thigh`"), "{error}");
     }
 
@@ -1003,7 +1335,180 @@ mod tests {
         ];
         let path = json!({ "keys": [[0, [1, 0, 0]], [1, [-1, 0, 0]]], "ease": "linear" });
         let goal = goal(1, [1.0, 0.0, 0.0], path, 1.0);
-        let error = solve(&links, &[], &[goal], 1.0).expect_err("jump");
+        let error = solve(&links, &[], &[goal], &[], 1.0).expect_err("jump");
         assert!(error.contains("jump at 0.5"), "{error}");
+    }
+
+    fn slider(axis: DVec3) -> Option<LinkJoint> {
+        Some(LinkJoint {
+            turns: false,
+            at: DVec3::ZERO,
+            axis,
+            limits: None,
+            position: 0.0,
+        })
+    }
+
+    fn pin(links: [usize; 2], at: [f64; 3], slide: Option<DVec3>) -> Pin {
+        let at = at.into();
+        Pin { links, at, slide }
+    }
+
+    fn turning(target: usize, from: f64, to: f64) -> Track<usize> {
+        Track {
+            target,
+            interpolation: Interpolation::Linear,
+            keys: vec![[0.0, from], [2.0, to]],
+        }
+    }
+
+    /// Crank of radius 1 at the origin, a rod of length 3 on it, and a piston above.
+    fn engine() -> (Vec<Link>, Pin) {
+        let links = vec![
+            link("crank", None, hinge([0.0; 3], DVec3::Z, None)),
+            link("rod", Some(0), hinge([0.0, 1.0, 0.0], DVec3::Z, None)),
+            link("piston", None, slider(DVec3::Y)),
+        ];
+        (links, pin([1, 2], [0.0, 4.0, 0.0], None))
+    }
+
+    #[test]
+    fn a_crank_drives_its_piston_for_whole_turns() {
+        let (links, pin) = engine();
+        // Starting away from the rest pose, and through both dead centers.
+        let crank = turning(0, 1.0, 1.0 + 3.0 * TAU);
+        let pins = [pin];
+        let tracks = solve(&links, std::slice::from_ref(&crank), &[], &pins, 2.0).expect("solve");
+        assert_eq!(tracks.len(), 2);
+        let piston = tracks.iter().find(|t| t.target == 2).expect("piston");
+        for i in 0..=1000 {
+            let time = f64::from(i) * 0.002;
+            let turn = crank.sample(time, 2.0);
+            let height = turn.cos() + (9.0 - turn.sin().powi(2)).sqrt();
+            let off = piston.sample(time, 2.0) - (height - 4.0);
+            assert!(off.abs() < 1e-3, "{time}: {off}");
+        }
+        assert_eq!(piston.keys[0][1], piston.keys.last().expect("key")[1]);
+    }
+
+    #[test]
+    fn a_piston_drives_its_crank_only_between_dead_centers() {
+        let (links, pin) = engine();
+        let pins = [pin];
+        let error = solve(&links, &[turning(2, 0.0, -1.0)], &[], &pins, 2.0);
+        let error = error.expect_err("either way");
+        assert!(error.contains("dead center"), "{error}");
+        // Moved alone, everything else follows until it locks.
+        let down: Vec<f64> = (0..=90).map(|i| -0.05 * f64::from(i)).collect();
+        let locked = drive(&links, &pins, 2, &down).len();
+        assert!((40..=42).contains(&locked), "{locked}");
+        let turn: Vec<f64> = (0..=90).map(|i| 0.05 * f64::from(i)).collect();
+        assert_eq!(drive(&links, &pins, 0, &turn).len(), 91);
+
+        // Modeled half-way, it can be pushed, but not beyond its stroke.
+        let height = 8f64.sqrt();
+        let links = vec![
+            link("crank", None, hinge([0.0; 3], DVec3::Z, None)),
+            link("rod", Some(0), hinge([1.0, 0.0, 0.0], DVec3::Z, None)),
+            link("piston", None, slider(DVec3::Y)),
+        ];
+        let pins = [Pin {
+            links: [1, 2],
+            at: DVec3::Y * height,
+            slide: None,
+        }];
+        let push = |to: f64| solve(&links, &[turning(2, 0.0, to)], &[], &pins, 2.0);
+        assert!(push(1.1).is_ok());
+        let error = push(1.3).expect_err("beyond the stroke");
+        assert!(
+            error.contains("`rod` cannot stay pinned to `piston`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn four_bars_keep_the_way_they_are_put_together() {
+        // Unequal bars, and a parallelogram that could fold over whenever it is flat.
+        for (crank, bar, apart) in [(1.0, 3.0, 3.5), (1.0, 3.0, 3.0)] {
+            let lean: f64 = 0.9;
+            let a = DVec3::new(crank * lean.cos(), crank * lean.sin(), 0.0);
+            let ground = DVec3::new(apart, 0.0, 0.0);
+            let b = if apart == bar {
+                a + DVec3::X * bar
+            } else {
+                a + DVec3::new(0.9, 0.3, 0.0).normalize() * bar
+            };
+            let links = vec![
+                link("crank", None, hinge([0.0; 3], DVec3::Z, None)),
+                link("bar", Some(0), hinge(a.to_array(), DVec3::Z, None)),
+                link("rocker", None, hinge(ground.to_array(), DVec3::Z, None)),
+            ];
+            let pins = [pin([1, 2], b.to_array(), None)];
+            let track = turning(0, 0.0, -2.0 * TAU);
+            let tracks =
+                solve(&links, std::slice::from_ref(&track), &[], &pins, 2.0).expect("solve");
+            let rocker = tracks.iter().find(|t| t.target == 2).expect("rocker");
+            for i in 0..=400 {
+                let time = f64::from(i) * 0.005;
+                let (turn, swing) = (track.sample(time, 2.0), rocker.sample(time, 2.0));
+                let end = ground + DQuat::from_rotation_z(swing) * (b - ground);
+                let start = DQuat::from_rotation_z(turn) * a;
+                assert!((end.distance(start) - bar).abs() < 2e-3, "{time}");
+                if apart == bar {
+                    assert!((swing - turn).abs() < 5e-3, "{time}: {swing} {turn}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pins_slide_in_slots_and_join_a_reach() {
+        // A crank pin in the slot of a yoke moves it as a plain sine.
+        let links = vec![
+            link("crank", None, hinge([0.0; 3], DVec3::Z, None)),
+            link("yoke", None, slider(DVec3::X)),
+        ];
+        let pins = [pin([0, 1], [0.0, 1.0, 0.0], Some(DVec3::Y))];
+        let tracks = solve(&links, &[turning(0, 0.0, TAU)], &[], &pins, 2.0).expect("solve");
+        for i in 0..=100 {
+            let time = f64::from(i) * 0.02;
+            let off = tracks[0].sample(time, 2.0) + (time * PI).sin();
+            assert!(off.abs() < 1e-3, "{time}: {off}");
+        }
+
+        // A boom that reaches takes its cylinder along: a barrel, and a rod sliding in it.
+        let links = vec![
+            link("boom", None, hinge([0.0; 3], DVec3::Z, None)),
+            link("barrel", None, hinge([1.0, -1.0, 0.0], DVec3::Z, None)),
+            link("rod", Some(1), slider(DVec3::Y)),
+            link("lamp", None, hinge([5.0, 0.0, 0.0], DVec3::Z, None)),
+        ];
+        let pins = [pin([2, 0], [1.0, 0.0, 0.0], None)];
+        let path = json!({ "keys": [[0, [3, 0, 0]], [1, [1.8, 2.4, 0]]] });
+        let goal = goal(0, [3.0, 0.0, 0.0], path, 1.0);
+        let straight = solve(&links, &[], &[goal], &pins, 1.0);
+        assert!(straight.is_err(), "a single hinge moves in arcs only");
+        let track = turning(0, 0.0, 1.0);
+        let tracks = solve(&links, &[track], &[], &pins, 2.0).expect("solve");
+        assert_eq!(tracks.len(), 2, "what is not in the loop stays out of it");
+        let rod = tracks.iter().find(|t| t.target == 2).expect("rod");
+        let end = DVec3::new(1f64.cos(), 1f64.sin(), 0.0);
+        let length = end.distance(DVec3::new(1.0, -1.0, 0.0));
+        assert!((rod.sample(2.0, 2.0) - (length - 1.0)).abs() < 1e-3);
+        assert!(solve(&links, &[turning(3, 0.0, 1.0)], &[], &pins, 2.0)
+            .expect("nothing to do")
+            .is_empty());
+    }
+
+    #[test]
+    fn a_pin_between_two_tracks_says_so() {
+        let (links, pin) = engine();
+        let all = [
+            turning(0, 0.0, 1.0),
+            turning(1, 0.0, 0.0),
+            turning(2, 0.0, 0.0),
+        ];
+        let error = solve(&links, &all, &[], &[pin], 2.0).expect_err("apart");
+        assert!(error.contains("track of its own"), "{error}");
     }
 }

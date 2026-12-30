@@ -149,7 +149,8 @@ also repeated goes with the copy of the same number.
   beyond the keys), `linear` (constant speed, for spinning), `step` (jumps).
 - `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
   as `center + swing * sin(...)`, with whole `cycles` per clip. It always loops cleanly.
-- `reach` moves a point and works out the joints itself, see below.
+- `reach` moves a point and works out the joints itself, and `pin` makes the joints of a crank
+  drive or any other linkage follow; see below.
 - To loop with `keys`, end in the pose you start in, or on whole turns.
 - Check motion with `render` and `animation`; the image after a build shows the rest pose.
 - Tools call the animation `<recipe name>.<animation name>`.
@@ -188,6 +189,36 @@ also repeated goes with the copy of the same number.
   elbows slightly bent, and use `limits` to allow bending one way only.
 - A build fails if a point is out of reach, saying how close it gets and which joints are at their
   limits, or if joints would have to jump, as when passing right over a turntable's axis.
+
+### Pin: linkages that move together
+
+A part hangs off one `parent`. Where a mechanism closes a loop, `pin` ties it to a second part, and
+the joints in the loop follow whatever moves one of them. Do not compute their keys:
+
+```json
+{ "name": "crank", "joint": { "type": "revolute", "axis": "z" }, "shape": { ... } },
+{ "name": "rod", "parent": "crank", "shape": { ... },
+  "joint": { "type": "revolute", "axis": "z", "at": [0, 0.02, 0] },
+  "pin": { "to": "piston", "at": [0, 0.09, 0] } },
+{ "name": "piston", "joint": { "type": "prismatic", "axis": "y" }, "shape": { ... } }
+{ "part": "crank", "keys": [[0, 0], [2, 720]], "ease": "linear" }
+```
+
+- `at` is the point where both parts meet, in model coordinates with all joints at 0. They stay
+  together there in every animation, free to turn. Draw the bolt and its hole yourself.
+- Give a track to one joint of the loop, usually the one that keeps turning. Each of the others
+  needs a `joint`, but no track. `reach` drives linkages too: move the bucket, and the
+  hydraulic cylinders follow, each a barrel with a `revolute` joint that carries a rod with a
+  `prismatic` one, pinned to the arm.
+- `"slide": "y"` lets the point slide in that direction, fixed to the part `to`, as in a slot:
+  a crank pin in a yoke, or a rocker with a long hole.
+- `pin` takes a list, too. With `repeat`, `i` works in it, and `to` finds the copy of the same number.
+- Model the linkage so that it is not stretched out flat, unless a track turns the crank of a
+  piston; from there it could fold either way. The build says so if that is the case.
+- A build fails if the parts would come apart, saying when and by how much: a bar is too short, or a
+  joint is at its limits. `check_motion` without an animation shows how far each joint of a
+  linkage can go, with the others following (`along`).
+- See `samples/recipes/engine.json`.
 
 ### Held: pick up, carry, put down
 

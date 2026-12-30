@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use c3d_animation::{
-    check_holds, solve, Clip, Goal, Held, Hold, Link, LinkJoint, Motion, Reach, Track,
+    check_holds, solve, Clip, Goal, Held, Hold, Link, LinkJoint, Motion, Pin, Reach, Track,
 };
 use c3d_core::math::DMat4;
 use c3d_texture::Pattern;
@@ -53,6 +53,8 @@ pub struct Part {
     pub parent: Option<String>,
     /// How the part moves against its parent.
     pub joint: Option<Joint>,
+    /// Parts that it is pinned to, besides hanging off its parent.
+    pub pins: Vec<PartPin>,
     /// Point that the part moves around: that of its own joint, or else of the closest part
     /// that carries it and has one.
     pub pivot: Vec3,
@@ -102,6 +104,17 @@ pub struct Joint {
     pub limits: Option<[f64; 2]>,
 }
 
+/// A point where a part stays together with another one while both move.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartPin {
+    /// Name of the other part.
+    pub to: String,
+    /// The point, in model coordinates.
+    pub at: Vec3,
+    /// Unit direction in which the point may slide, fixed to the other part.
+    pub slide: Option<Vec3>,
+}
+
 /// Motion a joint allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -132,6 +145,14 @@ struct RawJoint {
     at: [f64; 3],
     axis: Value,
     limits: Option<[f64; 2]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPin {
+    to: String,
+    at: [f64; 3],
+    slide: Option<Value>,
 }
 
 /// Look of a part.
@@ -197,6 +218,7 @@ struct RawPart {
     shape: Option<Value>,
     parent: Option<String>,
     joint: Option<Value>,
+    pin: Option<Value>,
 }
 
 impl Recipe {
@@ -312,6 +334,7 @@ impl Recipe {
                     shape,
                     parent: raw.parent,
                     joint: None,
+                    pins: Vec::new(),
                     pivot: Vec3::ZERO,
                     source,
                     copy: copy.map(|i| (base, i)),
@@ -342,6 +365,15 @@ impl Recipe {
                     }
                     None => {}
                 }
+                part.pins = match raw.pin {
+                    None => Vec::new(),
+                    Some(Value::Array(pins)) => pins
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, pin)| parse_pin(pin, &format!("{}.pin[{i}]", part.path)))
+                        .collect::<Result<_, _>>()?,
+                    Some(pin) => vec![parse_pin(pin, &format!("{}.pin", part.path))?],
+                };
                 parts.push(part);
                 if parts.len() > MAX_PARTS {
                     return Err(SolidError::new(
@@ -358,6 +390,7 @@ impl Recipe {
             ));
         }
         resolve_parents(&mut parts)?;
+        resolve_pins(&mut parts)?;
         Ok(parts)
     }
 
@@ -501,6 +534,7 @@ impl Recipe {
                 }
             }
             let links = links(parts);
+            let pins = pins(parts);
             check_holds(
                 &holds,
                 duration,
@@ -508,20 +542,32 @@ impl Recipe {
                 |part| links[*part].parent,
             )
             .map_err(|message| fail(".tracks", message))?;
-            if !goals.is_empty() {
-                for goal in &reaching {
-                    let mut next = Some(*goal);
-                    while let Some(part) = next {
-                        if holds.iter().any(|hold| hold.target == part) {
-                            return Err(fail(".tracks", held_reach(&parts[*goal].name)));
-                        }
-                        next = links[part].parent;
+            let held = |part: usize| {
+                let mut next = Some(part);
+                while let Some(part) = next {
+                    if holds.iter().any(|hold| hold.target == part) {
+                        return true;
                     }
+                    next = links[part].parent;
                 }
-                let solved = solve(&links, &tracks, &goals, duration)
-                    .map_err(|message| fail(".tracks", message))?;
-                tracks.extend(solved);
+                false
+            };
+            if let Some(goal) = reaching.iter().find(|goal| held(**goal)) {
+                return Err(fail(".tracks", held_reach(&parts[*goal].name)));
             }
+            let pinned = pins.iter().flat_map(|pin| pin.links);
+            if let Some(part) = pinned.into_iter().find(|part| held(*part)) {
+                let name = &parts[part].name;
+                return Err(fail(
+                    ".tracks",
+                    format!(
+                        "`{name}` has a `pin`, so it cannot be held or carried by what is held"
+                    ),
+                ));
+            }
+            let solved = solve(&links, &tracks, &goals, &pins, duration)
+                .map_err(|message| fail(".tracks", message))?;
+            tracks.extend(solved);
             if tracks.is_empty() && holds.is_empty() {
                 return Err(fail(".tracks", "must not be empty".into()));
             }
@@ -654,6 +700,22 @@ fn find_part(parts: &[Part], near: &Part, name: &str) -> Result<usize, String> {
     find(name)
         .or_else(|| numbered.and_then(|name| find(&name)))
         .ok_or_else(|| format!("there is no part `{name}`"))
+}
+
+/// Links of parts that meet beyond what carries them.
+fn pins(parts: &[Part]) -> Vec<Pin> {
+    let index_of = |name: &String| parts.iter().position(|p| p.name == *name);
+    let pinned = parts.iter().enumerate();
+    pinned
+        .flat_map(|(index, part)| part.pins.iter().map(move |pin| (index, pin)))
+        .filter_map(|(index, pin)| {
+            Some(Pin {
+                links: [index, index_of(&pin.to)?],
+                at: pin.at,
+                slide: pin.slide,
+            })
+        })
+        .collect()
 }
 
 /// Skeleton for inverse kinematics; recipes already describe the pose with every joint at 0.
@@ -794,6 +856,37 @@ fn resolve_parents(parts: &mut [Part]) -> Result<(), SolidError> {
     Ok(())
 }
 
+/// Replace the names in pins by those of actual parts, and reject pins without effect.
+fn resolve_pins(parts: &mut [Part]) -> Result<(), SolidError> {
+    let mut resolved = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        for (number, pin) in part.pins.iter().enumerate() {
+            let fail = |message: String| SolidError::new(format!("{}.pin", part.path), message);
+            let to = find_part(parts, part, &pin.to).map_err(|err| fail(format!("`to`: {err}")))?;
+            // What a part goes along with: itself or a carrier, if that has a joint.
+            let mover = |mut part: usize| loop {
+                if parts[part].joint.is_some() {
+                    return Some(part);
+                }
+                let parent = parts[part].parent.as_ref()?;
+                part = parts.iter().position(|p| p.name == *parent)?;
+            };
+            if mover(index) == mover(to) {
+                return Err(fail(format!(
+                    "`{}` and `{}` cannot move against each other, so there is nothing to pin; \
+                     use `pin` to close a loop of parts with a `joint`",
+                    part.name, parts[to].name
+                )));
+            }
+            resolved.push((index, number, parts[to].name.clone()));
+        }
+    }
+    for (index, number, name) in resolved {
+        parts[index].pins[number].to = name;
+    }
+    Ok(())
+}
+
 fn pivot(parts: &[Part], part: &Part) -> Vec3 {
     let mut next = Some(part);
     while let Some(part) = next {
@@ -806,10 +899,9 @@ fn pivot(parts: &[Part], part: &Part) -> Vec3 {
     Vec3::ZERO
 }
 
-fn parse_joint(value: Value, path: &str) -> Result<(Option<String>, Joint), SolidError> {
-    let fail = |message: &str| SolidError::new(path, message);
-    let raw: RawJoint = serde_json::from_value(value).map_err(|err| fail(&err.to_string()))?;
-    let axis = match &raw.axis {
+/// Unit vector from a letter or numbers.
+fn direction(value: &Value) -> Option<Vec3> {
+    match value {
         Value::String(name) => match name.as_str() {
             "x" => Some(Vec3::X),
             "y" => Some(Vec3::Y),
@@ -819,9 +911,31 @@ fn parse_joint(value: Value, path: &str) -> Result<(Option<String>, Joint), Soli
         value => serde_json::from_value::<[f64; 3]>(value.clone())
             .ok()
             .and_then(|axis| Vec3::from(axis).try_normalize()),
-    };
-    let axis =
-        axis.ok_or_else(|| fail("`axis` must be \"x\", \"y\", \"z\" or a non-zero [x, y, z]"))?;
+    }
+}
+
+fn parse_pin(value: Value, path: &str) -> Result<PartPin, SolidError> {
+    let fail = |message: &str| SolidError::new(path, message);
+    let raw: RawPin = serde_json::from_value(value).map_err(|err| fail(&err.to_string()))?;
+    let slide =
+        match &raw.slide {
+            None => None,
+            Some(value) => Some(direction(value).ok_or_else(|| {
+                fail("`slide` must be \"x\", \"y\", \"z\" or a non-zero [x, y, z]")
+            })?),
+        };
+    Ok(PartPin {
+        to: raw.to,
+        at: raw.at.into(),
+        slide,
+    })
+}
+
+fn parse_joint(value: Value, path: &str) -> Result<(Option<String>, Joint), SolidError> {
+    let fail = |message: &str| SolidError::new(path, message);
+    let raw: RawJoint = serde_json::from_value(value).map_err(|err| fail(&err.to_string()))?;
+    let axis = direction(&raw.axis)
+        .ok_or_else(|| fail("`axis` must be \"x\", \"y\", \"z\" or a non-zero [x, y, z]"))?;
     if raw
         .limits
         .is_some_and(|[low, high]| !(low <= 0.0 && high >= 0.0 && low < high))

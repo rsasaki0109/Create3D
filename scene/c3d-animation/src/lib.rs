@@ -14,7 +14,7 @@ mod reach;
 pub use bake::{bake, Channel, NodeAnimation, Values};
 pub use hold::{check_holds, Held, Hold};
 pub use motion::{Motion, Wave};
-pub use reach::{solve, Aim, Goal, Link, LinkJoint, Reach, Stride};
+pub use reach::{drive, solve, Aim, Goal, Link, LinkJoint, Pin, Reach, Stride};
 
 use c3d_core::EntityId;
 use serde::{Deserialize, Serialize};

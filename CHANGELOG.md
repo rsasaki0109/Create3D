@@ -10,6 +10,7 @@ AI agents can model without Blender.
 - **Joints and animation** — recipe parts take a `parent` and a `joint`, `repeat` builds copies that move on their own, and `animations` move them by keyframes or waves. GLB and USD exports play; URDF robots can be animated too
 - **Pick and place** — `held` in recipe animations and `animation_set` lets a part be taken, carried, handed over, and put down; `check_motion` measures whether it was really touched and set down on something
 - **Inverse kinematics** — `reach` in recipe animations and `animation_set` takes a point of a part along a path or through walking steps, can keep a tool pointing one way, respects joint limits, and explains what is in the way when it fails
+- **Linkages** — `pin` ties a part to a second one, so that cranks, pistons, four-bar linkages, hydraulic cylinders, and pins in slots move together: animate one joint, or a point with `reach`, and the others follow. `check_motion` finds how far a linkage can go before it locks
 - **Interference check** — `check_motion` and `create3d-cli check-motion` find parts that joints push into each other, with depth, place, time, and joint values, and measure the free range of each joint
 - **Measuring** — `measure` finds the smallest gap between parts, also during an animation, the thinnest wall, the material along a line, and how much a vessel holds before it runs over, and where
 - **Tubes** — the `tube` shape follows a smooth curve through a few points, with a radius that may change along it, for handles, spouts, and pipes

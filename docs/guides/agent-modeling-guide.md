@@ -115,6 +115,12 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
   ordinary clip, within 0.02% of the arm's length at solved times and 0.04% between them.
   `samples/recipes/arm.json` follows a groove with a pen, `walker.json` walks by foot positions.
 
+- `pin` closes loops: cranks and pistons, four-bar linkages, hydraulic cylinders, pins in slots. The
+  same solver finds the joint values when a recipe is built and stores them in the clip, so everything
+  that plays clips shows them. It starts from the modeled pose and goes on step by step, so a linkage
+  does not fold over on the way. Joints dragged by hand in the desktop editor, and clips from
+  `animation_set`, do not follow pins. `samples/recipes/engine.json` has two cylinders on one crank.
+
 - `held` lets a part move with another for a while and then stay where it was left. Its place is
   computed from the grips up to that moment, so renders, exports, and checks agree. GLB and USD get
   ordinary keyframes. `samples/recipes/stacker.json` stacks three blocks.
