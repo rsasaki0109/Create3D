@@ -9,6 +9,7 @@ use c3d_core::parallel::parallel_map;
 use c3d_solid::MeshField;
 use serde::Serialize;
 
+use crate::cloud::{Cloud, Search};
 use crate::error::{ProjectError, ProjectResult};
 use crate::interference::{motions, steps, Body};
 use crate::Project;
@@ -145,14 +146,15 @@ impl Measure<'_> {
         if a.entity == b.entity {
             return Err(fail(format!("`{}` is the same part twice", parts[0])));
         }
-        let at = |times: &[f64], clip: &Clip| -> ProjectResult<Vec<Closest>> {
+        let points = [&a.points, &b.points];
+        let at = |times: &[f64], clip: &Clip, points: [&Cloud; 2]| -> ProjectResult<Vec<Closest>> {
             let scenes = times
                 .iter()
                 .map(|time| self.project.posed_scene(clip, *time))
                 .collect::<ProjectResult<Vec<_>>>()?;
             Ok(parallel_map(&scenes, |scene| {
                 let moved = |body: &Body| motions(std::slice::from_ref(body), scene)[0];
-                closest(a, b, moved(a), moved(b))
+                closest([a, b], points, [moved(a), moved(b)])
             }))
         };
         let least = |found: &[Closest]| {
@@ -164,13 +166,18 @@ impl Measure<'_> {
             let steps = steps(self.project.scene(), clip).0;
             let step = clip.duration / steps as f64;
             let times: Vec<f64> = (0..=steps).map(|i| step * i as f64).collect();
-            let coarse = at(&times, clip)?;
+            // A few points find the way to the closest places, except to the deepest ones.
+            let thin = points.map(Cloud::thinned);
+            let mut coarse = at(&times, clip, [&thin[0], &thin[1]])?;
+            if coarse[least(&coarse)].gap <= a.spacing.min(b.spacing) * 1e-2 {
+                coarse = at(&times, clip, points)?;
+            }
             let middle = times[least(&coarse)];
             let times: Vec<f64> = (0..=FINER)
                 .map(|i| middle + step * (i as f64 / FINER as f64 * 2.0 - 1.0))
                 .map(|time| time.clamp(0.0, clip.duration))
                 .collect();
-            let fine = at(&times, clip)?;
+            let fine = at(&times, clip, points)?;
             let best = least(&fine);
             let all = coarse
                 .iter()
@@ -178,7 +185,8 @@ impl Measure<'_> {
                 .map(|closest| closest.gap.max(0.0));
             (fine[best], Some(times[best]), all.reduce(f64::max))
         } else {
-            (closest(a, b, DMat4::IDENTITY, DMat4::IDENTITY), None, None)
+            let still = [DMat4::IDENTITY; 2];
+            (closest([a, b], points, still), None, None)
         };
         Ok(GapReport {
             parts: [a.name.clone(), b.name.clone()],
@@ -299,48 +307,81 @@ struct Closest {
     at: [DVec3; 2],
 }
 
-/// Closest points of two bodies that have moved from their rest poses.
-fn closest(a: &Body, b: &Body, move_a: DMat4, move_b: DMat4) -> Closest {
-    let mut deepest = 0.0;
-    let mut spot = DVec3::ZERO;
-    let mut near: Vec<(f64, DVec3)> = Vec::new();
-    for (mover, other, own, its) in [(a, b, move_a, move_b), (b, a, move_b, move_a)] {
-        let relative = its.inverse() * own;
-        let (low, high) = other.field.bounds();
-        let mut best = f64::INFINITY;
-        let mut points: Vec<(f64, DVec3)> = mover
-            .points
-            .iter()
-            .map(|p| relative.transform_point3(*p))
-            .map(|p| (p.distance(p.clamp(low, high)), p))
-            .collect();
-        points.sort_by(|x, y| x.0.total_cmp(&y.0));
-        let mut found = Vec::new();
-        for (bound, p) in points {
-            // Points a little farther than the closest may lead to a closer place.
-            if bound > best * 1.5 {
-                break;
-            }
-            let distance = other.field.unsigned(p);
-            if distance > deepest && other.field.depth(p) > 0.0 {
-                (deepest, spot) = (distance, its.transform_point3(p));
-            }
-            best = best.min(distance);
-            found.push((distance, its.transform_point3(p)));
-        }
-        near.extend(found);
+/// Looks for the deepest point inside a body, or else for the points closest to it.
+struct Near {
+    deepest: f64,
+    spot: DVec3,
+    /// Points this much farther than the closest one may lead to a closer place.
+    spacing: f64,
+    best: f64,
+    /// Distances and places of close points in the world.
+    found: Vec<(f64, DVec3)>,
+    /// Motion of the body that points are measured against.
+    world: DMat4,
+}
+
+impl Near {
+    fn limit(&self) -> f64 {
+        (self.best * 1.5).max(self.best + self.spacing)
     }
-    if deepest > 0.0 {
+}
+
+impl Search for Near {
+    fn wants(&self, least: f64, most: f64) -> bool {
+        // How close others are no longer matters once there is an overlap.
+        most > self.deepest || self.deepest == 0.0 && -most <= self.limit() && least <= 0.0
+    }
+
+    fn visit(&mut self, _: DVec3, spot: DVec3, depth: f64) {
+        if depth > self.deepest {
+            (self.deepest, self.spot) = (depth, self.world.transform_point3(spot));
+        }
+        self.best = self.best.min(depth.abs());
+        if self.deepest == 0.0 && depth.abs() <= self.limit() {
+            self.found
+                .push((depth.abs(), self.world.transform_point3(spot)));
+        }
+    }
+}
+
+/// Closest points of two bodies that have moved from their rest poses.
+fn closest([a, b]: [&Body; 2], points: [&Cloud; 2], [move_a, move_b]: [DMat4; 2]) -> Closest {
+    // Fewer points lie farther apart.
+    let sparse = points[0].len() < a.points.len();
+    let mut search = Near {
+        deepest: 0.0,
+        spot: DVec3::ZERO,
+        spacing: a.spacing.max(b.spacing) * if sparse { 2.0 } else { 1.0 },
+        best: f64::INFINITY,
+        found: Vec::new(),
+        world: move_b,
+    };
+    points[0].search(&b.field, move_b.inverse() * move_a, &mut search);
+    search.world = move_a;
+    points[1].search(&a.field, move_a.inverse() * move_b, &mut search);
+    if search.deepest > 0.0 {
         return Closest {
-            gap: -deepest,
-            at: [spot; 2],
+            gap: -search.deepest,
+            at: [search.spot; 2],
         };
     }
+    let limit = search.limit();
+    let mut near = search.found;
+    near.retain(|(distance, _)| *distance <= limit);
     near.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let onto = |body: &Body, motion: DMat4, back: DMat4, p: DVec3| {
-        motion.transform_point3(body.field.closest_point(back.transform_point3(p)))
-    };
     let (back_a, back_b) = (move_a.inverse(), move_b.inverse());
+    // Neighboring places have neighboring closest triangles.
+    let (mut hint_a, mut hint_b) = (0, 0);
+    let mut onto_a = |p: DVec3| {
+        let (closest, hint) = a.field.closest_point(back_a.transform_point3(p), hint_a);
+        hint_a = hint;
+        move_a.transform_point3(closest)
+    };
+    let mut onto_b = |p: DVec3| {
+        let (closest, hint) = b.field.closest_point(back_b.transform_point3(p), hint_b);
+        hint_b = hint;
+        move_b.transform_point3(closest)
+    };
     let mut best = Closest {
         gap: f64::INFINITY,
         at: [DVec3::ZERO; 2],
@@ -355,12 +396,12 @@ fn closest(a: &Body, b: &Body, move_a: DMat4, move_b: DMat4) -> Closest {
         }
         starts.push(p);
         // Going back and forth between the closest points only ever gets closer.
-        let mut on_a = onto(a, move_a, back_a, p);
-        let mut on_b = onto(b, move_b, back_b, on_a);
+        let mut on_a = onto_a(p);
+        let mut on_b = onto_b(on_a);
         let mut gap = on_a.distance(on_b);
         for _ in 0..100 {
-            on_a = onto(a, move_a, back_a, on_b);
-            on_b = onto(b, move_b, back_b, on_a);
+            on_a = onto_a(on_b);
+            on_b = onto_b(on_a);
             let closer = on_a.distance(on_b);
             let done = closer > gap * (1.0 - 1e-5);
             gap = closer;

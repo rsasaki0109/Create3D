@@ -180,12 +180,20 @@ impl MeshField {
         self.closest_distance(self.turn * p)
     }
 
-    /// The point of the surface that is closest to `p`.
-    pub fn closest_point(&self, p: Vec3) -> Vec3 {
+    /// Distance to the closest triangle, and its number. Starting from the `hint`, a triangle
+    /// that is already close, such as the one found for a neighboring point, saves most work.
+    pub fn nearest(&self, p: Vec3, hint: usize) -> (f64, usize) {
+        let (squared, triangle) = self.nearest_turned(self.turn * p, hint);
+        (squared.sqrt(), triangle)
+    }
+
+    /// The point of the surface that is closest to `p`, and its triangle.
+    /// The `hint` is as for [`Self::nearest`].
+    pub fn closest_point(&self, p: Vec3, hint: usize) -> (Vec3, usize) {
         let p = self.turn * p;
-        let mut best = (f64::INFINITY, 0);
-        self.closest(0, p, &mut best);
-        self.turn.conjugate() * triangle_closest(&self.triangles[best.1], p)
+        let (_, triangle) = self.nearest_turned(p, hint);
+        let closest = triangle_closest(&self.triangles[triangle], p);
+        (self.turn.conjugate() * closest, triangle)
     }
 
     /// Where the line through `from` crosses the surface, in order: the position along
@@ -274,6 +282,12 @@ impl MeshField {
             }
         }
         samples
+    }
+
+    fn nearest_turned(&self, p: Vec3, hint: usize) -> (f64, usize) {
+        let mut best = (triangle_distance_squared(&self.triangles[hint], p), hint);
+        self.closest(0, p, &mut best);
+        best
     }
 
     fn closest_distance(&self, p: Vec3) -> f64 {

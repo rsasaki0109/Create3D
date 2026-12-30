@@ -5,6 +5,7 @@
 mod animation;
 mod authoring;
 mod carry;
+mod cloud;
 mod error;
 mod export;
 mod gif;
