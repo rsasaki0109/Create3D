@@ -74,6 +74,32 @@ impl Polygon {
         }
     }
 
+    /// Outward normals of edges that are not short, and distances of their lines from the
+    /// origin.
+    pub(crate) fn long_edges(&self, revolved: bool) -> Vec<(DVec2, f64)> {
+        let mut low = DVec2::INFINITY;
+        let mut high = DVec2::NEG_INFINITY;
+        for (a, b) in &self.boxes {
+            (low, high) = (low.min(*a), high.max(*b));
+        }
+        let size = (high - low).max_element();
+        let mut previous = self.points[self.points.len() - 1];
+        let mut found = Vec::new();
+        for &current in &self.points {
+            let (edge, middle) = (current - previous, (current + previous) * 0.5);
+            previous = current;
+            if edge.length() < size * 0.05 {
+                continue;
+            }
+            let mut normal = edge.perp().normalize();
+            if self.distance(middle + normal * (size * 1e-6), revolved) < 0.0 {
+                normal = -normal;
+            }
+            found.push((normal, middle.dot(normal)));
+        }
+        found
+    }
+
     /// Whether a point is inside, a little faster than the distance.
     pub(crate) fn contains(&self, p: DVec2) -> bool {
         let mut previous = self.points[self.points.len() - 1];

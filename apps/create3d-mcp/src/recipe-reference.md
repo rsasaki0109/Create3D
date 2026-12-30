@@ -127,7 +127,9 @@ one, and `joint` says how it moves on it:
 
 Joints, tracks, loops, checking for collisions. The other topics on moving parts build on it.
 
-- `parent`: the part that carries this one. It follows whatever the parent does.
+- `parent`: the part that carries this one. It follows whatever the parent does. In exported files its
+  node is inside that of the parent. If the file needs parts side by side, model as usual and call
+  `export` with `separate: true`.
 - `joint`: `{ "type": "revolute", "axis": "x", "at": [x,y,z], "limits": [-90, 90] }`. `at` is a
   point on the axis in model coordinates, `axis` is `"x"`, `"y"`, `"z"` or a vector. `revolute`
   turns in degrees, counterclockwise when the axis points at you; `prismatic` slides in meters.
@@ -266,6 +268,7 @@ Teeth and trains of gears, belts, chains, screws.
 - A `rack` is a straight bar along X with teeth toward -Z, upwards after `"rotate": [90, 0, 0]`. The
   pitch line goes through its origin, `module * teeth / 2` from the center of its gear. `back` is
   the thickness below the teeth.
+- Teeth are involutes with a `pressure_angle` of 20 degrees by default. Gears that mesh need the same.
 - `backlash` is the gap between teeth, by default 0.05 modules. For 3D printing, give each gear
   about 0.0002. Cut holes and spokes with `difference`, and join a hub or a second gear with `union`.
 - A `resolution` of 4 per tooth is the least, 6 or more looks good. Make gears parts of their own.

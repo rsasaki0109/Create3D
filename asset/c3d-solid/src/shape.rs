@@ -8,7 +8,7 @@ use crate::blend::{smooth_min, Blend};
 use crate::gear::{Gear, Placed, Teeth};
 use crate::outline::{trace, OutlinePoint};
 use crate::polygon::Polygon;
-use crate::seam::Seam;
+use crate::seam::{Face, Seam};
 use crate::tube::Tube;
 use crate::{MeshField, SolidError, Vec3};
 
@@ -318,6 +318,36 @@ impl Shape {
             Op::Offset { child, distance } => child.smallest_feature() + distance.max(0.0) * 2.0,
         };
         local * self.scale
+    }
+
+    /// Planes of the larger flat faces.
+    fn faces(&self) -> Vec<Face> {
+        let found = match &self.op {
+            Op::Box { half, .. } => [Vec3::X, Vec3::Y, Vec3::Z]
+                .into_iter()
+                .flat_map(|n| [(n, half.dot(n)), (-n, half.dot(n))])
+                .collect(),
+            Op::Cylinder { half, .. } => vec![(Vec3::Y, *half), (Vec3::NEG_Y, *half)],
+            Op::Extrude { outline, half } => {
+                let sides = outline.long_edges(false).into_iter();
+                let mut faces: Vec<Face> = sides.map(|(n, d)| (n.extend(0.0), d)).collect();
+                faces.extend([(Vec3::Z, *half), (Vec3::NEG_Z, *half)]);
+                faces
+            }
+            Op::Revolve { outline } => {
+                let edges = outline.long_edges(true).into_iter();
+                let flat = edges.filter(|(n, _)| n.y.abs() > 1.0 - 1e-9);
+                flat.map(|(n, d)| (Vec3::Y * n.y.signum(), d)).collect()
+            }
+            Op::Union { children, .. } => children.iter().flat_map(Self::faces).collect(),
+            Op::Difference { children, .. } => children[0].faces(),
+            _ => Vec::new(),
+        };
+        let place = |(n, d): Face| {
+            let n = self.rotation * n;
+            (n, d * self.scale + n.dot(self.at))
+        };
+        found.into_iter().map(place).collect()
     }
 
     /// Vertices of the imported meshes inside this shape, placed in its parent's space.
@@ -709,8 +739,19 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
     }
     let sharp = Blend::default();
     let mut around = children[0].bounds();
+    let mut faces = children[0].faces();
     for (i, child) in children.iter().enumerate().skip(1) {
         let (low, high) = child.bounds();
+        let more = child.faces();
+        let shared: Vec<Face> = more
+            .iter()
+            .filter(|(n, d)| {
+                let same = |(m, e): &Face| m.dot(*n) > 1.0 - 1e-9 && (d - e).abs() < width * 1e-5;
+                faces.iter().any(same)
+            })
+            .copied()
+            .collect();
+        faces.extend(more);
         let seam = Seam::find(
             (&|p| joined(&children[..i], &sharp, join, p), &|p| {
                 child.distance(p)
@@ -719,6 +760,7 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
                 child.range(p)
             }),
             (around.0.max(low), around.1.min(high)),
+            &shared,
             width,
         );
         blend.seams.push(seam);

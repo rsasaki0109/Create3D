@@ -16,7 +16,7 @@ AI agents can model without Blender.
 - **Measuring** — `measure` finds the smallest gap between parts, also during an animation, the thinnest wall, the material along a line, and how much a vessel holds before it runs over, and where
 - **Tubes** — the `tube` shape follows a smooth curve through a few points, with a radius that may change along it, for handles, spouts, and pipes
 - **Curved outlines** — points of `revolve` and `extrude` outlines can be rounded corners or lie on a smooth curve, so that a pot takes 7 points instead of 100. Outlines that cross themselves are refused, with the place
-- **Blends stay local** — `smooth` changes only the surroundings of where shapes cross. It used to thin floors and raise faces that merely had another surface close behind them It fills corners only: faces that shapes share stay flat, while an L of two plates used to come out a third too thick
+- **Blends stay local** — `smooth` changes only the surroundings of where shapes cross. It used to thin floors and raise faces that merely had another surface close behind them. It fills corners only: faces that shapes share stay flat, also with rounded rims, while an L of two plates used to come out a third too thick
 - **Fewer refusals** — booleans take a single child, `geared` takes joint names without `ratio`, tips on the axis of `revolve` can be rounded, expressions know `asin`, `acos`, `atan`, and `atan2`, and errors in a shape name the part
 - **Less to read** — `recipe_reference` starts with the basics, a bit more than a third of the text, and gives details on motion, gears, linkages, and so on when asked
 - **Several motions of one part** — `joint` takes a list, so that a lid turns while it rises and a wheel steers and rolls. Parts without a `shape` are invisible and carry others
@@ -28,6 +28,9 @@ AI agents can model without Blender.
 - **Fix** — the MCP package broke down in rare cases with "memory access out of bounds", because of a fault in Node.js when memory grows while several threads work
 - **Fix** — slanted sharp edges and round rims were cut short by up to half a grid cell in places, which looked ragged
 - **Fix** — small chamfers were partly shaded like the faces beside them, and flat faces next to rounded edges had faint streaks
+- **Fix** — flat faces next to small rounded edges had fan-shaped streaks
+- **Exports can be checked** — `import_gltf` reads animations, so that `render`, `measure`, and `check_motion` work on an exported GLB, or on one from elsewhere. Changes of size or shape are left out, with a warning
+- **Parts side by side in files** — `export` with `separate` puts parts that move on their own beside the part that carries them instead of inside its node, for GLB and USD
 - **`c3d-render-cpu`** — multi-view PNG previews without a GPU
 - **Studio look** — `render` with `look: "studio"` traces light for soft shadows, reflections, and bounced light, with a built-in denoiser. On a CPU, from start to picture in less than half the time of [Blender's Cycles](docs/render-comparison.md)
 - **`create3d-web`** — modeling, animation, rendering, and export in a web page, with links that carry a model, with the same code compiled to WebAssembly; published to GitHub Pages

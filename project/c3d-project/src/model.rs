@@ -326,6 +326,7 @@ impl Project {
                         to: hold.to,
                     })
                     .collect(),
+                paths: Vec::new(),
             })
             .collect();
         let clip_names = clips.iter().map(|clip| clip.name.clone()).collect();

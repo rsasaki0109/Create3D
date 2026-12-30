@@ -1,9 +1,12 @@
 use std::path::Path;
 
+use c3d_animation::{Channel, Values};
 use c3d_asset_material::MaterialAssetData;
 use c3d_asset_mesh::MeshAssetData;
-use c3d_core::math::{Quat, Vec3};
+use c3d_core::math::{Quat, Vec3, Vec4};
 use c3d_scene_schema::Transform;
+use gltf::animation::util::ReadOutputs;
+use gltf::animation::Interpolation;
 use gltf::image::Format;
 use gltf::mesh::util::ReadIndices;
 use image::{ExtendedColorType, ImageEncoder};
@@ -46,6 +49,8 @@ pub struct ImportedMesh {
 /// Scene node imported from glTF.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportedNode {
+    /// Number in the file. None for nodes added for meshes of several primitives.
+    pub index: Option<usize>,
     /// Optional node name.
     pub name: Option<String>,
     /// Local transform.
@@ -54,6 +59,17 @@ pub struct ImportedNode {
     pub mesh_index: Option<usize>,
     /// Child nodes in scene order.
     pub children: Vec<ImportedNode>,
+}
+
+/// Movement of nodes, imported from glTF.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedAnimation {
+    /// Name, or a number if it has none.
+    pub name: String,
+    /// Length in seconds.
+    pub duration: f64,
+    /// Movements of nodes, by [`ImportedNode::index`].
+    pub channels: Vec<Channel<usize>>,
 }
 
 /// Parsed glTF content ready for AssetDB and SceneDB insertion.
@@ -67,6 +83,10 @@ pub struct GltfImportResult {
     pub meshes: Vec<ImportedMesh>,
     /// Root scene nodes.
     pub root_nodes: Vec<ImportedNode>,
+    /// Imported animations.
+    pub animations: Vec<ImportedAnimation>,
+    /// What was left out.
+    pub warnings: Vec<String>,
 }
 
 /// Import a glTF/GLB file from disk.
@@ -186,12 +206,122 @@ pub fn import_gltf_bytes(bytes: &[u8]) -> ImportResult<GltfImportResult> {
         root_nodes.push(read_node(node, &primitives_of)?);
     }
 
+    let mut animations = Vec::new();
+    let mut warnings = Vec::new();
+    for (index, animation) in document.animations().enumerate() {
+        let name = animation
+            .name()
+            .map_or_else(|| format!("animation-{}", index + 1), str::to_string);
+        let mut channels = Vec::new();
+        for channel in animation.channels() {
+            let node = channel.target().node().index();
+            match read_channel(&channel, node, &buffer_data) {
+                Ok(channel) => channels.push(channel),
+                Err(why) => warnings.push(format!(
+                    "animation `{name}`: a movement of `{}` is left out, since {why}",
+                    channel.target().node().name().unwrap_or("a node")
+                )),
+            }
+        }
+        let ends = channels.iter().filter_map(|c| c.times.last());
+        let duration = f64::from(ends.copied().fold(0.0, f32::max));
+        if duration > 0.0 {
+            animations.push(ImportedAnimation {
+                name,
+                duration,
+                channels,
+            });
+        }
+    }
+    warnings.dedup();
+
     Ok(GltfImportResult {
+        animations,
+        warnings,
         textures,
         materials,
         meshes,
         root_nodes,
     })
+}
+
+/// Samples per second between the keys of splines.
+const RATE: f32 = 60.0;
+
+/// Fails with the reason if it cannot be used. The rest of the file can be.
+fn read_channel(
+    channel: &gltf::animation::Channel<'_>,
+    node: usize,
+    buffers: &[gltf::buffer::Data],
+) -> Result<Channel<usize>, &'static str> {
+    let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(|data| &data.0[..]));
+    let times: Vec<f32> = reader.read_inputs().ok_or("it has no times")?.collect();
+    let values: Vec<Vec4> = match reader.read_outputs() {
+        Some(ReadOutputs::Translations(values)) => {
+            values.map(|v| Vec3::from(v).extend(0.0)).collect()
+        }
+        Some(ReadOutputs::Rotations(values)) => values.into_f32().map(Vec4::from).collect(),
+        Some(_) => return Err("changes of size or shape are not supported"),
+        None => return Err("it has no values"),
+    };
+    let interpolation = channel.sampler().interpolation();
+    let spline = interpolation == Interpolation::CubicSpline;
+    if times.is_empty() || values.len() != times.len() * if spline { 3 } else { 1 } {
+        return Err("it has a different number of times and values");
+    }
+    if !times.iter().all(|t| t.is_finite() && *t >= 0.0) || !times.windows(2).all(|w| w[0] < w[1]) {
+        return Err("its times do not increase");
+    }
+    let (times, values) = if spline {
+        follow_spline(&times, &values)
+    } else {
+        (times, values)
+    };
+    let turns = matches!(
+        channel.target().property(),
+        gltf::animation::Property::Rotation
+    );
+    let usable = |v: &Vec4| v.is_finite() && (!turns || v.length_squared() > 1e-12);
+    if !values.iter().all(usable) {
+        return Err("not all of its values are proper numbers");
+    }
+    Ok(Channel {
+        entity: node,
+        times,
+        values: if turns {
+            let turn = |v: &Vec4| Quat::from_vec4(v.normalize());
+            Values::Rotation(values.iter().map(turn).collect())
+        } else {
+            Values::Translation(values.iter().map(|v| v.truncate()).collect())
+        },
+        step: interpolation == Interpolation::Step,
+    })
+}
+
+/// Points on a curve that is given by a slope, a value, and another slope per key.
+fn follow_spline(times: &[f32], values: &[Vec4]) -> (Vec<f32>, Vec<Vec4>) {
+    let mut out = (vec![times[0]], vec![values[1]]);
+    for (i, pair) in times.windows(2).enumerate() {
+        let length = pair[1] - pair[0];
+        let (from, leave) = (values[i * 3 + 1], values[i * 3 + 2] * length);
+        let (to, arrive) = (values[i * 3 + 4], values[i * 3 + 3] * length);
+        let count = (length * RATE).ceil().clamp(1.0, 1000.0) as usize;
+        for step in 1..=count {
+            let s = step as f32 / count as f32;
+            let (s2, s3) = (s * s, s * s * s);
+            let time = pair[0] + length * s;
+            if out.0.last().is_some_and(|last| time > *last) {
+                out.0.push(time);
+                out.1.push(
+                    from * (2.0 * s3 - 3.0 * s2 + 1.0)
+                        + leave * (s3 - 2.0 * s2 + s)
+                        + to * (3.0 * s2 - 2.0 * s3)
+                        + arrive * (s3 - s2),
+                );
+            }
+        }
+    }
+    out
 }
 
 fn read_node(
@@ -211,6 +341,7 @@ fn read_node(
     let mesh_index = primitives.next();
     let mut children: Vec<ImportedNode> = primitives
         .map(|index| ImportedNode {
+            index: None,
             name: node.name().map(str::to_string),
             transform: Transform::IDENTITY,
             mesh_index: Some(index),
@@ -222,6 +353,7 @@ fn read_node(
     }
 
     Ok(ImportedNode {
+        index: Some(node.index()),
         name: node.name().map(str::to_string),
         transform,
         mesh_index,
@@ -293,6 +425,21 @@ fn encode_gltf_image(image: &gltf::image::Data) -> ImportResult<(Vec<u8>, String
 mod tests {
     use super::*;
 
+    fn glb(json: String, bin: &[u8]) -> Vec<u8> {
+        let mut json = json.into_bytes();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut glb = b"glTF".to_vec();
+        glb.extend(2u32.to_le_bytes());
+        glb.extend((28 + json.len() as u32 + bin.len() as u32).to_le_bytes());
+        glb.extend((json.len() as u32).to_le_bytes());
+        glb.extend(b"JSON");
+        glb.extend(&json);
+        glb.extend((bin.len() as u32).to_le_bytes());
+        glb.extend(b"BIN\0");
+        glb.extend(bin);
+        glb
+    }
+
     #[test]
     fn malformed_glb_is_rejected() {
         let err = import_gltf_bytes(b"not-a-glb").expect_err("invalid glb");
@@ -320,8 +467,6 @@ mod tests {
             primitive(1),
             primitive(2)
         );
-        let mut json = json.into_bytes();
-        json.resize(json.len().next_multiple_of(4), b' ');
         let mut bin = Vec::new();
         for value in [0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
             bin.extend(value.to_le_bytes());
@@ -329,17 +474,7 @@ mod tests {
         for index in [0u32, 1, 2] {
             bin.extend(index.to_le_bytes());
         }
-        let mut glb = b"glTF".to_vec();
-        glb.extend(2u32.to_le_bytes());
-        glb.extend((28 + json.len() as u32 + bin.len() as u32).to_le_bytes());
-        glb.extend((json.len() as u32).to_le_bytes());
-        glb.extend(b"JSON");
-        glb.extend(&json);
-        glb.extend((bin.len() as u32).to_le_bytes());
-        glb.extend(b"BIN\0");
-        glb.extend(&bin);
-
-        let import = import_gltf_bytes(&glb).expect("import");
+        let import = import_gltf_bytes(&glb(json, &bin)).expect("import");
         assert_eq!(import.meshes.len(), 3);
         assert_eq!(import.root_nodes[0].mesh_index, Some(0));
         assert_eq!(import.root_nodes[0].children[0].mesh_index, Some(1));
@@ -350,5 +485,71 @@ mod tests {
         // Opacity only counts if the material says so.
         assert_eq!(import.materials[1].data.base_color[3], 1.0);
         assert_eq!(import.materials[2].data.base_color[3], 0.25);
+    }
+
+    #[test]
+    fn animations_are_read_with_all_interpolations() {
+        let floats: Vec<f32> = [
+            // Times.
+            vec![0.0, 2.0],
+            // A spline from 0 to 1 that starts with a slope of 1, and stops.
+            vec![9.0, 9.0, 9.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 9.0, 9.0, 9.0],
+            // No turn, then half of one about X.
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0],
+        ]
+        .concat();
+        let bytes: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[1]}}],
+            "nodes":[{{"name":"b"}},{{"children":[0]}}],
+            "animations":[{{"channels":[
+            {{"sampler":0,"target":{{"node":0,"path":"translation"}}}},
+            {{"sampler":1,"target":{{"node":1,"path":"rotation"}}}},
+            {{"sampler":2,"target":{{"node":0,"path":"scale"}}}},
+            {{"sampler":3,"target":{{"node":1,"path":"translation"}}}}],
+            "samplers":[{{"input":0,"output":1,"interpolation":"CUBICSPLINE"}},
+            {{"input":0,"output":2,"interpolation":"STEP"}},{{"input":0,"output":3}},
+            {{"input":4,"output":3}}]}}],
+            "buffers":[{{"byteLength":{}}}],
+            "bufferViews":[{{"buffer":0,"byteLength":{}}}],
+            "accessors":[
+            {{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[2]}},
+            {{"bufferView":0,"byteOffset":8,"componentType":5126,"count":6,"type":"VEC3"}},
+            {{"bufferView":0,"byteOffset":80,"componentType":5126,"count":2,"type":"VEC4"}},
+            {{"bufferView":0,"byteOffset":8,"componentType":5126,"count":2,"type":"VEC3"}},
+            {{"bufferView":0,"byteOffset":12,"componentType":5126,"count":2,"type":"SCALAR","min":[9],"max":[9]}}]}}"#,
+            bytes.len(),
+            bytes.len()
+        );
+        let import = import_gltf_bytes(&glb(json, &bytes)).expect("import");
+        // What cannot be used does not keep the rest from being read.
+        assert_eq!(import.warnings.len(), 2);
+        let warned = |i: usize, text: &str| import.warnings[i].contains(text);
+        assert!(
+            warned(0, "`b`") && warned(0, "size"),
+            "{:?}",
+            import.warnings
+        );
+        assert!(warned(1, "do not increase"), "{:?}", import.warnings);
+        assert_eq!(import.root_nodes[0].index, Some(1));
+        let [animation] = &import.animations[..] else {
+            panic!("one animation");
+        };
+        assert_eq!(
+            (animation.name.as_str(), animation.duration),
+            ("animation-1", 2.0)
+        );
+        let at = |index: usize, time: f64| {
+            let mut transform = Transform::IDENTITY;
+            animation.channels[index].apply(time, &mut transform);
+            transform
+        };
+        let x = |time: f64| at(0, time).translation.x;
+        // Halfway, half the way and a quarter of the slope over half the length.
+        assert!((x(1.0) - 0.75).abs() < 1e-3, "{}", x(1.0));
+        assert_eq!((x(0.0), x(2.0), x(5.0)), (0.0, 1.0, 1.0));
+        assert_eq!(at(1, 1.9).rotation, Quat::IDENTITY);
+        assert_eq!(at(1, 2.0).rotation, Quat::from_xyzw(1.0, 0.0, 0.0, 0.0));
     }
 }

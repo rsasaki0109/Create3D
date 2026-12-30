@@ -6,7 +6,7 @@
 
 use c3d_core::math::Length;
 
-use crate::seam::Seam;
+use crate::seam::{Seam, Share};
 use crate::Vec3;
 
 /// Steps for directions, in widths.
@@ -63,11 +63,16 @@ impl Blend {
         for child in children {
             let other = distance(child, p);
             let seam = child.checked_sub(1).and_then(|i| self.seams[i].as_ref());
-            let share = if (least - other).abs() >= width {
-                0.0
-            } else {
-                seam.map_or(1.0, |seam| seam.share(p, width))
+            let all = Share {
+                free: 1.0,
+                ..Share::default()
             };
+            let left = if (least - other).abs() >= width {
+                Share::default()
+            } else {
+                seam.map_or(all, |seam| seam.share(p, width))
+            };
+            let share = left.free.max(left.capped);
             if share <= 0.0 {
                 if other < least {
                     (least, side) = (other, Side::Of(child));
@@ -85,14 +90,15 @@ impl Blend {
             let b = facing(child);
             // An arc between surfaces reaches as far as this from the corner. It is all of
             // the width at a right angle. Farther inside, directions jump and do not count.
-            let share = if seam.is_some() {
+            let needed = if seam.is_some() {
                 let needed = (1.0 - a.dot(b)).clamp(0.0, 1.0);
                 let depth = (-least.min(other) / (width * 0.25)).clamp(0.0, 1.0);
-                share * (needed + (1.0 - needed) * depth)
+                needed + (1.0 - needed) * depth
             } else {
-                share
+                1.0
             };
-            let k = width * share;
+            // Both tell how much of a corner there is, one at its seam and one here.
+            let k = width * share.min(needed);
             // How much the closer one counts.
             let near = if k > 0.0 {
                 (0.5 + 0.5 * (least - other).abs() / k).min(1.0)
@@ -101,7 +107,17 @@ impl Blend {
             };
             let toward = if least <= other { near } else { 1.0 - near };
             side = Side::Facing((a * toward + b * (1.0 - toward)).unit_or(a));
-            least = smooth_min(least, other, k);
+            let sharp = least.min(other);
+            let mut joined = smooth_min(least, other, k);
+            if left.capped > left.free {
+                // Fill up to the flat face at which the corner ends, but not beyond.
+                joined = joined.max(left.height).min(smooth_min(
+                    least,
+                    other,
+                    width * left.free.min(needed),
+                ));
+            }
+            least = joined.min(sharp);
         }
         least
     }

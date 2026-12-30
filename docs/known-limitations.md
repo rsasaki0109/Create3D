@@ -16,7 +16,7 @@ Create3D **0.1.10-beta** is a public prototype. Expect rough edges.
 
 ## Import
 
-- glTF: supported paths only; exotic extensions may fail with path-qualified errors.
+- glTF: supported paths only; exotic extensions may fail with path-qualified errors. Animations of position and rotation are imported; changes of scale, morph targets, and skins are not.
 - PLY / 3DGS: point cloud PLY import supports ASCII and binary little-endian (`float` + `uchar` properties); 3DGS import remains ASCII-oriented.
 - URDF: primitive visuals and external mesh references (`.stl`, `.glb`, `.gltf`, `.dae`); `package://` URIs resolve relative to the URDF directory. rospack lookup is not supported yet.
 

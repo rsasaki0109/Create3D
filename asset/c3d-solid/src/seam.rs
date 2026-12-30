@@ -19,9 +19,23 @@ pub(crate) struct Seam {
     boxes: Vec<(Vec3, Vec3)>,
     /// Flat faces at which a curve ends because both shapes do: normals and distances from
     /// the origin. Nothing is blended beyond, so that such faces stay flat.
-    ends: Vec<(Vec3, f64)>,
+    ends: Vec<Face>,
     /// How far the curves may be from the points.
     reach: f64,
+}
+
+/// A plane: its normal and distance from the origin.
+pub(crate) type Face = (Vec3, f64);
+
+/// What is left of a blend at some place.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Share {
+    /// Part of the full width.
+    pub(crate) free: f64,
+    /// The same with curves that end close by at a flat face. This must not raise the face.
+    pub(crate) capped: f64,
+    /// Height over the highest one of those faces, below 0.
+    pub(crate) height: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +63,7 @@ impl Seam {
             &(impl Fn(Vec3) -> (f64, f64) + Sync),
         ),
         (low, high): (Vec3, Vec3),
+        faces: &[Face],
         width: f64,
     ) -> Option<Self> {
         if low.cmpgt(high).any() || !(high - low).is_finite() {
@@ -92,8 +107,22 @@ impl Seam {
         let spot = |p: &Vec3| (*p / apart).round().to_array().map(|v| v as i64);
         points.sort_by(|x, y| spot(&x.0).cmp(&spot(&y.0)).then(y.1.total_cmp(&x.1)));
         points.dedup_by_key(|p| spot(&p.0));
-        let found = parallel_map(&points, |(at, _)| ends(a, b, *at, apart * 2.0));
-        let mut ends: Vec<(Vec3, f64)> = Vec::new();
+        let found = parallel_map(&points, |(at, _)| {
+            let mut found = ends(a, b, *at, apart * 2.0);
+            // The rims of both may be rounded, which hides the face from the curve.
+            for (normal, offset) in faces {
+                let depth = offset - at.dot(*normal);
+                let above = *at + *normal * (depth + apart);
+                if depth > -width * 1e-3
+                    && depth < apart * 2.0
+                    && a(above).min(b(above)) > apart * 0.5
+                {
+                    found.push((*at + *normal * depth, *normal));
+                }
+            }
+            found
+        });
+        let mut ends: Vec<Face> = Vec::new();
         // Where the ends are, to tell which points are near.
         let mut places: Vec<(Vec3, u32)> = Vec::new();
         for (place, normal) in found.into_iter().flatten() {
@@ -128,7 +157,7 @@ impl Seam {
         Some(Self::new(points, ends, reach))
     }
 
-    fn new(points: Vec<Point>, ends: Vec<(Vec3, f64)>, reach: f64) -> Self {
+    fn new(points: Vec<Point>, ends: Vec<Face>, reach: f64) -> Self {
         Self {
             boxes: boxes(&points),
             points,
@@ -149,29 +178,39 @@ impl Seam {
 
     /// Share of a blend of this width that is left at `p`: up to `width` from where the
     /// surfaces cross as much as the corner there needs, nothing from twice that.
-    pub(crate) fn share(&self, p: Vec3, width: f64) -> f64 {
+    pub(crate) fn share(&self, p: Vec3, width: f64) -> Share {
         let far = (width * 2.0 + self.reach).powi(2);
-        let mut share = 0.0;
+        let mut share = Share {
+            height: f64::NEG_INFINITY,
+            ..Share::default()
+        };
         for (group, (low, high)) in self.points.chunks(GROUP).zip(&self.boxes) {
             if p.distance_squared(p.clamp(*low, *high)) >= far {
                 continue;
             }
             for point in group {
                 let squared = p.distance_squared(point.at);
-                if squared >= far || point.weight <= share {
+                if squared >= far || point.weight <= share.free {
                     continue;
                 }
-                let beyond = |end: &u32| {
+                let height = point.ends.iter().map(|end| {
                     let (normal, offset) = self.ends[*end as usize];
-                    p.dot(normal) > offset
-                };
-                if point.ends.iter().any(beyond) {
+                    p.dot(normal) - offset
+                });
+                let height = height.fold(f64::NEG_INFINITY, f64::max);
+                if height > 0.0 {
                     continue;
                 }
                 let t = (2.0 - (squared.sqrt() - self.reach) / width).clamp(0.0, 1.0);
-                share = (point.weight * smoothstep(t)).max(share);
-                if share >= 1.0 {
-                    return 1.0;
+                let part = point.weight * smoothstep(t);
+                if point.ends.is_empty() {
+                    share.free = part.max(share.free);
+                    if part >= 1.0 {
+                        break;
+                    }
+                } else {
+                    share.capped = part.max(share.capped);
+                    share.height = height.max(share.height);
                 }
             }
         }

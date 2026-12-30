@@ -44,8 +44,12 @@ impl Project {
             clip.holds.retain(|hold| {
                 self.scene().get(hold.target).is_some() && self.scene().get(hold.by).is_some()
             });
+            clip.paths
+                .retain(|path| self.scene().get(path.entity).is_some());
         }
-        clips.retain(|clip| !clip.tracks.is_empty() || !clip.holds.is_empty());
+        clips.retain(|clip| {
+            !clip.tracks.is_empty() || !clip.holds.is_empty() || !clip.paths.is_empty()
+        });
         Ok(clips)
     }
 
@@ -358,6 +362,13 @@ impl Project {
                 scene.set_transform(track.target, joint.motion_transform())?;
             }
         }
+        for path in &clip.paths {
+            if let Some(entity) = scene.get(path.entity) {
+                let mut transform = entity.transform;
+                path.apply(time, &mut transform);
+                scene.set_transform(path.entity, transform)?;
+            }
+        }
         let mut poser = Poser::new(self.scene(), clip);
         for held in poser.held() {
             scene.set_transform(held, poser.transform(held, time))?;
@@ -385,6 +396,13 @@ impl Project {
                     !track.keys.is_empty()
                         && track.keys.iter().flatten().all(|v| v.is_finite())
                         && track.keys.windows(2).all(|w| w[0][0] < w[1][0])
+                })
+                && clip.paths.iter().all(|path| {
+                    !path.times.is_empty()
+                        && path.times.len() == path.values.count()
+                        && path.times.iter().all(|time| time.is_finite())
+                        && path.values.is_finite()
+                        && path.times.windows(2).all(|w| w[0] < w[1])
                 });
             if !sound {
                 return Err(ProjectError::Animation(format!(
@@ -396,6 +414,29 @@ impl Project {
         }
         documents.sort_by(|a, b| a.clip.name.cmp(&b.clip.name));
         Ok(documents)
+    }
+
+    /// Save a clip that came with a file, under a name that is still free. Returns that.
+    pub(crate) fn store_imported_clip(&self, mut clip: Clip) -> ProjectResult<String> {
+        let plain = |c: char| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        };
+        let name: String = clip.name.chars().take(64).map(plain).collect();
+        let name = name.trim_start_matches('.');
+        let name = if name.is_empty() { "animation" } else { name };
+        let mut number = 1;
+        clip.name = name.to_string();
+        while self.clip_path(&clip.name).exists() {
+            number += 1;
+            clip.name = format!("{name}-{number}");
+        }
+        let name = clip.name.clone();
+        self.write_clip(None, clip)?;
+        Ok(name)
     }
 
     fn write_clip(&self, model: Option<String>, clip: Clip) -> ProjectResult<()> {
@@ -620,6 +661,7 @@ mod tests {
                 keys: vec![[0.0, 0.0], [1.0, 1.0]],
             }],
             holds: Vec::new(),
+            paths: Vec::new(),
         };
         project.save_animation(clip.clone()).expect("save");
         assert_eq!(project.animation("turn").expect("clip"), clip);
@@ -720,6 +762,7 @@ mod tests {
             duration: 1.0,
             tracks,
             holds: Vec::new(),
+            paths: Vec::new(),
         };
         let scene = project.posed_scene(&clip, 0.5).expect("pose");
         let gap = place(&scene, "tool", local).distance(target);
