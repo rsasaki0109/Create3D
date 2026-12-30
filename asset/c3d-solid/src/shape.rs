@@ -4,6 +4,7 @@ use c3d_core::math::{DQuat, DVec2};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::gear::{Gear, Placed, Teeth};
 use crate::outline::{trace, OutlinePoint};
 use crate::polygon::Polygon;
 use crate::seam::Seam;
@@ -61,6 +62,7 @@ pub(crate) enum Op {
     Revolve {
         outline: Polygon,
     },
+    Gear(Gear),
     Union {
         children: Vec<Shape>,
         smooth: Blend,
@@ -169,6 +171,24 @@ enum RawOp {
     },
     Revolve {
         points: Vec<OutlinePoint>,
+    },
+    Gear {
+        teeth: u32,
+        module: f64,
+        height: f64,
+        #[serde(default)]
+        helix: f64,
+        ring: Option<f64>,
+        pressure_angle: Option<f64>,
+        backlash: Option<f64>,
+    },
+    Rack {
+        teeth: u32,
+        module: f64,
+        height: f64,
+        back: Option<f64>,
+        pressure_angle: Option<f64>,
+        backlash: Option<f64>,
     },
     Union {
         children: Vec<Value>,
@@ -317,6 +337,7 @@ impl Shape {
             Op::Capsule { radius, .. } => radius * 2.0,
             Op::Extrude { half, .. } => half * 2.0,
             Op::Tube(tube) => tube.smallest_feature(),
+            Op::Gear(gear) => gear.smallest_feature(),
             // Lost mesh detail is measured after the build instead.
             Op::Revolve { .. } | Op::Mesh { .. } => f64::INFINITY,
             Op::Union { children, .. }
@@ -362,6 +383,47 @@ impl Shape {
         }
     }
 
+    /// Gears inside this shape, always in the same order. `place` leads out of its
+    /// parent's space.
+    pub(crate) fn gears(&self) -> Vec<Placed> {
+        let mut found = Vec::new();
+        self.find_gears(&|p| p, 1.0, &mut found);
+        found
+    }
+
+    fn find_gears(&self, place: &dyn Fn(Vec3) -> Vec3, scale: f64, found: &mut Vec<Placed>) {
+        let out = |p: Vec3| place(self.rotation * (p * self.scale) + self.at);
+        let scale = scale * self.scale;
+        match &self.op {
+            Op::Gear(gear) => found.push(Placed::new(gear, out, scale)),
+            Op::Union { children, .. }
+            | Op::Difference { children, .. }
+            | Op::Intersect { children, .. } => {
+                children
+                    .iter()
+                    .for_each(|c| c.find_gears(&out, scale, found));
+            }
+            Op::Shell { child, .. } | Op::Offset { child, .. } => {
+                child.find_gears(&out, scale, found);
+            }
+            _ => {}
+        }
+    }
+
+    /// The same gears as `gears`, to change.
+    pub(crate) fn gears_mut(&mut self) -> Vec<&mut Gear> {
+        match &mut self.op {
+            Op::Gear(gear) => vec![gear],
+            Op::Union { children, .. }
+            | Op::Difference { children, .. }
+            | Op::Intersect { children, .. } => {
+                children.iter_mut().flat_map(Self::gears_mut).collect()
+            }
+            Op::Shell { child, .. } | Op::Offset { child, .. } => child.gears_mut(),
+            _ => Vec::new(),
+        }
+    }
+
     fn placed(op: Op) -> Self {
         Self {
             at: Vec3::ZERO,
@@ -388,7 +450,7 @@ impl Shape {
         let q = self.rotation;
         let v = Vec3::new(q.x, q.y, q.z);
         let v = -flip(v);
-        let rotation = DQuat::from_xyzw(v.x, v.y, v.z, q.w);
+        let mut rotation = DQuat::from_xyzw(v.x, v.y, v.z, q.w);
         let all = |children: &[Shape]| children.iter().map(|c| c.mirrored(axis)).collect();
         let op = match &self.op {
             Op::Capsule { from, to, radius } => Op::Capsule {
@@ -407,6 +469,12 @@ impl Shape {
             Op::Revolve { outline } => Op::Revolve {
                 outline: outline.map(|p| DVec2::new(p.x, flip(Vec3::new(0.0, p.y, 0.0)).y)),
             },
+            Op::Gear(gear) => {
+                if gear.is_rack() && matches!(axis, Axis::Z) {
+                    rotation *= DQuat::from_rotation_y(std::f64::consts::PI);
+                }
+                Op::Gear(gear.mirrored(axis as usize))
+            }
             Op::Union { children, smooth } => Op::Union {
                 children: all(children),
                 smooth: smooth.map(flip),
@@ -483,6 +551,7 @@ impl Op {
                 let q = DVec2::new(DVec2::new(p.x, p.z).length(), p.y);
                 outline.distance(q, true)
             }
+            Op::Gear(gear) => gear.distance(p),
             Op::Union { children, smooth } => joined(children, smooth, Join::Union, p),
             Op::Intersect { children, smooth } => joined(children, smooth, Join::Intersect, p),
             Op::Difference { children, smooth } => joined(children, smooth, Join::Difference, p),
@@ -539,6 +608,7 @@ impl Op {
                 from.max(*to) + Vec3::splat(*radius),
             ),
             Op::Tube(tube) => tube.bounds(),
+            Op::Gear(gear) => gear.bounds(),
             Op::Extrude { outline, half } => {
                 let (lo, hi) = polygon(outline);
                 (lo.extend(-half), hi.extend(*half))
@@ -886,6 +956,45 @@ fn parse(
             Op::Revolve {
                 outline: trace(&points, true).map_err(fail)?,
             }
+        }
+        RawOp::Gear {
+            teeth,
+            module,
+            height,
+            helix,
+            ring,
+            pressure_angle,
+            backlash,
+        } => {
+            let teeth = Teeth {
+                teeth,
+                module,
+                height,
+                pressure_angle,
+                backlash,
+            };
+            let gear = match ring {
+                Some(radius) => Gear::ring(&teeth, helix, radius),
+                None => Gear::wheel(&teeth, helix),
+            };
+            Op::Gear(gear.map_err(fail)?)
+        }
+        RawOp::Rack {
+            teeth,
+            module,
+            height,
+            back,
+            pressure_angle,
+            backlash,
+        } => {
+            let teeth = Teeth {
+                teeth,
+                module,
+                height,
+                pressure_angle,
+                backlash,
+            };
+            Op::Gear(Gear::rack(&teeth, back.unwrap_or(2.0 * module)).map_err(fail)?)
         }
         RawOp::Union { children, smooth } => {
             blend(smooth)?;

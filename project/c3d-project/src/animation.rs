@@ -155,7 +155,7 @@ impl Project {
                 })
             })
             .collect();
-        let solved = solve(&links, &known, &goals, &[], duration).map_err(fail)?;
+        let solved = solve(&links, &known, &goals, &[], &[], duration).map_err(fail)?;
         Ok(solved
             .into_iter()
             .map(|track| Track {

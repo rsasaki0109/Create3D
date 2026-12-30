@@ -42,6 +42,8 @@ shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
 | `tube` | `points: [[x,y,z],...]` its center line passes through, `radius` or a list with one per point, `wall`, `ends`, `curved`; see Tubes |
 | `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered; see Outlines |
 | `revolve` | `points: [[radius,y],...]` closed outline spun around Y; see Outlines |
+| `gear` | `teeth`, `module`, `height` (along the axis Y), `helix`, `ring`, `pressure_angle`, `backlash`; see Gears |
+| `rack` | `teeth`, `module`, `height` (along Y), `back`; see Gears |
 
 ### Outlines: curves and rounded corners
 
@@ -76,6 +78,31 @@ shape's own origin) and `scale: s`. Order: scale, rotate, then move to `at`.
   of the pot, and a second tube with the same points and smaller radii. Let that one
   reach a little farther at both ends, so that it cuts all the way through.
 - Keep bends wider than the radius. Where it bends more tightly, the tube runs into itself.
+
+### Gears
+
+```json
+{ "name": "pinion", "joint": { "type": "revolute", "axis": "z" },
+  "shape": { "op": "gear", "teeth": 12, "module": 0.002, "height": 0.01, "rotate": [90, 0, 0] } },
+{ "name": "wheel", "geared": { "to": "pinion" },
+  "joint": { "type": "revolute", "axis": "z", "at": ["=0.002 * (12 + 36) / 2", 0, 0] },
+  "shape": { "op": "gear", "teeth": 36, "module": 0.002, "height": 0.01, "rotate": [90, 0, 0],
+             "at": ["=0.002 * (12 + 36) / 2", 0, 0] } }
+```
+
+- Do not draw teeth yourself. Gears of the same `module` run together, whatever their numbers of
+  teeth. The pitch diameter is `module * teeth`; teeth reach one `module` beyond it, and gaps 1.25
+  below it. Centers are `module * (a + b) / 2` apart, and `(a - b)` inside a ring.
+- `ring: 0.06` makes a ring of that outer radius, with teeth inside.
+- `helix` slants the teeth, in degrees. Two gears side by side need opposite values, a gear in its
+  ring the same. For herringbone gears, stack two halves with opposite `helix`.
+- A `rack` is a straight bar along X with teeth toward -Z, upwards after `"rotate": [90, 0, 0]`. The
+  pitch line goes through its origin, `module * teeth / 2` from the center of its gear. `back` is
+  the thickness below the teeth.
+- `backlash` is the gap between teeth, by default 0.05 modules. For 3D printing, give each gear
+  about 0.0002. Cut holes and spokes with `difference`, and join a hub or a second gear with `union`.
+- A `resolution` of 4 per tooth is the least, 6 or more looks good. Make gears parts of their own.
+- `geared` turns the teeth to fit into each other and makes the gears move together, see Geared.
 
 ## Surfaces
 
@@ -149,8 +176,8 @@ also repeated goes with the copy of the same number.
   beyond the keys), `linear` (constant speed, for spinning), `step` (jumps).
 - `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
   as `center + swing * sin(...)`, with whole `cycles` per clip. It always loops cleanly.
-- `reach` moves a point and works out the joints itself, and `pin` makes the joints of a crank
-  drive or any other linkage follow; see below.
+- `reach` moves a point and works out the joints itself, `pin` makes the joints of a crank
+  drive or any other linkage follow, and `geared` those of gears, belts, and screws; see below.
 - To loop with `keys`, end in the pose you start in, or on whole turns.
 - Check motion with `render` and `animation`; the image after a build shows the rest pose.
 - Tools call the animation `<recipe name>.<animation name>`.
@@ -219,6 +246,30 @@ the joints in the loop follow whatever moves one of them. Do not compute their k
   joint is at its limits. `check_motion` without an animation shows how far each joint of a
   linkage can go, with the others following (`along`).
 - See `samples/recipes/engine.json`.
+
+### Geared: gears, racks, belts, screws
+
+```json
+{ "name": "planet", "repeat": 3, "parent": "carrier", "geared": [{ "to": "sun" }, { "to": "ring" }], ... }
+{ "name": "pulley", "geared": { "to": "motor", "ratio": 0.5 }, ... }
+{ "name": "lid", "geared": { "to": "lid", "joint": "rise", "to_joint": "turn", "ratio": "=0.004 / 360" },
+  "joint": [{ "name": "rise", "type": "prismatic", "axis": "y" }, { "name": "turn", "type": "revolute", "axis": "y" }], ... }
+```
+
+- Between parts with a `gear` or `rack`, `{ "to": ... }` is enough. The gears that fit are found, also
+  among several on one part. The teeth of this part are turned until they fit, and the ratio comes
+  from the numbers of teeth. The build says what is wrong if gears do not fit.
+- Every gear needs a `revolute` joint `at` its center, a rack a `prismatic` one, unless it stands
+  still. Then give a track to one joint of the train, and the others follow. Do not compute their keys.
+- With `ratio`, for belts, chains, bevel and worm gears, screws, or two jaws, this joint moves by
+  `ratio` times the value of the other, in degrees or meters. Negative turns the other way. Teeth
+  are not fitted then. For parts with a list of joints, `joint` and `to_joint` name them.
+- Planetary gears: put the planets on a carrier and gear them to sun and ring. Two of sun, carrier,
+  and ring decide the third: leave out the `joint` of what stands still, or give it
+  `"keys": [[0, 0]]`. The teeth of the ring are `sun + 2 * planet`, and for even spacing
+  `sun + ring` must be divisible by the number of planets.
+- Gears drive linkages with `pin` and the other way round.
+- See `samples/recipes/planetary.json` and `clock.json`.
 
 ### Held: pick up, carry, put down
 

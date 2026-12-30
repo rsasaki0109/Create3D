@@ -7,11 +7,13 @@
 #![warn(missing_docs)]
 
 mod bake;
+mod gearing;
 mod hold;
 mod motion;
 mod reach;
 
 pub use bake::{bake, Channel, NodeAnimation, Values};
+pub use gearing::Gearing;
 pub use hold::{check_holds, Held, Hold};
 pub use motion::{Motion, Wave};
 pub use reach::{drive, solve, Aim, Goal, Link, LinkJoint, Pin, Reach, Stride};

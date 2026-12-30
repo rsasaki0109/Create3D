@@ -1126,3 +1126,197 @@ fn a_shape_reduced_to_a_place_is_the_same_there() {
         }
     }
 }
+
+/// Sun, planets on a carrier, and a ring that stands still.
+fn planetary(planets: u32) -> Value {
+    json!([
+        { "name": "ring", "shape": { "op": "gear", "teeth": 48, "module": 1, "height": 4, "ring": 28 } },
+        { "name": "sun", "joint": { "type": "revolute", "axis": "y" },
+          "shape": { "op": "gear", "teeth": 12, "module": 1, "height": 4 } },
+        { "name": "carrier", "joint": { "type": "revolute", "axis": "y" },
+          "shape": { "op": "cylinder", "radius": 15, "height": 1, "at": [0, -4, 0] } },
+        { "name": "planet", "repeat": planets, "parent": "carrier",
+          "geared": [{ "to": "sun" }, { "to": "ring" }],
+          "joint": { "type": "revolute", "axis": "y",
+                     "at": [format!("=15 * cos(360 / {planets} * i)"), 0, format!("=15 * sin(360 / {planets} * i)")] },
+          "shape": { "op": "gear", "teeth": 18, "module": 1, "height": 4,
+                     "at": [format!("=15 * cos(360 / {planets} * i)"), 0, format!("=15 * sin(360 / {planets} * i)")] } }
+    ])
+}
+
+fn gears(parts: Value, animations: Value) -> Result<Vec<Clip<String>>, SolidError> {
+    let recipe = Recipe::from_value(json!({
+        "name": "g", "resolution": 32, "parts": parts, "animations": animations
+    }))
+    .expect("recipe");
+    recipe.animations(&recipe.parts(&no_meshes)?)
+}
+
+fn end(clip: &Clip<String>, part: &str) -> f64 {
+    let track = clip.tracks.iter().find(|t| t.target == part);
+    track.map_or(0.0, |t| t.sample(clip.duration, clip.duration).to_degrees())
+}
+
+#[test]
+fn gears_find_their_ratio_and_place() {
+    let run = json!([{ "name": "run", "duration": 1, "tracks": [
+        { "part": "sun", "keys": [[0, 0], [1, 600]], "ease": "linear" }] }]);
+    let clips = gears(planetary(3), run.clone()).expect("build");
+    // One turn of the carrier takes 1 + ring / sun = 5 turns of the sun.
+    assert!((end(&clips[0], "carrier") - 120.0).abs() < 1e-6);
+    // Against the carrier, planets roll in the ring.
+    assert!((end(&clips[0], "planet_1") - -120.0 * 48.0 / 18.0).abs() < 1e-6);
+    let error = gears(planetary(7), run).expect_err("teeth collide");
+    assert!(
+        error.message.contains("divisible by the number"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn teeth_never_overlap_while_gears_turn() {
+    let recipe = Recipe::from_value(json!({ "name": "g", "parts": planetary(3) })).expect("recipe");
+    let parts = recipe.parts(&no_meshes).expect("parts");
+    let shape = |name: &str| {
+        let part = parts.iter().find(|p| p.name == name).expect("part");
+        part.shape.clone().expect("shape")
+    };
+    let (sun, planet, ring) = (shape("sun"), shape("planet_1"), shape("ring"));
+    let spin = |p: Vec3, center: Vec3, degrees: f64| {
+        c3d_core::math::DQuat::from_rotation_y(degrees.to_radians()) * (p - center) + center
+    };
+    let center = Vec3::new(-7.5, 0.0, 15.0 * 60f64.to_radians().sin());
+    for step in 0..12 {
+        // Seen from the carrier, one tooth in all.
+        let turn = 30.0 / 12.0 * f64::from(step);
+        let mut most = f64::NEG_INFINITY;
+        for i in 0..200 * 200 {
+            let spot = Vec3::new(f64::from(i % 200) - 99.5, 0.0, f64::from(i / 200) - 99.5);
+            let p = center + spot * 0.1;
+            let a = planet.distance(spin(p, center, turn * 12.0 / 18.0));
+            let b = sun.distance(spin(p, Vec3::ZERO, -turn));
+            let c = ring.distance(spin(p, Vec3::ZERO, turn * 12.0 / 48.0));
+            most = most.max((-a).min((-b).max(-c)));
+        }
+        assert!(most < 0.0, "step {step}: {most}");
+    }
+}
+
+#[test]
+fn trains_racks_belts_and_screws_go_along() {
+    let hinge = |x: f64, z: f64| json!({ "type": "revolute", "axis": "y", "at": [x, 0, z] });
+    let gear = |teeth: u32, at: [f64; 3]| json!({ "op": "gear", "teeth": teeth, "module": 2, "height": 4, "at": at });
+    let parts = json!([
+        { "name": "motor", "joint": hinge(0.0, 0.0), "shape": gear(10, [0.0, 0.0, 0.0]) },
+        // Two gears on one part. Those that fit are found, also in mirrored shapes.
+        { "name": "middle", "joint": hinge(50.0, 0.0), "geared": { "to": "motor" },
+          "shape": { "op": "union", "children": [
+            { "op": "intersect", "at": [50, 0, 0], "children": [
+              { "op": "mirror", "axis": "x", "child": gear(40, [0.0, 0.0, 0.0]) },
+              { "op": "box", "size": [200, 200, 200] }] },
+            gear(12, [50.0, 4.0, 0.0])] } },
+        { "name": "rack", "joint": { "type": "prismatic", "axis": "x" }, "geared": { "to": "middle" },
+          "shape": { "op": "rack", "teeth": 9, "module": 2, "height": 4, "at": [50, 4, 12] } },
+        { "name": "belt", "joint": hinge(0.0, 90.0), "geared": { "to": "motor", "ratio": 0.5 },
+          "shape": { "op": "sphere", "radius": 1 } },
+        { "name": "screw", "geared": { "to": "screw", "joint": "rise", "to_joint": "turn", "ratio": 0.01 },
+          "joint": [{ "name": "rise", "type": "prismatic", "axis": "y" },
+                    { "name": "turn", "type": "revolute", "axis": "y" }],
+          "shape": { "op": "sphere", "radius": 1 } }
+    ]);
+    let run = |part: &str, joint: Option<&str>| {
+        json!([{ "name": "run", "duration": 1, "tracks": [
+            { "part": part, "keys": [[0, 0], [0.4, 100], [1, 360]] }] }])
+        .as_array_mut()
+        .map(|clips| {
+            if let Some(joint) = joint {
+                clips[0]["tracks"][0]["joint"] = json!(joint);
+            }
+            json!(clips)
+        })
+        .expect("list")
+    };
+    let clips = gears(parts.clone(), run("motor", None)).expect("build");
+    let clip = &clips[0];
+    assert!((end(clip, "middle") - -90.0).abs() < 1e-9);
+    assert!((end(clip, "belt") - 180.0).abs() < 1e-9);
+    // A quarter turn of a wheel with radius 12, along -X where it touches the rack.
+    let rack = end(clip, "rack").to_radians();
+    assert!(
+        (rack - -12.0 * std::f64::consts::FRAC_PI_2).abs() < 1e-9,
+        "{rack}"
+    );
+    // Keys are kept as they are written.
+    assert!(clip.tracks.iter().all(|t| t.keys.len() == 3));
+
+    let clips = gears(parts, run("screw", Some("turn"))).expect("build");
+    let rise = clips[0].tracks.iter().find(|t| t.target == "screw_rise");
+    assert!((rise.expect("track").keys[2][1] - 3.6).abs() < 1e-9);
+}
+
+#[test]
+fn gears_that_do_not_fit_are_explained() {
+    let error = |second: Value| {
+        let mut second = second;
+        let object = second.as_object_mut().expect("part");
+        object.insert("name".into(), json!("b"));
+        object
+            .entry("geared")
+            .or_insert_with(|| json!({ "to": "a" }));
+        object
+            .entry("joint")
+            .or_insert_with(|| json!({ "type": "revolute", "axis": "y", "at": [25, 0, 0] }));
+        let parts = json!([
+            { "name": "a", "joint": { "type": "revolute", "axis": "y" },
+              "shape": { "op": "gear", "teeth": 20, "module": 1, "height": 4 } },
+            second
+        ]);
+        gears(parts, json!([])).expect_err("must fail").to_string()
+    };
+    let gear = |extra: Value| {
+        let mut gear =
+            json!({ "op": "gear", "teeth": 30, "module": 1, "height": 4, "at": [25, 0, 0] });
+        let object = gear.as_object_mut().expect("shape");
+        object.extend(extra.as_object().expect("object").clone());
+        gear
+    };
+    let shape = |extra: Value| error(json!({ "shape": gear(extra) }));
+    assert!(shape(json!({ "at": [27, 0, 0] })).contains("should be 25.000000 apart"));
+    assert!(shape(json!({ "at": [25, 9, 0] })).contains("same height"));
+    assert!(shape(json!({ "module": 1.1 })).contains("same `module`"));
+    assert!(shape(json!({ "helix": 10 })).contains("opposite `helix`"));
+    assert!(shape(json!({ "rotate": [90, 0, 0] })).contains("not parallel"));
+    assert!(shape(json!({ "pressure_angle": 25 })).contains("pressure_angle"));
+    assert!(shape(json!({ "teeth": 3 })).contains("`teeth`"));
+    assert!(shape(json!({ "ring": 10 })).contains("`ring`"));
+    let ball = json!({ "op": "sphere", "radius": 1 });
+    assert!(error(json!({ "shape": ball })).contains("no `gear`"));
+    let off = json!({ "type": "revolute", "axis": "y" });
+    assert!(error(json!({ "shape": gear(json!({})), "joint": off })).contains("center"));
+    let itself = json!({ "to": "b", "ratio": 2 });
+    assert!(error(json!({ "shape": ball, "geared": itself })).contains("itself"));
+}
+
+#[test]
+fn gears_mesh_into_closed_solids() {
+    for extra in [json!({}), json!({ "helix": 25 }), json!({ "ring": 14 })] {
+        let mut shape = json!({ "op": "gear", "teeth": 20, "module": 1, "height": 4 });
+        let object = shape.as_object_mut().expect("shape");
+        object.extend(extra.as_object().expect("object").clone());
+        let built = build_at(shape, 96);
+        assert_eq!(built.report.mesh.shells, 1);
+        let volume = built.report.mesh.volume;
+        // Teeth and gaps are about even around the pitch circle.
+        let disc = std::f64::consts::PI * 100.0 * 4.0;
+        let expected = if extra.get("ring").is_some() {
+            std::f64::consts::PI * 14.0 * 14.0 * 4.0 - disc
+        } else {
+            disc
+        };
+        assert!((volume / expected - 1.0).abs() < 0.06, "{extra}: {volume}");
+    }
+    let rack = json!({ "op": "rack", "teeth": 5, "module": 1, "height": 4 });
+    let built = build_at(rack, 96);
+    assert_eq!(built.report.mesh.shells, 1);
+}

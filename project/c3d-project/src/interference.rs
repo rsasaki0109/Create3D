@@ -1,6 +1,6 @@
 //! Finds parts that run into each other when joints move.
 
-use c3d_animation::{drive, Clip, Interpolation, Pin, Track};
+use c3d_animation::{drive, Clip, Gearing, Interpolation, Pin, Track};
 use c3d_asset_mesh::MeshAssetData;
 use c3d_core::math::{DMat4, DVec3, Mat4};
 use c3d_core::parallel::parallel_map;
@@ -774,11 +774,12 @@ pub(crate) fn steps(scene: &SceneDoc, clip: &Clip) -> (usize, f64) {
 
 type NamedJoint<'a> = (EntityId, &'a RobotJoint);
 
-/// The skeleton of a scene, with pins that make joints move together.
+/// The skeleton of a scene, with pins and gears that make joints move together.
 struct Linkage {
     entities: Vec<EntityId>,
     links: Vec<c3d_animation::Link>,
     pins: Vec<Pin>,
+    gearings: Vec<Gearing>,
 }
 
 /// Poses while one joint moves through its range.
@@ -804,6 +805,17 @@ impl Linkage {
                 Some(Pin { links, at, slide })
             })
             .collect();
+        let gearings = project
+            .gearings(rest)?
+            .into_iter()
+            .filter_map(|([a, b], terms)| {
+                let terms = terms.into_iter().map(|(id, f)| Some((index_of(id)?, f)));
+                Some(Gearing {
+                    links: [index_of(a)?, index_of(b)?],
+                    terms: terms.collect::<Option<_>>()?,
+                })
+            })
+            .collect();
         let mut links = project.links(rest);
         for joint in links.iter_mut().filter_map(|link| link.joint.as_mut()) {
             joint.position = 0.0;
@@ -811,6 +823,7 @@ impl Linkage {
         Ok(Self {
             links,
             pins,
+            gearings,
             entities,
         })
     }
@@ -822,7 +835,7 @@ impl Linkage {
             .map(|i| end * i as f64 / steps.max(1) as f64)
             .collect();
         link.map_or_else(Vec::new, |link| {
-            drive(&self.links, &self.pins, link, &values)
+            drive(&self.links, &self.pins, &self.gearings, link, &values)
         })
     }
 
@@ -880,7 +893,12 @@ impl Linkage {
         Ok(Sweep {
             values: poses.iter().map(|joints| joints[0].1).collect(),
             scenes,
-            joints: tracks.iter().skip(1).map(|track| track.target).collect(),
+            joints: tracks
+                .iter()
+                .skip(1)
+                .filter(|track| track.keys.iter().any(|key| key[1] != 0.0))
+                .map(|track| track.target)
+                .collect(),
             clip: Clip {
                 name: "range".into(),
                 duration,
@@ -1188,6 +1206,43 @@ mod tests {
             (tray.gap_when_taken.expect("gap") - 0.5).abs() < 0.02,
             "{tray:?}"
         );
+    }
+
+    #[test]
+    fn geared_joints_go_along_and_wrong_ratios_collide() {
+        let check = |geared: Value| {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let mut project = Project::create(temp.path().join("p"), "t").expect("project");
+            let recipe = Recipe::from_value(json!({ "name": "g", "resolution": 64, "parts": [
+                { "name": "a", "joint": { "type": "revolute", "axis": "y" },
+                  "shape": { "op": "gear", "teeth": 12, "module": 0.1, "height": 0.2 } },
+                { "name": "b", "geared": geared,
+                  "joint": { "type": "revolute", "axis": "y", "at": [1.8, 0, 0], "limits": [-60, 60] },
+                  "shape": { "op": "gear", "teeth": 24, "module": 0.1, "height": 0.2, "at": [1.8, 0, 0] } }
+              ], "animations": [{ "name": "run", "duration": 1, "tracks": [
+                { "part": "a", "keys": [[0, 0], [1, 90]] }] }] }))
+            .expect("recipe");
+            project
+                .build_model(&mut UlidGenerator::new(), &recipe)
+                .expect("build");
+            let clip = project.animations().expect("clips").pop();
+            [None, clip.as_ref()]
+                .map(|clip| project.check_interference(clip, Some(0.01)).expect("check"))
+        };
+        let [alone, run] = check(json!({ "to": "a" }));
+        assert_eq!(run.collisions, []);
+        assert_eq!(run.overlaps_at_rest, []);
+        assert_eq!(alone.collisions, []);
+        let range = &alone.joint_ranges[0];
+        assert_eq!(range.along, ["g/b"]);
+        // The second gear stops the first at its limits.
+        assert!(
+            (range.free[1] - 120.0).abs() < 6.0,
+            "stops at {}",
+            range.free[1]
+        );
+        let [_, run] = check(json!([{ "to": "a", "ratio": -0.4 }]));
+        assert!(!run.collisions.is_empty() || !run.overlaps_at_rest.is_empty());
     }
 
     #[test]
