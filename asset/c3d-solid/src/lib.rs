@@ -17,6 +17,7 @@ mod gear;
 mod local;
 mod mesher;
 mod outline;
+mod paint;
 mod polygon;
 mod recipe;
 mod seam;
@@ -191,7 +192,18 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
     let solid = mesher::polygonize(shape, part.resolution)
         .map_err(|message| SolidError::new(&part.path, message))?;
     let cell_size = solid.cell_size;
-    let indexed = decimate::decimate(solid.mesh, cell_size * 0.2);
+    let mut warnings = Vec::new();
+    let mut fine = solid.mesh;
+    let areas: Vec<_> = part.areas().collect();
+    let mut looks = Vec::new();
+    if !areas.is_empty() {
+        let (found, unseen) = paint::apply(&mut fine, shape, &areas, cell_size);
+        looks = found;
+        warnings.extend(unseen.into_iter().map(|path| {
+            format!("the color of `{path}` is not seen: it is on no surface of the part")
+        }));
+    }
+    let indexed = decimate::decimate(fine, cell_size * 0.2);
     let report = analyze::analyze_indexed(&indexed);
 
     let centers = indexed.triangles.iter().map(|t| {
@@ -203,7 +215,8 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         .into_iter()
         .fold(0.0, f64::max);
 
-    let mut warnings = Vec::new();
+    let whole = local::Local::whole(shape);
+    warnings.extend(shape.folds(&|p, size| whole.distance(p).abs() < size));
     let smallest = shape.smallest_feature();
     if smallest < cell_size * 2.0 {
         warnings.push(format!(
@@ -226,7 +239,8 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         .into_iter()
         .filter(|p| shape.distance(*p).abs() < cell_size * 1e-3)
         .collect();
-    let mesh = shading::render_mesh(&indexed, shape, cell_size, part.surface.texture.as_ref());
+    let mut mesh = shading::render_mesh(&indexed, shape, cell_size, part.surface.texture.as_ref());
+    mesh.areas = shading::areas(&indexed, &looks, &part.surface);
     if report.watertight && !analyze_mesh(&mesh).watertight {
         warnings.push(
             "the solid touches itself along an edge or at a point, which slicers and physics \
@@ -263,6 +277,8 @@ pub(crate) use c3d_core::math::DVec3 as Vec3;
 pub(crate) struct Indexed {
     pub positions: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,
+    /// Look of each triangle, 0 being that of the part. Empty if all have that.
+    pub labels: Vec<u32>,
 }
 
 #[cfg(test)]

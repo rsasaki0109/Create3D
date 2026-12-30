@@ -158,14 +158,27 @@ fn export_entity_tree(
         ctx.stats.mesh_count += 1;
         let material_path = format!("{prim_path}/SurfaceMaterial");
         let mesh_block = format_mesh_block(&mesh, &material, &material_path, indent + 1)?;
-        let material_block = format_material_block(
-            &material,
-            &material_path,
-            ctx.texture_loader,
-            ctx.output,
-            ctx.texture_paths,
-            indent + 1,
-        )?;
+        let mut material_block = String::new();
+        let areas = mesh.areas.iter().enumerate().map(|(i, area)| {
+            let look = MaterialAssetData {
+                base_color: area.color,
+                metallic: area.metallic,
+                roughness: area.roughness,
+                emissive: area.emissive,
+                ..MaterialAssetData::default()
+            };
+            (area_material(&material_path, i), look)
+        });
+        for (path, material) in std::iter::once((material_path.clone(), material)).chain(areas) {
+            material_block.push_str(&format_material_block(
+                &material,
+                &path,
+                ctx.texture_loader,
+                ctx.output,
+                ctx.texture_paths,
+                indent + 1,
+            )?);
+        }
         (Some(mesh_block), Some(material_block))
     } else {
         (None, None)
@@ -238,6 +251,11 @@ fn export_entity_tree(
     block.push_str(&format!("{pad}}}\n"));
     ctx.stats.prim_count += 1;
     Ok(Some(block))
+}
+
+/// Path of the material for one of a mesh's areas.
+fn area_material(material_path: &str, area: usize) -> String {
+    format!("{material_path}_{}", area + 1)
 }
 
 fn turns(channel: &Channel) -> bool {
@@ -324,6 +342,36 @@ fn format_mesh_block(
         fmt_f32(color[1]),
         fmt_f32(color[2])
     ));
+    if !mesh.areas.is_empty() {
+        block.push_str(&format!(
+            "{inner}uniform token subsetFamily:materialBind:familyType = \"nonOverlapping\"\n"
+        ));
+    }
+    let mut start = triangle_count as u32;
+    for area in &mesh.areas {
+        start -= area.triangles;
+    }
+    for (i, area) in mesh.areas.iter().enumerate() {
+        let faces: Vec<u32> = (start..start + area.triangles).collect();
+        start += area.triangles;
+        let faces = format_usda_int_array(&faces);
+        let material = area_material(material_path, i);
+        let deeper = "    ".repeat(indent + 2);
+        block.push_str(&format!(
+            "
+{inner}def GeomSubset \"Area_{}\" (
+{deeper}prepend apiSchemas = [\"MaterialBindingAPI\"]
+{inner})
+{inner}{{
+{deeper}uniform token elementType = \"face\"
+{deeper}uniform token familyName = \"materialBind\"
+{deeper}int[] indices = {faces}
+{deeper}rel material:binding = <{material}>
+{inner}}}
+",
+            i + 1
+        ));
+    }
     block.push_str(&format!("{pad}}}\n"));
     Ok(block)
 }
@@ -344,7 +392,8 @@ fn format_material_block(
     let inner = "    ".repeat(indent + 1);
     let deeper = "    ".repeat(indent + 2);
 
-    let mut block = format!("{pad}def Material \"SurfaceMaterial\"\n{pad}{{\n");
+    let name = material_path.rsplit('/').next().unwrap_or(material_path);
+    let mut block = format!("{pad}def Material \"{name}\"\n{pad}{{\n");
     block.push_str(&format!(
         "{inner}token outputs:surface.connect = <{material_path}/PreviewSurface.outputs:surface>\n\n"
     ));
@@ -654,6 +703,7 @@ mod tests {
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             tangents: Vec::new(),
             indices: vec![0, 1, 2],
+            areas: Vec::new(),
         };
         let material = MaterialAssetData {
             version: 1,

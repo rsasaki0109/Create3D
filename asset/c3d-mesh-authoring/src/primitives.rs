@@ -46,6 +46,7 @@ pub fn unit_cube() -> MeshAssetData {
         normals: Vec::new(),
         uvs,
         indices,
+        areas: Vec::new(),
         tangents: Vec::new(),
     }
 }
@@ -86,6 +87,7 @@ pub fn plane(width: f32, depth: f32, subdivisions: u32) -> MeshAssetData {
         normals: Vec::new(),
         uvs,
         indices,
+        areas: Vec::new(),
         tangents: Vec::new(),
     }
 }

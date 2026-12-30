@@ -2,11 +2,12 @@ use std::sync::Arc;
 
 use c3d_core::math::{DQuat, DVec2, Length};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::blend::{smooth_min, Blend};
 use crate::gear::{Gear, Placed, Teeth};
 use crate::outline::{trace, OutlinePoint};
+use crate::paint::{Area, Look, Paint};
 use crate::polygon::Polygon;
 use crate::seam::{Face, Seam};
 use crate::tube::Tube;
@@ -30,6 +31,7 @@ pub struct Shape {
     rotation: DQuat,
     pub(crate) scale: f64,
     pub(crate) op: Op,
+    paint: Option<Arc<Paint>>,
 }
 
 #[derive(Debug, Clone)]
@@ -408,6 +410,89 @@ impl Shape {
         }
     }
 
+    fn parts(&self) -> Vec<&Shape> {
+        match &self.op {
+            Op::Union { children, .. }
+            | Op::Difference { children, .. }
+            | Op::Intersect { children, .. } => children.iter().collect(),
+            Op::Shell { child, .. } | Op::Offset { child, .. } => vec![child],
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn has_paint(&self) -> bool {
+        self.paint.is_some() || self.parts().into_iter().any(Self::has_paint)
+    }
+
+    /// Areas of the surface with a look of their own. Later ones cover earlier ones.
+    pub(crate) fn areas(&self) -> Vec<Area> {
+        let mut found = Vec::new();
+        self.find_areas(&|shape| shape, false, &mut found);
+        found
+    }
+
+    fn find_areas(&self, place: &dyn Fn(Shape) -> Shape, skin: bool, found: &mut Vec<Area>) {
+        if let Some(paint) = &self.paint {
+            found.push(Area {
+                shape: place(self.clone()),
+                skin,
+                free: false,
+                paint: (**paint).clone(),
+            });
+        }
+        let within = |shape: Shape| {
+            let op = match &self.op {
+                Op::Offset { distance, .. } => Op::Offset {
+                    child: Box::new(shape),
+                    distance: *distance,
+                },
+                _ => Op::Union {
+                    children: vec![shape],
+                    smooth: Blend::default(),
+                },
+            };
+            place(Shape {
+                at: self.at,
+                scale: self.scale,
+                ..Shape::placed(op).with_rotation(self.rotation)
+            })
+        };
+        let cuts = matches!(self.op, Op::Difference { .. } | Op::Intersect { .. });
+        for (i, child) in self.parts().into_iter().enumerate() {
+            // What cuts colors the cut faces, not what is left inside of it.
+            child.find_areas(&within, skin || (cuts && i > 0), found);
+        }
+    }
+
+    /// A shape that only colors what is in or on it.
+    pub(crate) fn as_paint(&self) -> Option<Area> {
+        Some(Area {
+            shape: self.clone(),
+            skin: false,
+            free: true,
+            paint: (**self.paint.as_ref()?).clone(),
+        })
+    }
+
+    /// Where tubes fold into themselves in plain sight, in words.
+    pub(crate) fn folds(&self, visible: &dyn Fn(Vec3, f64) -> bool) -> Vec<String> {
+        let out = |p: Vec3| self.rotation * (p * self.scale) + self.at;
+        let mut found = Vec::new();
+        if let Op::Tube(tube) = &self.op {
+            let seen = |p: Vec3, size: f64| visible(out(p), size * self.scale);
+            found.extend(tube.folds(&seen));
+        }
+        let seen = |p: Vec3, size: f64| visible(out(p), size * self.scale);
+        for child in self.parts() {
+            for fold in child.folds(&seen) {
+                if !found.contains(&fold) {
+                    found.push(fold);
+                }
+            }
+        }
+        found
+    }
+
     /// The same gears as `gears`, to change.
     pub(crate) fn gears_mut(&mut self) -> Vec<&mut Gear> {
         match &mut self.op {
@@ -429,6 +514,7 @@ impl Shape {
             rotation: DQuat::IDENTITY,
             scale: 1.0,
             op,
+            paint: None,
         }
     }
 
@@ -505,6 +591,7 @@ impl Shape {
         Self {
             at: flip(self.at),
             scale: self.scale,
+            paint: self.paint.clone(),
             ..Self::placed(op).with_rotation(rotation)
         }
     }
@@ -808,6 +895,7 @@ fn parse(
             .filter(|s| *s > 0.0)
             .ok_or_else(|| fail("`scale` must be one positive number (uniform)".into()))?,
     };
+    let paint = parse_paint(object, path)?.map(Arc::new);
     let raw: RawOp = serde_json::from_value(value).map_err(|err| fail(err.to_string()))?;
 
     let positive = |values: &[(&str, f64)]| -> Result<(), SolidError> {
@@ -1093,8 +1181,54 @@ fn parse(
     Ok(Shape {
         at,
         scale,
+        paint,
         ..Shape::placed(op).with_rotation(rotation)
     })
+}
+
+/// Take the look of a shape out of its description.
+fn parse_paint(object: &mut Map<String, Value>, path: &str) -> Result<Option<Paint>, SolidError> {
+    let mut take = |key: &str| object.remove(key);
+    let fields = ["color", "metallic", "roughness", "emissive"].map(|key| (key, take(key)));
+    let [(_, color), others @ ..] = fields;
+    let Some(color) = color else {
+        return match others.iter().find(|(_, value)| value.is_some()) {
+            Some((key, _)) => Err(SolidError::new(
+                path,
+                format!("`{key}` of a shape needs a `color` too, or belongs to the part"),
+            )),
+            None => Ok(None),
+        };
+    };
+    let fail = |key: &str, message: &str| SolidError::new(format!("{path}.{key}"), message);
+    let color = serde_json::from_value::<Vec<f32>>(color)
+        .map_err(|_| fail("color", crate::recipe::COLOR_FORM))?;
+    let color = crate::recipe::color(&color).map_err(|message| fail("color", message))?;
+    let unit = |v: &f32| (0.0..=1.0).contains(v);
+    let [metallic, roughness, (_, emissive)] = others;
+    let part = |(key, value): (&str, Option<Value>)| {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let number = value.as_f64().map(|v| v as f32).filter(unit);
+        number.map(Some).ok_or_else(|| fail(key, "must be 0 to 1"))
+    };
+    let emissive = match emissive {
+        None => [0.0; 3],
+        Some(value) => serde_json::from_value::<[f32; 3]>(value)
+            .ok()
+            .filter(|light| light.iter().all(unit))
+            .ok_or_else(|| fail("emissive", "expected [r, g, b] in 0..1"))?,
+    };
+    Ok(Some(Paint {
+        look: Look {
+            color,
+            metallic: part(metallic)?,
+            roughness: part(roughness)?,
+            emissive,
+        },
+        path: path.into(),
+    }))
 }
 
 fn copies(

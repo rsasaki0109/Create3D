@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::gear::Contact;
+use crate::paint::Area;
 use crate::{expr, MeshSource, Shape, SolidError, Vec3};
 
 /// Grid cells along the longest axis when a recipe does not say.
@@ -31,7 +32,7 @@ pub struct Recipe {
     /// Default grid resolution for all parts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<u32>,
-    /// Parts, each a single-material solid.
+    /// Parts, each a solid of its own.
     pub parts: Vec<Value>,
     /// Named motions of jointed parts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -50,6 +51,8 @@ pub struct Part {
     /// Solid to mesh, in model coordinates with every joint at 0. A part without one is
     /// invisible and only carries others.
     pub shape: Option<Shape>,
+    /// Shapes that only color the surface in or on them.
+    pub paint: Vec<Shape>,
     /// Part that carries this one.
     pub parent: Option<String>,
     /// How the part moves against its parent.
@@ -73,6 +76,13 @@ pub struct Part {
 }
 
 impl Part {
+    /// Areas of the surface with a look of their own.
+    pub(crate) fn areas(&self) -> impl Iterator<Item = Area> + '_ {
+        let of_shape = self.shape.iter().filter(|shape| shape.has_paint());
+        let painted = self.paint.iter().filter_map(Shape::as_paint);
+        of_shape.flat_map(Shape::areas).chain(painted)
+    }
+
     /// Name for the mesh and its measurements. Parts with the same key get the same ones,
     /// around their pivots, no matter what the parts are called or look like.
     pub fn key(&self) -> String {
@@ -86,7 +96,12 @@ impl Part {
         // Textures need UVs, which depend on how they are laid out, but not on the picture.
         let layout = self.surface.texture.as_ref().map(|t| (t.size, t.turned));
         hasher.update(format!("{layout:?}\n{}\n", self.source).as_bytes());
-        for mesh in self.shape.iter().flat_map(Shape::meshes) {
+        if self.areas().next().is_some() {
+            // They take over what they do not say themselves.
+            let shared = [self.surface.metallic, self.surface.roughness];
+            hasher.update(format!("{shared:?}").as_bytes());
+        }
+        for mesh in self.shape.iter().chain(&self.paint).flat_map(Shape::meshes) {
             hasher.update(mesh.digest().as_bytes());
         }
         hasher.finalize().to_string()
@@ -240,10 +255,27 @@ struct RawPart {
     #[serde(default)]
     resolution: Option<u32>,
     shape: Option<Value>,
+    #[serde(default)]
+    paint: Vec<Value>,
     parent: Option<String>,
     joint: Option<Value>,
     pin: Option<Value>,
     geared: Option<Value>,
+}
+
+pub(crate) const COLOR_FORM: &str = "expected [r, g, b] or [r, g, b, a] in 0..1";
+
+/// Color with opacity, from three or four numbers.
+pub(crate) fn color(values: &[f32]) -> Result<[f32; 4], &'static str> {
+    let color = match values {
+        [r, g, b] => [*r, *g, *b, 1.0],
+        [r, g, b, a] => [*r, *g, *b, *a],
+        _ => return Err(COLOR_FORM),
+    };
+    if color.iter().any(|c| !(0.0..=1.0).contains(c)) {
+        return Err("components must be in 0..1, not 0..255");
+    }
+    Ok(color)
 }
 
 impl Recipe {
@@ -307,21 +339,9 @@ impl Recipe {
                 let color = match raw.color.as_deref() {
                     None if raw.texture.is_some() => [1.0; 4],
                     None => [0.72, 0.74, 0.78, 1.0],
-                    Some([r, g, b]) => [*r, *g, *b, 1.0],
-                    Some([r, g, b, a]) => [*r, *g, *b, *a],
-                    Some(_) => {
-                        return Err(SolidError::new(
-                            format!("{path}.color"),
-                            "expected [r, g, b] or [r, g, b, a] in 0..1",
-                        ))
-                    }
+                    Some(values) => color(values)
+                        .map_err(|message| SolidError::new(format!("{path}.color"), message))?,
                 };
-                if color.iter().any(|c| !(0.0..=1.0).contains(c)) {
-                    return Err(SolidError::new(
-                        format!("{path}.color"),
-                        "components must be in 0..1, not 0..255",
-                    ));
-                }
                 let roughness = raw.roughness.unwrap_or(0.6);
                 for (key, value) in [("metallic", raw.metallic), ("roughness", roughness)] {
                     if !(0.0..=1.0).contains(&value) {
@@ -341,7 +361,10 @@ impl Recipe {
                     .texture
                     .map(|value| parse_texture(value, &format!("{path}.texture")))
                     .transpose()?;
-                let source = raw.shape.as_ref().map(Value::to_string).unwrap_or_default();
+                let mut source = raw.shape.as_ref().map(Value::to_string).unwrap_or_default();
+                if !raw.paint.is_empty() {
+                    source += &Value::from(raw.paint.clone()).to_string();
+                }
                 let shape = raw
                     .shape
                     .map(|shape| Shape::parse(shape, &format!("{path}.shape"), meshes))
@@ -349,6 +372,18 @@ impl Recipe {
                     .map_err(|err| {
                         SolidError::new(err.path, format!("part `{}`: {}", raw.name, err.message))
                     })?;
+                let paint = raw.paint.into_iter().enumerate().map(|(i, value)| {
+                    let path = format!("{path}.paint[{i}]");
+                    if shape.is_none() {
+                        return Err(SolidError::new(path, "the part has no `shape` to paint"));
+                    }
+                    let shape = Shape::parse(value, &path, meshes)?;
+                    if shape.as_paint().is_none() {
+                        return Err(SolidError::new(path, "needs a `color`"));
+                    }
+                    Ok(shape)
+                });
+                let paint = paint.collect::<Result<Vec<_>, _>>()?;
                 let mut part = Part {
                     name: raw.name,
                     surface: Surface {
@@ -360,6 +395,7 @@ impl Recipe {
                     },
                     resolution,
                     shape,
+                    paint,
                     parent: raw.parent,
                     joint: None,
                     pins: Vec::new(),
@@ -716,6 +752,7 @@ fn chain(part: &mut Part, joints: Vec<Value>) -> Result<Vec<Part>, SolidError> {
                 None => format!("{}_{name}", part.name),
             },
             shape: None,
+            paint: Vec::new(),
             source: String::new(),
             joint,
             copy,

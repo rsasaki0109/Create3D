@@ -327,13 +327,6 @@ impl GlbBuilder {
             None
         };
 
-        let indices = align_offset(&mut self.bin);
-        for index in &mesh.indices {
-            self.bin.extend_from_slice(&index.to_le_bytes());
-        }
-        let indices_view = self.buffer_view(indices, mesh.indices.len() * 4);
-        let indices_accessor = self.indices_accessor(indices_view, mesh.indices.len());
-
         let mut attributes = json!({ "POSITION": positions_accessor });
         if let Some(normal) = normals_accessor {
             attributes
@@ -356,16 +349,37 @@ impl GlbBuilder {
                 .insert("TEXCOORD_0".into(), json!(uv_accessor));
         }
 
-        let material_index = self.add_material(material, texture_loader)?;
-        let mesh_index = self.meshes.len();
-        self.meshes.push(json!({
-            "name": name,
-            "primitives": [{
+        let mut primitives = Vec::new();
+        for (area, range) in mesh.looks() {
+            let indices = &mesh.indices[range.start * 3..range.end * 3];
+            let offset = align_offset(&mut self.bin);
+            for index in indices {
+                self.bin.extend_from_slice(&index.to_le_bytes());
+            }
+            let view = self.buffer_view(offset, indices.len() * 4);
+            let accessor = self.indices_accessor(view, indices.len());
+            let material = match area {
+                None => self.add_material(material, texture_loader)?,
+                Some(area) => self.add_material(
+                    &MaterialAssetData {
+                        base_color: area.color,
+                        metallic: area.metallic,
+                        roughness: area.roughness,
+                        emissive: area.emissive,
+                        ..MaterialAssetData::default()
+                    },
+                    texture_loader,
+                )?,
+            };
+            primitives.push(json!({
                 "attributes": attributes,
-                "indices": indices_accessor,
-                "material": material_index
-            }]
-        }));
+                "indices": accessor,
+                "material": material
+            }));
+        }
+        let mesh_index = self.meshes.len();
+        self.meshes
+            .push(json!({ "name": name, "primitives": primitives }));
         self.mesh_count += 1;
         Ok(mesh_index)
     }
@@ -815,6 +829,7 @@ mod tests {
             uvs: Vec::new(),
             tangents: Vec::new(),
             indices: vec![0, 1, 2],
+            areas: Vec::new(),
         };
         let material = MaterialAssetData {
             version: 1,

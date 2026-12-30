@@ -245,17 +245,42 @@ fn curve(points: &[DVec2], level_start: bool, level_end: bool) -> Vec<(DVec2, us
 /// at corner `i`.
 fn round_corners(
     points: &[(OutlinePoint, usize)],
-    mut sides: Vec<Vec<Traced>>,
+    sides: Vec<Vec<Traced>>,
     revolved: bool,
 ) -> Result<Vec<Traced>, String> {
+    corners(points, sides.clone(), revolved).map_err(|misfit| {
+        let most = |at: &[usize]| largest(points, &sides, revolved, at);
+        match misfit {
+            Misfit::Negative(radius, index) => {
+                format!("`points` {index} is rounded by {radius}; use a positive radius")
+            }
+            Misfit::Alone(radius, index) => format!(
+                "a radius of {radius} does not fit at `points` {index}: its sides are too \
+                 short. At most {} does",
+                most(&[index])
+            ),
+            Misfit::Both(one, other) => format!(
+                "the rounded corners at `points` {one} and {other} overlap; use smaller radii. \
+                 With at most {} each they fit",
+                most(&[one, other])
+            ),
+        }
+    })
+}
+
+fn corners(
+    points: &[(OutlinePoint, usize)],
+    mut sides: Vec<Vec<Traced>>,
+    revolved: bool,
+) -> Result<Vec<Traced>, Misfit> {
     let count = sides.len();
     let mut arcs = vec![Vec::new(); count];
     // What each side loses at its start and end: segments, and a place on the next one.
     let mut cuts = vec![(None, None); count];
-    let corners = points
+    let given = points
         .iter()
         .filter(|(p, _)| !p.is_curve() || (revolved && p.place().x == 0.0));
-    for (after, (point, index)) in corners.enumerate() {
+    for (after, (point, index)) in given.enumerate() {
         let OutlinePoint::Rounded(x, y, radius) = *point else {
             continue;
         };
@@ -263,9 +288,7 @@ fn round_corners(
             continue;
         }
         if radius < 0.0 {
-            return Err(format!(
-                "`points` {index} is rounded by {radius}; use a positive radius"
-            ));
+            return Err(Misfit::Negative(radius, *index));
         }
         let before = (after + count - 1) % count;
         let back: Vec<DVec2> = sides[before].iter().rev().map(|(p, _)| *p).collect();
@@ -284,7 +307,7 @@ fn round_corners(
             }
             let mirrored: Vec<DVec2> = side.iter().map(|p| DVec2::new(-p.x, p.y)).collect();
             let Some(arc) = fillet(&mirrored, side, radius) else {
-                return Err(does_not_fit(radius, *index));
+                return Err(Misfit::Alone(radius, *index));
             };
             let half = arc.points.len() / 2;
             let mut points = arc.points[half..].to_vec();
@@ -316,7 +339,7 @@ fn round_corners(
                 // Straight on: nothing to round.
                 continue;
             }
-            return Err(does_not_fit(radius, *index));
+            return Err(Misfit::Alone(radius, *index));
         };
         cuts[before].1 = Some((back.len() - 2 - arc.back.0, 1.0 - arc.back.1, *index));
         cuts[after].0 = Some((arc.ahead.0, arc.ahead.1, *index));
@@ -327,10 +350,7 @@ fn round_corners(
         let (start, end) = cuts[i];
         if let (Some(start), Some(end)) = (start, end) {
             if (start.0, start.1) > (end.0, end.1) {
-                return Err(format!(
-                    "the rounded corners at `points` {} and {} overlap; use smaller radii",
-                    start.2, end.2
-                ));
+                return Err(Misfit::Both(start.2, end.2));
             }
         }
         outline.append(&mut arcs[i]);
@@ -346,8 +366,64 @@ fn round_corners(
     Ok(outline)
 }
 
-fn does_not_fit(radius: f64, index: usize) -> String {
-    format!("a radius of {radius} does not fit at `points` {index}: its sides are too short")
+/// Largest radius that fits at some corners at once, or less where they ask for less. The
+/// other corners stay sharp.
+fn largest(
+    points: &[(OutlinePoint, usize)],
+    sides: &[Vec<Traced>],
+    revolved: bool,
+    at: &[usize],
+) -> f64 {
+    let limited = |most: f64| -> Vec<_> {
+        let points = points.iter().map(|(point, index)| match *point {
+            OutlinePoint::Rounded(x, y, radius) => {
+                let radius = if at.contains(index) {
+                    radius.min(most)
+                } else {
+                    0.0
+                };
+                (OutlinePoint::Rounded(x, y, radius), *index)
+            }
+            other => (other, *index),
+        });
+        points.collect()
+    };
+    let radii = points.iter().map(|(point, index)| match point {
+        OutlinePoint::Rounded(_, _, radius) if at.contains(index) => *radius,
+        _ => 0.0,
+    });
+    let (mut low, mut high) = (0.0, radii.fold(0.0, f64::max));
+    for _ in 0..30 {
+        let middle = (low + high) * 0.5;
+        if corners(&limited(middle), sides.to_vec(), revolved).is_ok() {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    if at.len() == 1 {
+        // Leave out what `fillet` lets sides reach beyond their ends.
+        low /= 1.0 + 2.0 * TURN;
+    }
+    // Three digits, rounded down so that it does fit, but not from 0.49999999.
+    let unit = 10f64.powf(low.max(1e-12).log10().floor() - 2.0);
+    let rounded = |value: f64| -> f64 {
+        let text = format!("{:.12}", (value / unit).floor() * unit);
+        text.parse().unwrap_or(value)
+    };
+    let most = rounded(low * (1.0 + 1e-6));
+    if corners(&limited(most), sides.to_vec(), revolved).is_ok() {
+        most
+    } else {
+        rounded(low)
+    }
+}
+
+/// A corner that cannot be rounded as asked for.
+enum Misfit {
+    Negative(f64, usize),
+    Alone(f64, usize),
+    Both(usize, usize),
 }
 
 /// A place on a side: segment counted from the corner, and part of it.
@@ -526,10 +602,31 @@ mod tests {
         assert!(bow.contains("0 to 1") && bow.contains("2 to 3"), "{bow}");
         let tight = outline("[[0,0,0.6],[1,0,0.6],[1,1],[0,1]]", false).unwrap_err();
         assert!(tight.contains("0 and 1 overlap"), "{tight}");
+        assert!(tight.contains("at most 0.5 each"), "{tight}");
         let large = outline("[[0,0,2],[1,0],[1,1],[0,1]]", false).unwrap_err();
         assert!(large.contains("does not fit at `points` 0"), "{large}");
+        assert!(large.contains("At most 1 does"), "{large}");
         let tip = outline("[[0,0],[0.1,0],[0,1,3]]", true).unwrap_err();
         assert!(tip.contains("does not fit at `points` 2"), "{tip}");
+        // What is advised is close to the limit, and does fit.
+        for (message, points, more) in [
+            (&tight, "[[0,0,R],[1,0,R],[1,1],[0,1]]", 1.01),
+            (&large, "[[0,0,R],[1,0],[1,1],[0,1]]", 1.03),
+            (&tip, "[[0,0],[0.1,0],[0,1,R]]", 1.04),
+        ] {
+            let mut words = message.split_whitespace();
+            let most = words.rfind(|word| word.parse::<f64>().is_ok());
+            let most = most.and_then(|word| word.parse::<f64>().ok());
+            let most = most.expect("a radius");
+            let with = |radius: f64| {
+                outline(
+                    &points.replace('R', &radius.to_string()),
+                    points.len() == 23,
+                )
+            };
+            assert!(with(most).is_ok(), "{message}");
+            assert!(with(most * more).is_err(), "{message}");
+        }
         // Touching itself in a point or along a line is fine.
         assert!(outline("[[0,0],[1,0],[0.5,0.5],[1,1],[0,1],[0.5,0.5]]", false).is_ok());
     }

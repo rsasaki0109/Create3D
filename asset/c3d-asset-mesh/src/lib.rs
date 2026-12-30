@@ -4,4 +4,4 @@
 
 mod mesh;
 
-pub use mesh::{MeshAsset, MeshAssetData};
+pub use mesh::{MeshArea, MeshAsset, MeshAssetData};

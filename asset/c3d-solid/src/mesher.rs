@@ -422,6 +422,7 @@ impl<'a> Grid<'a> {
         let mut mesh = Indexed {
             positions: placed.into_iter().flatten().collect(),
             triangles: Vec::with_capacity(edges.len() * 2),
+            labels: Vec::new(),
         };
 
         let mut splits: HashMap<(usize, usize, usize), u32> = HashMap::new();

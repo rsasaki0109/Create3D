@@ -66,6 +66,7 @@ fn import_binary_stl(bytes: &[u8]) -> ImportResult<MeshAssetData> {
         uvs: Vec::new(),
         tangents: Vec::new(),
         indices,
+        areas: Vec::new(),
     })
 }
 
@@ -137,6 +138,7 @@ fn import_ascii_stl(bytes: &[u8]) -> ImportResult<MeshAssetData> {
         uvs: Vec::new(),
         tangents: Vec::new(),
         indices,
+        areas: Vec::new(),
     })
 }
 

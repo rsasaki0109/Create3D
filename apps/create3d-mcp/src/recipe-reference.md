@@ -19,7 +19,8 @@ Units are meters. +Y is up, +Z faces the viewer in the `front` view. Angles are 
 
 - `name`: letters, digits, `-`, `_`. Building the same name again updates that model, computing
   only parts whose shape changed.
-- `parts`: each part is one mesh with one look, so anything of another color is a part of its own.
+- `parts`: each part is one mesh. It can have several colors, see Surfaces. Only what moves on its own
+  has to be a part of its own.
 - `resolution`: grid cells along the part's longest side, 8..320, default 96. Flat faces and sharp
   edges are exact at any resolution; raise it for small holes, thin walls, and fine curves. A
   feature, also a rounding, needs at least 2 cells. A small part of its own needs fewer cells.
@@ -82,7 +83,8 @@ cutters are fine. `shell` walls can come out thicker where booleans meet underne
 ```
 
 - The center line is a smooth curve through all points; a handle takes about 5. `"curved": false`
-  makes straight pieces with round corners. Keep bends wider than the radius.
+  makes straight pieces with round corners. Keep bends wider than the radius; folds are
+  reported.
 - Ends are cut flat; `"ends": "round"` rounds them. `wall` makes a pipe, open at both ends.
 - A spout has to open into its pot: join a full tube to the solid pot, then subtract the inside of the
   pot and a second tube with smaller radii that reaches a little farther at both ends.
@@ -105,6 +107,25 @@ Fields of a part, next to `shape`. All colors are linear RGB in 0..1.
   `turned: true` rotates by 90 degrees. Textures are projected from the six sides of the part.
 - One tile holds: `checker` 2x2 squares, `stripes` one band of each color, `dots` one dot, `grid` one
   bordered square, `bricks` 6 rows, `wood` 4 planks, `weave` 8x8 threads; also `noise`, `brushed`.
+
+**Several colors on one part**: give a shape inside `shape` a `color`, or add shapes to `paint`, which
+only color. Whatever surface of the part lies in or on such a shape takes its color.
+
+```json
+{ "name": "gauge", "color": [0.9, 0.9, 0.88],
+  "shape": { "op": "difference", "children": [
+    { "op": "cylinder", "radius": 0.03, "height": 0.01, "rotate": [90, 0, 0] },
+    { "op": "sphere", "radius": 0.004, "at": [0, 0, 0.006], "color": [0.7, 0.03, 0.02] }] },
+  "paint": [{ "op": "polar_array", "count": 12, "axis": "z", "color": [0.02, 0.02, 0.02],
+    "child": { "op": "box", "size": [0.0015, 0.006, 0.02], "at": [0, 0.024, 0] } }] }
+```
+
+- A shape that cuts colors the faces it cuts, as for a cutaway. Rounding by `smooth` belongs to the part
+  or to a `color` on the `union` itself.
+- `paint` is for marks, bands, and labels; make its shapes reach through the surface. They need no higher
+  `resolution`. Later ones cover earlier ones.
+- `metallic`, `roughness`, `emissive` may go with the `color`; the first two default to those of the
+  part. The texture of the part does not go on these areas.
 
 ## Reading the result
 

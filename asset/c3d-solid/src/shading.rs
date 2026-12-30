@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
-use c3d_asset_mesh::MeshAssetData;
+use c3d_asset_mesh::{MeshArea, MeshAssetData};
 use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 
 use crate::local::Local;
-use crate::{Indexed, Shape, Texture, Vec3};
+use crate::paint::Look;
+use crate::{Indexed, Shape, Surface, Texture, Vec3};
 
 /// Faces meeting at more than this angle get separate normals.
 const CREASE_COS: f64 = 0.85;
@@ -45,6 +46,14 @@ pub fn render_mesh(
         split_vertex(mesh, &normals, &planes, &corners[*v], *v, &whole, cell)
     });
 
+    // Triangles of the same look go together, those of the part first.
+    let mut order: Vec<usize> = (0..mesh.triangles.len()).collect();
+    order.sort_by_key(|face| mesh.labels.get(*face));
+    let mut places = vec![0; order.len()];
+    for (place, face) in order.into_iter().enumerate() {
+        places[face] = place;
+    }
+
     let projection = texture.map(|texture| Projection::new(mesh, texture));
     let mut out = MeshAssetData {
         indices: vec![0; mesh.triangles.len() * 3],
@@ -52,31 +61,44 @@ pub fn render_mesh(
     };
     for (vertex, copies) in split.into_iter().enumerate() {
         for (normal, users) in copies {
-            // Faces textured from different sides need vertices of their own.
+            // Faces textured from different sides, or with looks of their own, need vertices
+            // of their own.
             let side = |face: usize| {
                 projection
                     .as_ref()
                     .map_or(0, |_| dominant_side(normals[face]))
             };
-            for wanted in 0..6 {
+            let kind = |face: usize| (side(face), mesh.labels.get(face));
+            let mut kinds: Vec<_> = users.iter().map(|(face, _)| kind(*face)).collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            for wanted in kinds {
                 let index = out.positions.len() as u32;
-                let mut used = false;
-                for (face, slot) in users.iter().filter(|(face, _)| side(*face) == wanted) {
-                    out.indices[face * 3 + slot] = index;
-                    used = true;
+                for (face, slot) in users.iter().filter(|(face, _)| kind(*face) == wanted) {
+                    out.indices[places[*face] * 3 + slot] = index;
                 }
-                if used {
-                    let p = mesh.positions[vertex];
-                    out.positions.push(p.as_vec3().to_array());
-                    out.normals.push(normal.as_vec3().to_array());
-                    if let Some(projection) = &projection {
-                        out.uvs.push(projection.uv(p, wanted));
-                    }
+                let p = mesh.positions[vertex];
+                out.positions.push(p.as_vec3().to_array());
+                out.normals.push(normal.as_vec3().to_array());
+                if let Some(projection) = &projection {
+                    out.uvs.push(projection.uv(p, wanted.0));
                 }
             }
         }
     }
     out
+}
+
+/// Looks of the last triangles from `render_mesh`.
+pub fn areas(mesh: &Indexed, looks: &[Look], part: &Surface) -> Vec<MeshArea> {
+    let areas = (1..).zip(looks).map(|(label, look)| MeshArea {
+        triangles: mesh.labels.iter().filter(|l| **l == label).count() as u32,
+        color: look.color,
+        metallic: look.metallic.unwrap_or(part.metallic),
+        roughness: look.roughness.unwrap_or(part.roughness),
+        emissive: look.emissive,
+    });
+    areas.filter(|area| area.triangles > 0).collect()
 }
 
 /// A flat part of the surface that a triangle covers.
