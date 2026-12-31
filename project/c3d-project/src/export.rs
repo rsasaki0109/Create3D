@@ -118,10 +118,11 @@ impl Project {
             let name = scene.get(id).and_then(|entity| entity.name.as_ref());
             name.map_or_else(|| id.to_string(), |name| name.value.clone())
         };
+        let moves = |id| moving_joint(scene, id).is_some();
         let inside = |id: EntityId| {
             let mut next = scene.get(id)?.parent;
             while let Some(entity) = next.and_then(|id| scene.get(id)) {
-                if entity.mesh_ref.is_some() {
+                if crate::separate::has_shape(scene, entity, &moves) {
                     return Some([name(id), name(entity.id)]);
                 }
                 next = entity.parent;
@@ -129,10 +130,7 @@ impl Project {
             None
         };
         let moving = scene.entities().map(|entity| entity.id);
-        moving
-            .filter(|id| moving_joint(scene, *id).is_some())
-            .filter_map(inside)
-            .collect()
+        moving.filter(|id| moves(*id)).filter_map(inside).collect()
     }
 
     /// The scene as it goes into a file, with `animations` changed to match.

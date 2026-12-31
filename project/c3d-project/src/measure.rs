@@ -409,6 +409,10 @@ const SAMPLES: usize = 20_000;
 /// Sides of a wall face away from each other, by at least this cosine. Without it,
 /// every corner would count as a wall of no thickness.
 const OPPOSITE: f64 = 0.94;
+/// The same for walls so thin that they may only be where a wedge ends.
+const EVEN: f64 = 0.995;
+/// Such walls have to go on this far, as a share of the part's size.
+const WALL: f64 = 1e-3;
 
 fn wall_behind(field: &MeshField, p: DVec3, normal: DVec3) -> Option<f64> {
     // The first crossing is `p` itself.
@@ -423,13 +427,26 @@ fn wall_behind(field: &MeshField, p: DVec3, normal: DVec3) -> Option<f64> {
     // from there. Neither is so where faces only happen to meet along an edge.
     let middle = p - normal * (thickness * 0.5);
     let (u, v) = normal.any_orthonormal_pair();
-    let goes_on = |i: u32| {
+    let around = |i: u32, far: f64| {
         let (sin, cos) = (std::f64::consts::PI * f64::from(i) / 8.0).sin_cos();
-        let step = (u * cos + v * sin) * thickness;
-        field.contains(middle + step) && field.contains(middle - step)
+        let step = (u * cos + v * sin) * far;
+        [middle + step, middle - step]
     };
-    let wall =
-        next.1 >= OPPOSITE && field.unsigned(middle) >= thickness * 0.4 && (0..8).any(goes_on);
+    let goes_on = |far: f64| (0..8).any(|i| around(i, far).iter().all(|p| field.contains(*p)));
+    // Where a wedge ends, or a few tiny triangles look like a wall, it is thicker next to it.
+    let (min, max) = field.bounds();
+    let least = min.distance(max) * WALL;
+    let gets_thicker = |p: DVec3| {
+        let crossings = field.crossings_along(p, -normal);
+        field.contains(p) && !crossings.iter().any(|c| c.0 > 0.0 && c.0 < thickness * 2.0)
+    };
+    let wall = next.1 >= OPPOSITE
+        && field.unsigned(middle) >= thickness * 0.4
+        && goes_on(thickness)
+        && (thickness >= least
+            || next.1 >= EVEN
+                && goes_on(least)
+                && !(0..8).any(|i| around(i, least).into_iter().any(gets_thicker)));
     wall.then_some(thickness)
 }
 
@@ -1014,6 +1031,49 @@ mod tests {
             .thickness("tray", Some((DVec3::new(0.5, 0.1, 0.0), 0.12)))
             .expect("wall");
         near(side.thinnest, 0.1, 1e-3);
+    }
+
+    #[test]
+    fn edges_of_holes_are_no_walls() {
+        // A half cylinder on a plate, cut open along a hole through it. The colors divide the
+        // surface into tiny triangles at the edges.
+        for resolution in [100, 118, 140] {
+            let hole = |shape: Value| {
+                let mut shape = shape;
+                shape["color"] = json!([0.0, 0.5, 0.1]);
+                shape
+            };
+            let parts = json!([{ "name": "body", "resolution": resolution, "shape": { "op": "difference", "children": [
+                { "op": "union", "smooth": 0.003, "children": [
+                    { "op": "box", "size": [0.08, 0.008, 0.08], "at": [0, 0.004, 0] },
+                    { "op": "cylinder", "radius": 0.023, "height": 0.1, "at": [0, 0.05, 0] },
+                    { "op": "cylinder", "radius": 0.01, "height": 0.084, "rotate": [0, 0, 90], "at": [0, 0.026, 0] } ] },
+                hole(json!({ "op": "cylinder", "radius": 0.0152, "height": 0.084, "at": [0, 0.062, 0] })),
+                hole(json!({ "op": "cylinder", "radius": 0.005, "height": 0.2, "rotate": [0, 0, 90], "at": [0, 0.026, 0] })),
+                hole(json!({ "op": "cylinder", "radius": 0.0026, "height": 0.03, "at": [0.03, 0, -0.03] })),
+                hole(json!({ "op": "box", "size": [0.2, 0.24, 0.08], "at": [0, 0.1, 0.04] })) ] } }]);
+            let (_temp, project) = build(parts, json!([]));
+            let wall = project.measure().expect("measure");
+            let wall = wall.thickness("body", None).expect("wall");
+            assert!(wall.thinnest > 0.004, "{resolution}: {wall:?}");
+        }
+    }
+
+    #[test]
+    fn foils_are_walls() {
+        let parts = json!([{ "name": "foil", "resolution": 320, "shape":
+            { "op": "box", "size": [1, 0.0009, 0.1] } }]);
+        let (_temp, project) = build(parts, json!([]));
+        let measure = project.measure().expect("measure");
+        let wall = measure.thickness("foil", None).expect("wall");
+        near(wall.thinnest, 0.0009, 1e-5);
+        // The end of a wedge is thin, but not a wall of no thickness.
+        let parts = json!([{ "name": "hand", "resolution": 160, "shape": { "op": "extrude",
+            "points": [[0, -0.1], [1, 0], [0, 0.1]], "height": 0.05 } }]);
+        let (_temp, project) = build(parts, json!([]));
+        let measure = project.measure().expect("measure");
+        let wall = measure.thickness("hand", None).expect("wall");
+        assert!(wall.thinnest > 1e-3, "{wall:?}");
     }
 
     #[test]

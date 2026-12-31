@@ -49,6 +49,10 @@ pub const THINNEST: f64 = 0.02;
 const WIDEST: f64 = 1.75;
 /// Cosine of the angle up to which the sides of something thin count as parallel.
 const PARALLEL: f64 = 0.9;
+/// Cosine of the angle by which a surface can turn within a cell, away from edges.
+const SAME: f64 = 0.9;
+/// Cosine of the angle from which on an edge of the shape is sharp.
+const SHARP: f64 = 0.8;
 /// How much normals have to vary to tell where the tip of a needle is.
 const NEEDLE: f64 = 2e-4;
 
@@ -823,28 +827,7 @@ impl<'a> Grid<'a> {
     ) -> (Vec3, Option<Vec3>) {
         let count = samples.len() as f64;
         let mean = samples.iter().map(|s| s.point).sum::<Vec3>() / count;
-        let mut matrix = [[0.0; 3]; 3];
-        let mut target = Vec3::ZERO;
-        for sample in samples {
-            let n = sample.normal;
-            for (i, row) in matrix.iter_mut().enumerate() {
-                for (j, value) in row.iter_mut().enumerate() {
-                    *value += n[i] * n[j];
-                }
-            }
-            target += n * n.dot(sample.point - mean);
-        }
-        let (values, vectors) = eigen(matrix);
-        let largest = values.iter().copied().fold(0.0, f64::max);
-        let solve = |least: f64| {
-            let mut vertex = mean;
-            for (value, vector) in values.iter().zip(vectors) {
-                if *value > largest * least {
-                    vertex += vector * (vector.dot(target) / value);
-                }
-            }
-            vertex
-        };
+        let solve = |least: f64| meet(samples, mean, least);
         // The sides of a needle are nearly parallel, and still meet somewhere.
         let mut needle = None;
         let mut pairs = samples
@@ -858,7 +841,10 @@ impl<'a> Grid<'a> {
         let vertex = self.keep_in(shape, cell, solve(0.05));
         match needle {
             Some(tip) => (tip, Some(vertex)),
-            None => (self.settle(shape, cell, vertex), None),
+            None => {
+                let vertex = self.settle(shape, cell, vertex);
+                (self.sharpen(shape, cell, samples, vertex), None)
+            }
         }
     }
 
@@ -877,6 +863,56 @@ impl<'a> Grid<'a> {
             best = (best - step).clamp(low, high);
         }
         if shape.distance(best).abs() < off * 0.1 {
+            best
+        } else {
+            vertex
+        }
+    }
+
+    /// Move a vertex on a sharp edge or corner to where the surfaces really meet. Between the
+    /// crossings, which can be a cell away, they may be curved.
+    fn sharpen(
+        &self,
+        shape: &Local<'_>,
+        cell: [usize; 3],
+        samples: &[Crossing],
+        vertex: Vec3,
+    ) -> Vec3 {
+        let mut pairs = samples
+            .iter()
+            .flat_map(|a| samples.iter().map(move |b| (a, b)));
+        if !pairs.any(|(a, b)| a.normal.dot(b.normal) < SHARP) {
+            return vertex;
+        }
+        let (low, high) = self.room(cell);
+        let mut best = vertex;
+        for near in [0.3, 0.1, 0.03] {
+            // The same surfaces, but closer to where they meet.
+            let planes = samples.iter().map(|sample| {
+                let from = best + (sample.point - best) * near;
+                let normal = shape.normal(from, self.cell * 1e-4);
+                // Right next to the edge, it is that of the edge.
+                if normal.dot(sample.normal) < SAME {
+                    return *sample;
+                }
+                Crossing {
+                    point: from - normal * shape.distance(from),
+                    normal,
+                }
+            });
+            let next = meet(&planes.collect::<Vec<_>>(), best, 0.05);
+            // One that was beyond its cell may stay there.
+            let (low, high) = (low.min(vertex), high.max(vertex));
+            if !next.is_finite() || next.distance(vertex) > self.cell * 0.25 {
+                return vertex;
+            }
+            best = if self.tip_beyond(shape, cell, next) {
+                next
+            } else {
+                next.clamp(low, high)
+            };
+        }
+        if shape.distance(best).abs() <= shape.distance(vertex).abs().max(self.cell * 1e-3) {
             best
         } else {
             vertex
@@ -963,6 +999,31 @@ fn fan(mesh: &mut Indexed, ring: &[u32]) {
         mesh.triangles
             .push([id, ring[i], ring[(i + 1) % ring.len()]]);
     }
+}
+
+/// The point closest to the planes at all crossings. In directions in which they say little,
+/// it is where `middle` is.
+fn meet(samples: &[Crossing], middle: Vec3, least: f64) -> Vec3 {
+    let mut matrix = [[0.0; 3]; 3];
+    let mut target = Vec3::ZERO;
+    for sample in samples {
+        let n = sample.normal;
+        for (i, row) in matrix.iter_mut().enumerate() {
+            for (j, value) in row.iter_mut().enumerate() {
+                *value += n[i] * n[j];
+            }
+        }
+        target += n * n.dot(sample.point - middle);
+    }
+    let (values, vectors) = eigen(matrix);
+    let largest = values.iter().copied().fold(0.0, f64::max);
+    let mut vertex = middle;
+    for (value, vector) in values.iter().zip(vectors) {
+        if *value > largest * least {
+            vertex += vector * (vector.dot(target) / value);
+        }
+    }
+    vertex
 }
 
 /// Eigenvalues and unit eigenvectors of a symmetric 3x3 matrix (cyclic Jacobi).
