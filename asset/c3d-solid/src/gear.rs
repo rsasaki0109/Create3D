@@ -323,8 +323,11 @@ fn wheel_outline(teeth: &Teeth) -> Outline {
             flank(r)
         }
     };
-    let below = (0..6).map(|i| root + (lowest.min(tip) - root) * (f64::from(i) / 6.0).powi(2));
-    let above = (0..=8).map(|i| lowest + (tip - lowest) * f64::from(i) / 8.0);
+    let below = (0..10).map(|i| root + (lowest.min(tip) - root) * (f64::from(i) / 10.0).powi(2));
+    // The flank turns evenly with the length of the line that unrolls from the base circle.
+    let unrolled = |r: f64| (r * r - base * base).max(0.0).sqrt();
+    let (start, end) = (unrolled(lowest), unrolled(tip));
+    let above = (0..=16).map(|i| base.hypot(start + (end - start) * f64::from(i) / 16.0));
     // Half a tooth, as radius and angle from its middle. Narrow ones end in a point.
     let mut side: Vec<(f64, f64)> = Vec::new();
     for r in below.chain(above) {

@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
-use c3d_core::math::DVec4;
+use c3d_core::math::{DMat3, DVec3, DVec4};
 
 use crate::{Indexed, Vec3};
 
@@ -41,12 +41,183 @@ impl Quadric {
     }
 }
 
+/// How far the normals between the vertices may be from those of the surface, about in radians.
+const TILT: f64 = 0.2;
+
+/// Share of that which does not matter for the order.
+const MINOR: f64 = 0.1;
+
+/// Triangles of less quality than this are only good for trouble.
+pub const THIN: f64 = 0.02;
+
+/// Cosine from which on normals are the same.
+const SAME: f64 = 1.0 - 1e-7;
+
+/// How the normal changes along some triangles, each taken as linear: the sum of squared
+/// distances from `turn * p + start`.
+#[derive(Clone, Copy)]
+struct Linear {
+    turn_turn: [DVec3; 3],
+    turn_start: DVec3,
+    start_start: f64,
+    turn: DMat3,
+    start: DVec3,
+    count: f64,
+}
+
+/// No fan, or none of its triangles is bent.
+const NONE: u32 = u32::MAX;
+
+/// The normal of one smooth fan of triangles at a vertex, and those that it has to fit.
+#[derive(Clone, Copy)]
+struct Fan {
+    normal: DVec3,
+    /// How many triangles are flat, with just this normal.
+    flat: f64,
+    /// The others, in `Fans::bent`.
+    bent: u32,
+    /// The next one of the vertex.
+    next: u32,
+}
+
+/// Fans of all vertices. The first of each has the number of the vertex.
+#[derive(Default)]
+struct Fans {
+    all: Vec<Fan>,
+    bent: Vec<Linear>,
+}
+
+impl Linear {
+    /// How the normals `n` change over the triangle of the points `p`.
+    fn over(p: [DVec3; 3], n: [DVec3; 3], count: f64) -> Option<Self> {
+        let (u, v) = (p[1] - p[0], p[2] - p[0]);
+        let across = u.cross(v);
+        let size = across.length_squared();
+        if size <= f64::MIN_POSITIVE {
+            return None;
+        }
+        // Dual to the two sides, in the plane of the triangle.
+        let (to_u, to_v) = (v.cross(across) / size, across.cross(u) / size);
+        let (du, dv) = (n[1] - n[0], n[2] - n[0]);
+        let column = |i: usize| du * to_u[i] + dv * to_v[i];
+        let turn = DMat3::from_cols(column(0), column(1), column(2));
+        let start = n[0] - turn * p[0];
+        let square = turn.transpose() * turn;
+        Some(Self {
+            turn_turn: [
+                square.x_axis * count,
+                square.y_axis * count,
+                square.z_axis * count,
+            ],
+            turn_start: turn.transpose() * start * count,
+            start_start: start.length_squared() * count,
+            turn: turn * count,
+            start: start * count,
+            count,
+        })
+    }
+
+    /// Always the same normal.
+    fn even(normal: DVec3, count: f64) -> Self {
+        Self {
+            turn_turn: [DVec3::ZERO; 3],
+            turn_start: DVec3::ZERO,
+            start_start: normal.length_squared() * count,
+            turn: DMat3::ZERO,
+            start: normal * count,
+            count,
+        }
+    }
+
+    fn add(&mut self, other: &Self) {
+        for (a, b) in self.turn_turn.iter_mut().zip(other.turn_turn) {
+            *a += b;
+        }
+        self.turn_start += other.turn_start;
+        self.start_start += other.start_start;
+        self.turn += other.turn;
+        self.start += other.start;
+        self.count += other.count;
+    }
+
+    fn error(&self, p: DVec3, normal: DVec3) -> f64 {
+        let [x, y, z] = self.turn_turn;
+        let square = p.dot(x * p.x + y * p.y + z * p.z) + 2.0 * p.dot(self.turn_start);
+        let fit = normal.dot(self.turn * p + self.start);
+        square + self.start_start - 2.0 * fit + normal.length_squared() * self.count
+    }
+}
+
+impl Fans {
+    fn of(&self, vertex: u32) -> impl Iterator<Item = u32> + '_ {
+        let known = |i: u32| (i != NONE).then_some(i);
+        std::iter::successors(Some(vertex), move |i| known(self.all[*i as usize].next))
+    }
+
+    /// The one at a vertex whose normal is closest.
+    fn closest(&self, vertex: u32, normal: DVec3) -> u32 {
+        let mut best = vertex;
+        for i in self.of(vertex).skip(1) {
+            let cosine = |i: u32| self.all[i as usize].normal.dot(normal);
+            if cosine(i) > cosine(best) {
+                best = i;
+            }
+        }
+        best
+    }
+
+    /// By how much normals would be off if the vertex of a fan had this place and normal.
+    fn error(&self, fan: u32, p: DVec3, normal: DVec3) -> f64 {
+        let fan = &self.all[fan as usize];
+        let flat = fan.normal.distance_squared(normal) * fan.flat;
+        let bent = self.bent.get(fan.bent as usize);
+        flat + bent.map_or(0.0, |bent| bent.error(p, normal).max(0.0))
+    }
+
+    fn add_bent(&mut self, to: u32, bent: Linear) {
+        let place = &mut self.all[to as usize].bent;
+        if let Some(known) = self.bent.get_mut(*place as usize) {
+            known.add(&bent);
+        } else {
+            *place = self.bent.len() as u32;
+            self.bent.push(bent);
+        }
+    }
+
+    fn add_flat(&mut self, to: u32, normal: DVec3, count: f64) {
+        let fan = &mut self.all[to as usize];
+        if count == 0.0 || fan.normal.dot(normal) > SAME {
+            fan.flat += count;
+        } else {
+            self.add_bent(to, Linear::even(normal, count));
+        }
+    }
+
+    /// Add what the fans of one vertex have to fit to those of another.
+    fn merge(&mut self, from: u32, to: u32) {
+        let mut next = from;
+        while next != NONE {
+            let fan = self.all[next as usize];
+            let target = self.closest(to, fan.normal);
+            self.add_flat(target, fan.normal, fan.flat);
+            if self.all[target as usize].bent == NONE {
+                self.all[target as usize].bent = fan.bent;
+            } else if fan.bent != NONE {
+                self.add_bent(target, self.bent[fan.bent as usize]);
+            }
+            next = fan.next;
+        }
+    }
+}
+
 /// Candidate: move `from` onto `to`.
 struct Collapse {
     cost: f64,
     from: u32,
     to: u32,
     stamp: u32,
+    /// Whether the cost includes that of the normals, which takes long to find out.
+    complete: bool,
 }
 
 impl Ord for Collapse {
@@ -111,6 +282,7 @@ struct Work {
     triangles: Vec<Option<[u32; 3]>>,
     faces: Vec<Vec<u32>>,
     quadrics: Vec<Quadric>,
+    fans: Fans,
     stamps: Vec<u32>,
 }
 
@@ -118,7 +290,8 @@ struct Work {
 ///
 /// Survivors keep their original positions, so nothing drifts off the surface. `shares` are the
 /// weights of the planes, 1 if there are none.
-pub fn decimate(mesh: Indexed, shares: &[f64], tolerance: f64) -> Indexed {
+/// `normals` are those of the corners of each triangle; without any, they are free.
+pub fn decimate(mesh: Indexed, shares: &[f64], tolerance: f64, normals: &[[Vec3; 3]]) -> Indexed {
     // Work near the origin: quadrics lose precision for far-away models.
     let center = mesh.positions.iter().sum::<Vec3>() / mesh.positions.len().max(1) as f64;
     let count = mesh.positions.len();
@@ -128,6 +301,7 @@ pub fn decimate(mesh: Indexed, shares: &[f64], tolerance: f64) -> Indexed {
         triangles: mesh.triangles.iter().copied().map(Some).collect(),
         faces: vec![Vec::new(); count],
         quadrics: vec![Quadric::default(); count],
+        fans: Fans::default(),
         stamps: vec![0; count],
     };
     for (i, t) in mesh.triangles.iter().enumerate() {
@@ -143,22 +317,36 @@ pub fn decimate(mesh: Indexed, shares: &[f64], tolerance: f64) -> Indexed {
     }
 
     work.keep_borders(&mesh);
+    work.keep_normals(&mesh, shares, normals);
 
     let limit = tolerance * tolerance;
     let mut queue = Queue::default();
     for v in 0..count as u32 {
         work.queue(v, limit, &mut queue);
     }
-    while let Some(next) = queue.pop(|next| work.is_current(next)) {
+    let (mut near, mut nearer) = (Vec::new(), Vec::new());
+    while let Some(mut next) = queue.pop(|next| work.is_current(next)) {
+        if !next.complete && work.is_current(&next) {
+            let tilt = work.tilt(next.from, next.to) / (TILT * TILT);
+            if tilt > MINOR {
+                next.cost += tilt * limit;
+                next.complete = true;
+                if tilt <= 1.0 || work.is_thin(next.from, next.to) {
+                    queue.push(next);
+                }
+                continue;
+            }
+        }
         if !work.is_current(&next)
             || work.faces[next.from as usize].is_empty()
             || work.faces[next.to as usize].is_empty()
-            || !work.allowed(next.from, next.to)
+            || !work.allowed(next.from, next.to, &mut near, &mut nearer)
         {
             continue;
         }
         work.collapse(next.from, next.to);
-        for v in work.neighbors(next.to) {
+        work.neighbors(next.to, &mut near);
+        for v in near.iter().copied() {
             work.queue_pair(v, next.to, limit, &mut queue);
             work.queue_pair(next.to, v, limit, &mut queue);
         }
@@ -190,20 +378,21 @@ impl Work {
         collapse.stamp == stamp(collapse.from).wrapping_add(stamp(collapse.to))
     }
 
-    fn neighbors(&self, v: u32) -> Vec<u32> {
-        let mut out: Vec<u32> = self.faces[v as usize]
-            .iter()
-            .filter_map(|f| self.triangles[*f as usize])
-            .flatten()
-            .filter(|n| *n != v)
-            .collect();
+    /// Sorted. `out` only saves getting new memory each time.
+    fn neighbors(&self, v: u32, out: &mut Vec<u32>) {
+        out.clear();
+        for f in &self.faces[v as usize] {
+            let corners = self.triangles[*f as usize].iter().flatten();
+            out.extend(corners.filter(|n| **n != v));
+        }
         out.sort_unstable();
         out.dedup();
-        out
     }
 
     fn queue(&self, v: u32, limit: f64, queue: &mut Queue) {
-        for n in self.neighbors(v) {
+        let mut around = Vec::new();
+        self.neighbors(v, &mut around);
+        for n in around {
             self.queue_pair(v, n, limit, queue);
         }
     }
@@ -221,8 +410,80 @@ impl Work {
                 from,
                 to,
                 stamp: self.stamps[from as usize].wrapping_add(self.stamps[to as usize]),
+                complete: false,
             });
         }
+    }
+
+    /// Give a price to normals that change in another way between the vertices than before.
+    fn keep_normals(&mut self, mesh: &Indexed, shares: &[f64], normals: &[[Vec3; 3]]) {
+        if normals.is_empty() {
+            return;
+        }
+        let empty = Fan {
+            normal: Vec3::ZERO,
+            flat: 0.0,
+            bent: NONE,
+            next: NONE,
+        };
+        self.fans.all = vec![empty; self.positions.len()];
+        for (face, (t, n)) in mesh.triangles.iter().zip(normals).enumerate() {
+            let count = shares.get(face).copied().unwrap_or(1.0);
+            let is_flat = n.iter().all(|m| m.dot(n[0]) > SAME);
+            let p = t.map(|v| self.positions[v as usize]);
+            let bent = Linear::over(p, *n, count).filter(|_| !is_flat);
+            for (v, normal) in t.iter().zip(n) {
+                let mut fan = self.fans.closest(*v, *normal);
+                let known = self.fans.all[fan as usize].normal;
+                if known == Vec3::ZERO {
+                    self.fans.all[fan as usize].normal = *normal;
+                } else if known.dot(*normal) <= SAME {
+                    fan = self.fans.all.len() as u32;
+                    let next = self.fans.all[*v as usize].next;
+                    self.fans.all[*v as usize].next = fan;
+                    let normal = *normal;
+                    self.fans.all.push(Fan {
+                        normal,
+                        next,
+                        ..empty
+                    });
+                }
+                if is_flat {
+                    self.fans.add_flat(fan, *normal, count);
+                } else if let Some(bent) = bent {
+                    self.fans.add_bent(fan, bent);
+                }
+            }
+        }
+    }
+
+    /// By how much normals would be off if `from` went to `to`.
+    fn tilt(&self, from: u32, to: u32) -> f64 {
+        let fans = &self.fans;
+        if fans.all.is_empty() {
+            return 0.0;
+        }
+        let (a, b) = (fans.all[from as usize], fans.all[to as usize]);
+        let bent = [a.bent, b.bent, a.next, b.next];
+        if bent == [NONE; 4] && a.normal.dot(b.normal) > SAME {
+            return 0.0;
+        }
+        let p = self.positions[to as usize];
+        let normal = |fan: u32| fans.all[fan as usize].normal;
+        let moved = fans.of(from).map(|fan| {
+            let target = fans.closest(to, normal(fan));
+            fans.error(fan, p, normal(target))
+        });
+        let there = fans.of(to).map(|fan| fans.error(fan, p, normal(fan)));
+        moved.chain(there).sum()
+    }
+
+    /// Whether a triangle that would go away is thin.
+    fn is_thin(&self, from: u32, to: u32) -> bool {
+        let faces = self.faces[from as usize].iter();
+        let mut gone =
+            faces.filter_map(|f| self.triangles[*f as usize].filter(|t| t.contains(&to)));
+        gone.any(|t| quality(t.map(|v| self.positions[v as usize])) < THIN)
     }
 
     /// Give the lines between different labels a price to move, higher than for the surface.
@@ -261,7 +522,7 @@ impl Work {
         borders.map(|pair| pair[0].0).collect()
     }
 
-    fn allowed(&self, from: u32, to: u32) -> bool {
+    fn allowed(&self, from: u32, to: u32, a: &mut Vec<u32>, b: &mut Vec<u32>) -> bool {
         if !self.labels.is_empty() {
             // Lines may only get shorter along themselves, and not lose their ends.
             let border = self.border(from);
@@ -270,7 +531,8 @@ impl Work {
             }
         }
         // Link condition: anything but two shared neighbors would pinch the surface.
-        let (a, b) = (self.neighbors(from), self.neighbors(to));
+        self.neighbors(from, a);
+        self.neighbors(to, b);
         if a.iter().filter(|v| b.binary_search(v).is_ok()).count() != 2 || a.len() + b.len() <= 6 {
             return false;
         }
@@ -290,7 +552,7 @@ impl Work {
             }
             worst_after = worst_after.min(quality(after));
         }
-        worst_after >= 0.02 || worst_after >= worst_before
+        worst_after >= THIN || worst_after >= worst_before
     }
 
     fn collapse(&mut self, from: u32, to: u32) {
@@ -308,6 +570,9 @@ impl Work {
         }
         let quadric = self.quadrics[from as usize];
         self.quadrics[to as usize].add(&quadric);
+        if !self.fans.all.is_empty() {
+            self.fans.merge(from, to);
+        }
         self.stamps[to as usize] += 1;
     }
 }
@@ -317,7 +582,7 @@ fn unit_normal([a, b, c]: [Vec3; 3]) -> Vec3 {
 }
 
 /// 1 for equilateral triangles, 0 for degenerate ones.
-fn quality([a, b, c]: [Vec3; 3]) -> f64 {
+pub fn quality([a, b, c]: [Vec3; 3]) -> f64 {
     let sides = a.distance_squared(b) + b.distance_squared(c) + c.distance_squared(a);
     2.0 * 3f64.sqrt() * (b - a).cross(c - a).length() / sides.max(f64::MIN_POSITIVE)
 }

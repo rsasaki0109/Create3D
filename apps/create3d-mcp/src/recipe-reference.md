@@ -15,7 +15,7 @@ Meters and degrees. +Y is up, +Z faces the viewer in the `front` view.
   same shape are not computed again.
 - `parts`: each is one mesh, which can have several colors. Only what moves on its own has to be a part.
 - `resolution`: grid cells along the part's longest side, 8..320, default 96. Flat faces, sharp edges,
-  and points are exact at any; small holes, thin walls, roundings, and fine curves need at least 2 cells.
+  and points are exact at any; small holes, thin walls, and fine curves need at least 2 cells, roundings 1.
   Small details on a large part are better as a part of their own.
 - `"repeat": 4` builds a part four times, `leg_0` to `leg_3`, with `i` = 0..3 in expressions.
 - Any number may be an expression starting with `=`: parameters, `+ - * / ( )`, `pi`, `sin cos tan

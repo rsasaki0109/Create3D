@@ -25,9 +25,9 @@ const SHARP: f64 = 0.95;
 /// Cosine of the angle between faces from which on the surface may be curved a lot there.
 const BENT: f64 = 0.97;
 
-type Edge = (u32, u32);
+pub type Edge = (u32, u32);
 
-fn edge(a: u32, b: u32) -> Edge {
+pub fn edge(a: u32, b: u32) -> Edge {
     (a.min(b), a.max(b))
 }
 
@@ -185,8 +185,20 @@ fn middle(
 
 /// Cut some triangles along with their edges. New ones are added at the end.
 fn cut(mesh: &mut Indexed, shares: &mut Vec<f64>, faces: &[u32], cuts: &HashMap<Edge, u32>) {
+    cut_with(mesh, shares, faces, cuts, |_, _, _| {});
+}
+
+/// Like `cut`, telling each triangle, its corners before, and what becomes of it.
+pub fn cut_with(
+    mesh: &mut Indexed,
+    shares: &mut Vec<f64>,
+    faces: &[u32],
+    cuts: &HashMap<Edge, u32>,
+    mut tell: impl FnMut(usize, [u32; 3], &[[u32; 3]]),
+) {
     for face in faces.iter().map(|face| *face as usize) {
         let new = pieces(mesh, mesh.triangles[face], cuts);
+        tell(face, mesh.triangles[face], &new);
         mesh.triangles[face] = new[0];
         mesh.triangles.extend(&new[1..]);
         shares[face] /= new.len() as f64;
