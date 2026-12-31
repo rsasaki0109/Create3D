@@ -534,3 +534,34 @@ fn refuses_to_take_over_a_foreign_directory() {
         .expect_err("occupied");
     assert!(message.contains("not a Create3D project"), "{message}");
 }
+
+#[test]
+fn export_tells_what_is_nested() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("demo.c3d");
+    let mut client = Client::start();
+    let recipe = json!({ "name": "box", "resolution": 16, "parts": [
+        { "name": "case", "shape": { "op": "box", "size": [1, 1, 1] } },
+        { "name": "lid", "parent": "case",
+          "joint": { "type": "revolute", "axis": "x", "at": [0, 0.5, -0.5] },
+          "shape": { "op": "box", "size": [1, 0.1, 1], "at": [0, 0.55, 0] } }
+    ] });
+    client
+        .call(
+            "model_build",
+            json!({ "project": project, "size": 64, "recipe": recipe }),
+        )
+        .expect("build");
+    let path = temp.path().join("box.glb");
+    let mut export = |separate: bool| {
+        let arguments = json!({ "project": project, "path": path, "separate": separate });
+        client.call("export", arguments).expect("export")
+    };
+    let nested = export(false);
+    let note = nested[1]["text"].as_str().expect("note");
+    assert!(
+        note.contains("`lid` is inside that of `case`") && note.contains("`separate: true`"),
+        "{note}"
+    );
+    assert_eq!(export(true).as_array().expect("content").len(), 1);
+}

@@ -573,6 +573,14 @@ fn moved_box(corners: [DVec3; 2], motion: DMat4) -> [DVec3; 2] {
     })
 }
 
+/// Gap between two bodies that have moved from their rest poses, below 0 if they overlap,
+/// and the place where they are closest.
+pub(crate) fn contact(bodies: [&Body; 2], moves: [DMat4; 2]) -> (f64, DVec3) {
+    let points = bodies.map(|body| &body.points);
+    let found = closest(bodies, points, moves, f64::INFINITY);
+    (found.gap, (found.at[0] + found.at[1]) * 0.5)
+}
+
 /// Closest points of two bodies that have moved from their rest poses.
 /// Places farther apart than `known` need not be found; the gap may then be infinite.
 fn closest(

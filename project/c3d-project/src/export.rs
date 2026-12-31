@@ -110,6 +110,31 @@ impl Project {
         .map_err(|err| ProjectError::Export(err.to_string()))
     }
 
+    /// Names of parts with a joint of their own that go into the node of another part in
+    /// files, each with that part.
+    pub fn nested(&self) -> Vec<[String; 2]> {
+        let scene = self.scene();
+        let name = |id: EntityId| {
+            let name = scene.get(id).and_then(|entity| entity.name.as_ref());
+            name.map_or_else(|| id.to_string(), |name| name.value.clone())
+        };
+        let inside = |id: EntityId| {
+            let mut next = scene.get(id)?.parent;
+            while let Some(entity) = next.and_then(|id| scene.get(id)) {
+                if entity.mesh_ref.is_some() {
+                    return Some([name(id), name(entity.id)]);
+                }
+                next = entity.parent;
+            }
+            None
+        };
+        let moving = scene.entities().map(|entity| entity.id);
+        moving
+            .filter(|id| moving_joint(scene, *id).is_some())
+            .filter_map(inside)
+            .collect()
+    }
+
     /// The scene as it goes into a file, with `animations` changed to match.
     fn arranged(
         &self,

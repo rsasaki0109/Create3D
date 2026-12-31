@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::animation::moving_joint;
 use crate::cloud::{Cloud, Search};
 use crate::error::{ProjectError, ProjectResult};
+use crate::measure::contact;
 use crate::model::world_matrix;
 use crate::solid_source::append;
 use crate::Project;
@@ -110,9 +111,23 @@ pub struct RangeReport {
     /// Part of the checked values around 0 without collision, and without pins coming
     /// apart.
     pub free: [f64; 2],
+    /// Where parts that are apart with every joint at 0 first touch, each way.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub touches: Vec<Touch>,
     /// Joints that went along because of pins.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub along: Vec<String>,
+}
+
+/// Two parts that come into contact.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Touch {
+    /// Value of the joint, in degrees or meters.
+    pub value: f64,
+    /// Names of the parts.
+    pub parts: [String; 2],
+    /// World position of the contact.
+    pub at: [f64; 3],
 }
 
 /// Fit of one grip.
@@ -263,6 +278,7 @@ impl Project {
             }
         } else {
             let linkage = Linkage::new(self, &rest_scene)?;
+            let gaps = solids.gaps();
             for (joint, range) in ranges(&rest_scene, &linkage, diagonal) {
                 let sweep = linkage.sweep(&rest_scene, joint.0, range)?;
                 let Sweep {
@@ -275,10 +291,38 @@ impl Project {
                     values.first().copied().unwrap_or(0.0).max(range[0]),
                     values.last().copied().unwrap_or(0.0).min(range[1]),
                 ];
-                for (pair, hits) in solids.collide(&scenes) {
+                let unit = unit(joint.1);
+                let hits = solids.collide(&scenes);
+                let travel = Travel {
+                    joint: joint.0,
+                    rest: &rest_scene,
+                    values: &values,
+                    scenes: &scenes,
+                    hits: &hits,
+                    gaps: &gaps,
+                };
+                let mut touches = Vec::new();
+                // Pairs of which it is known exactly where they stop the joint.
+                let mut known: [Vec<(usize, usize)>; 2] = Default::default();
+                for (side, way) in [-1.0, 1.0].into_iter().enumerate() {
+                    let Contacts { first, pairs } = solids.first_touch(&linkage, &travel, way)?;
+                    known[side] = pairs;
+                    if let Some((value, (a, b), at)) = first {
+                        free[side] = value;
+                        touches.push(Touch {
+                            value: value / unit,
+                            parts: [bodies[a].name.clone(), bodies[b].name.clone()],
+                            at: at.to_array(),
+                        });
+                    }
+                }
+                for (pair, hits) in hits {
                     for (value, hit) in values.iter().zip(&hits) {
                         if hit.depth > tolerance {
                             let index = usize::from(*value > 0.0);
+                            if known[index].contains(&pair) {
+                                continue;
+                            }
                             free[index] = if index == 1 {
                                 free[1].min(previous(&values, *value))
                             } else {
@@ -293,7 +337,6 @@ impl Project {
                         found.push((collision, clip.clone(), time));
                     }
                 }
-                let unit = unit(joint.1);
                 report.joint_ranges.push(RangeReport {
                     joint: joint.1.joint_name.clone(),
                     checked: range.map(|v| v / unit),
@@ -302,6 +345,7 @@ impl Project {
                         free[0].min(0.0).max(range[0]) / unit,
                         free[1].max(0.0).min(range[1]) / unit,
                     ],
+                    touches,
                     along: joints
                         .iter()
                         .map(|id| rest_scene.get(*id).and_then(|e| e.robot_joint.as_ref()))
@@ -612,6 +656,159 @@ impl Solids<'_> {
     }
 }
 
+/// One joint on its way through its range.
+struct Travel<'a> {
+    joint: EntityId,
+    rest: &'a SceneDoc,
+    values: &'a [f64],
+    scenes: &'a [SceneDoc],
+    /// From `Solids::collide`.
+    hits: &'a [((usize, usize), Vec<Hit>)],
+    /// From `Solids::gaps`.
+    gaps: &'a [f64],
+}
+
+/// What a joint makes touch on its way to one end.
+#[derive(Default)]
+struct Contacts {
+    first: Option<FirstTouch>,
+    /// All pairs that touch sooner or later.
+    pairs: Vec<(usize, usize)>,
+}
+
+/// Value of a joint, the bodies that touch there, and the place.
+type FirstTouch = (f64, (usize, usize), DVec3);
+
+impl Solids<'_> {
+    /// Gaps of all pairs with every joint at 0, below 0 where they overlap.
+    fn gaps(&self) -> Vec<f64> {
+        parallel_map(self.pairs, |&(a, b)| {
+            contact([&self.bodies[a], &self.bodies[b]], [DMat4::IDENTITY; 2]).0
+        })
+    }
+
+    /// Where one joint, going from 0 toward the end of `values` on the side of `way`, first
+    /// makes bodies touch that were apart. Only counts bodies that were more than the
+    /// tolerance apart, or get that far into each other: others just run close by.
+    fn first_touch(
+        &self,
+        linkage: &Linkage,
+        travel: &Travel<'_>,
+        way: f64,
+    ) -> ProjectResult<Contacts> {
+        let Travel {
+            joint,
+            rest,
+            values,
+            scenes,
+            hits,
+            gaps,
+        } = *travel;
+        let mut steps: Vec<usize> = (0..values.len())
+            .filter(|i| values[*i] * way > 0.0)
+            .collect();
+        steps.sort_by(|a, b| values[*a].abs().total_cmp(&values[*b].abs()));
+        let motions: Vec<Vec<DMat4>> = steps
+            .iter()
+            .map(|step| motions(self.bodies, &scenes[*step]))
+            .collect();
+        // Step at which points of one body are first found in the other.
+        let pairs: Vec<(usize, (usize, usize))> = self.pairs.iter().copied().enumerate().collect();
+        let entered = parallel_map(&pairs, |&(i, (a, b))| {
+            let collides = || {
+                let hits = hits.iter().find(|(pair, _)| *pair == (a, b));
+                hits.is_some_and(|(_, hits)| {
+                    steps.iter().any(|step| hits[*step].depth > self.tolerance)
+                })
+            };
+            if gaps[i] <= self.reach * 1e-6 || gaps[i] <= self.tolerance && !collides() {
+                return None;
+            }
+            motions.iter().position(|moves| {
+                let relative = moves[b].inverse() * moves[a];
+                !relative.abs_diff_eq(DMat4::IDENTITY, 1e-9)
+                    && overlap([&self.bodies[a], &self.bodies[b]], [moves[a], moves[b]]) > 0.0
+            })
+        });
+        let first = entered.iter().flatten().min().copied();
+        let Some(first) = first else {
+            return Ok(Contacts::default());
+        };
+        let mut best: Option<FirstTouch> = None;
+        for ((&(a, b), step), gap) in self.pairs.iter().zip(&entered).zip(gaps) {
+            if step.is_none_or(|step| step > first + 1) {
+                continue;
+            }
+            let bodies = [&self.bodies[a], &self.bodies[b]];
+            let near = |value: f64| -> ProjectResult<(f64, DVec3)> {
+                let scene = linkage.pose(rest, joint, value)?;
+                let moves = [a, b].map(|i| {
+                    crate::interference::motions(std::slice::from_ref(&self.bodies[i]), &scene)[0]
+                });
+                Ok(contact(bodies, moves))
+            };
+            let enough = self.reach * 1e-6;
+            // Between a value where they are apart and one where they are not.
+            let mut step = step.unwrap_or(0);
+            let mut high = values[steps[step]];
+            let (mut low, mut gap) = (0.0, *gap);
+            while step > 0 {
+                step -= 1;
+                let value = values[steps[step]];
+                let apart = near(value)?.0;
+                if apart > enough {
+                    (low, gap) = (value, apart);
+                    break;
+                }
+                // They had touched already, where no point was looked at.
+                high = value;
+            }
+            let mut depth = near(high)?.0.min(0.0);
+            for round in 0..40 {
+                if gap <= enough || (high - low).abs() < high.abs() * 1e-7 {
+                    break;
+                }
+                let guess = if round % 3 == 2 || depth >= 0.0 {
+                    0.5
+                } else {
+                    (gap / (gap - depth)).clamp(0.02, 0.98)
+                };
+                let value = low + (high - low) * guess;
+                let now = near(value)?.0;
+                if now > 0.0 {
+                    (low, gap) = (value, now);
+                } else {
+                    (high, depth) = (value, now);
+                }
+            }
+            if best.is_none_or(|(value, ..)| low.abs() < value.abs()) {
+                best = Some((low, (a, b), near(low)?.1));
+            }
+        }
+        let found = self.pairs.iter().zip(&entered);
+        let found = found.filter_map(|(pair, step)| step.map(|_| *pair));
+        Ok(Contacts {
+            first: best,
+            pairs: found.collect(),
+        })
+    }
+}
+
+/// How deep points of two bodies are in each other, 0 if they are not.
+fn overlap([a, b]: [&Body; 2], [move_a, move_b]: [DMat4; 2]) -> f64 {
+    let mut deepest = Deepest {
+        depth: 0.0,
+        spot: DVec3::ZERO,
+    };
+    let a_in_b = move_b.inverse() * move_a;
+    let b_in_a = a_in_b.inverse();
+    if may_meet(a, b, a_in_b) && may_meet(b, a, b_in_a) {
+        a.points.search(&b.field, a_in_b, &mut deepest);
+        b.points.search(&a.field, b_in_a, &mut deepest);
+    }
+    deepest.depth
+}
+
 /// For each motion, the first one that takes everything within `reach` of `middle` to the
 /// same places, up to `slack`.
 pub(crate) fn repeats(motions: &[DMat4], middle: DVec3, reach: f64, slack: f64) -> Vec<usize> {
@@ -852,6 +1049,25 @@ impl Linkage {
         })
     }
 
+    /// The scene with one joint at a value, and others where that takes them.
+    fn pose(&self, rest: &SceneDoc, entity: EntityId, value: f64) -> ProjectResult<SceneDoc> {
+        let simple = self.pins.is_empty() && self.gearings.is_empty();
+        let poses = self.drive(entity, value, if simple { 1 } else { RANGE_STEPS / 2 });
+        self.posed(rest, poses.last().map_or(&[], Vec::as_slice))
+    }
+
+    fn posed(&self, rest: &SceneDoc, joints: &[(usize, f64)]) -> ProjectResult<SceneDoc> {
+        let mut scene = rest.clone();
+        for (link, value) in joints {
+            let id = self.entities[*link];
+            if let Some(mut joint) = moving_joint(&scene, id).cloned() {
+                joint.position = *value;
+                scene.set_transform(id, joint.motion_transform())?;
+            }
+        }
+        Ok(scene)
+    }
+
     /// How far a joint without limits can slide each way before the linkage locks.
     fn stroke(&self, entity: EntityId, far: f64) -> Option<[f64; 2]> {
         let reach = |sign: f64| {
@@ -881,15 +1097,7 @@ impl Linkage {
         poses.extend(up.into_iter().skip(1));
         let mut scenes = Vec::new();
         for joints in &poses {
-            let mut scene = rest.clone();
-            for (link, value) in joints {
-                let id = self.entities[*link];
-                if let Some(mut joint) = moving_joint(&scene, id).cloned() {
-                    joint.position = *value;
-                    scene.set_transform(id, joint.motion_transform())?;
-                }
-            }
-            scenes.push(scene);
+            scenes.push(self.posed(rest, joints)?);
         }
         let duration = poses.len().max(2) as f64 - 1.0;
         let count = poses.first().map_or(0, Vec::len);
@@ -1102,7 +1310,15 @@ mod tests {
         let range = &report.joint_ranges[0];
         assert_eq!(range.checked.map(f64::round), [-120.0, 120.0]);
         assert_eq!(range.free[0].round(), -120.0);
-        assert!((range.free[1] - 48.0).abs() < 3.0, "{range:?}");
+        // The side of the arm comes to the corner of the wall at (1, 1.3).
+        assert!((range.free[1] - 48.93).abs() < 0.2, "{range:?}");
+        let [touch] = &range.touches[..] else {
+            panic!("{range:?}");
+        };
+        assert_eq!(touch.value, range.free[1]);
+        assert_eq!(touch.parts, ["arm", "wall"]);
+        let at = DVec3::from(touch.at);
+        assert!((at - DVec3::new(1.0, 1.3, at.z)).length() < 0.02, "{at}");
         assert_eq!(report.collisions.len(), 1);
     }
 

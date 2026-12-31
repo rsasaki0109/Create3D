@@ -1766,3 +1766,31 @@ fn neighbors_do_not_share_a_place() {
         assert!(a != b && b != c && c != a, "{a:?} {b:?} {c:?}");
     }
 }
+
+#[test]
+fn small_roundings_on_large_parts_are_smooth() {
+    // The rounding is as wide as a cell.
+    let half = 0.02;
+    let part = build_at(
+        json!({ "op": "cylinder", "radius": 0.15, "height": half * 2.0, "round": 0.001,
+            "rotate": [90, 0, 0] }),
+        320,
+    );
+    assert!(part.report.max_deviation < part.report.cell_size * 0.2);
+    assert!(part.report.mesh.triangles < 20_000);
+    // Triangles that go down the side may start within the rounding, but must not be tinted
+    // by the normal there.
+    let along = |v: [f32; 3]| f64::from(v[2]);
+    let (mut tinted, mut all) = (0.0, 0.0);
+    for t in part.mesh.indices.chunks(3) {
+        let corners = [t[0], t[1], t[2]].map(|i| i as usize);
+        let heights = corners.map(|i| along(part.mesh.positions[i]));
+        let tall = heights.iter().any(|h| (h - heights[0]).abs() > half);
+        if tall {
+            let tilts = corners.map(|i| along(part.mesh.normals[i]).abs());
+            all += 1.0;
+            tinted += f64::from(u8::from(tilts.iter().any(|tilt| *tilt > 0.05)));
+        }
+    }
+    assert!(all > 100.0 && tinted < all * 0.02, "{tinted} of {all}");
+}

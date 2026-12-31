@@ -222,7 +222,8 @@ pub fn definitions() -> Value {
             "check_motion",
             "Find parts that run into each other, with depth, place, time, and joint values, and a \
              close-up of the worst case: during `animation`, or else moving each joint alone, with \
-             what is pinned or geared to it, to return how far it can go. `overlaps_at_rest`: \
+             what is pinned or geared to it, to return how far it can go and exactly where it first \
+             touches what (`touches`). `overlaps_at_rest`: \
              parts that move against each other but overlap with every joint at 0, right only for \
              a pin drawn into its hole.",
             true,
@@ -1273,5 +1274,19 @@ fn export(args: ExportArgs) -> ToolResult {
         _ => return Err("path must end in .glb, .usda, or .gif".into()),
     }
     .map_err(|err| err.to_string())?;
-    Ok(vec![text(format!("wrote {}{detail}", args.path.display()))])
+    let mut content = vec![text(format!("wrote {}{detail}", args.path.display()))];
+    let nested = project.nested();
+    if let (Some([part, carrier]), Some("glb" | "usda"), false) =
+        (nested.first(), extension, args.separate)
+    {
+        let more = match nested.len() - 1 {
+            0 => String::new(),
+            count => format!(", and {count} more like this"),
+        };
+        content.push(text(format!(
+            "In the file, the node of `{part}` is inside that of `{carrier}`{more}. If they \
+             should be side by side, export with `separate: true`."
+        )));
+    }
+    Ok(content)
 }

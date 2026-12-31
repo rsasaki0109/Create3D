@@ -858,7 +858,28 @@ impl<'a> Grid<'a> {
         let vertex = self.keep_in(shape, cell, solve(0.05));
         match needle {
             Some(tip) => (tip, Some(vertex)),
-            None => (vertex, None),
+            None => (self.settle(shape, cell, vertex), None),
+        }
+    }
+
+    /// Put a vertex that is off the surface onto it. In a rounding as small as a cell, it is
+    /// where the sides would meet without the rounding.
+    fn settle(&self, shape: &Local<'_>, cell: [usize; 3], vertex: Vec3) -> Vec3 {
+        let off = shape.distance(vertex).abs();
+        // Tips of curved edges are only estimated, but better than a place beside them.
+        if off <= self.cell * TIP {
+            return vertex;
+        }
+        let (low, high) = self.room(cell);
+        let mut best = vertex;
+        for _ in 0..4 {
+            let step = shape.normal(best, self.cell * 1e-3) * shape.distance(best);
+            best = (best - step).clamp(low, high);
+        }
+        if shape.distance(best).abs() < off * 0.1 {
+            best
+        } else {
+            vertex
         }
     }
 

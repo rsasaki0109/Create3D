@@ -25,6 +25,10 @@ AI agents can model without Blender.
 - **Shorter answers** — many marks of one size, such as those of a scale, are reported together, entities go by their names instead of ids, and values that say nothing are left out. The tool list is a fifth shorter
 - **Fix** — the tip of a hand or blade could come off as a piece of its own at some resolutions
 - **Fix** — flat cuts could stand out by up to a tenth of a grid cell along an edge when a grid line ran right next to it
+- **Exact contact** — `check_motion` tells at which angle or distance a joint first makes parts touch each way, which parts, and where
+- **Smooth small roundings** — roundings about as small as a grid cell no longer have wavy edges, and no longer leave streaks on the faces next to them. Meshes follow curves more closely where they bend a lot
+- **Faster coloring** — parts with several colors build in about half the time at high resolutions
+- **Export says what is nested** — when a moving part goes into the node of another one, `export` says so, and how to have them side by side
 - **Better advice** — a rounded corner that does not fit says which radius would, and tubes that fold in tight bends are reported, with the place
 - **Less to read** — `recipe_reference` starts with the basics, a bit more than a third of the text, and gives details on motion, gears, linkages, and so on when asked
 - **Several motions of one part** — `joint` takes a list, so that a lid turns while it rises and a wheel steers and rolls. Parts without a `shape` are invisible and carry others
