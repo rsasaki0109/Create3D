@@ -2059,3 +2059,48 @@ fn work_in_blocks_leaves_no_trace() {
     assert!(part.report.mesh.triangles < 16_000, "{:?}", part.report);
     assert!(share_off(&shape, 200, 4.0) < 0.002);
 }
+
+#[test]
+fn lofts_combine_with_other_shapes() {
+    let square = |z: f64, a: f64| {
+        json!({ "z": z, "points":
+        [[a, a, 0.05], [-a, a, 0.05], [-a, -a, 0.05], [a, -a, 0.05]] })
+    };
+    let tip = json!({ "z": 2.0, "points": [[0, 0, "curve"]] });
+    let body = json!({ "op": "loft", "sections": [square(0.0, 0.5), square(1.0, 0.4), tip] });
+    let whole = build(body.clone());
+    // Below the box around the lower half and the dome on it, above their inside.
+    assert!(
+        (1.1..1.4).contains(&whole.report.mesh.volume),
+        "{:?}",
+        whole.report
+    );
+    close(whole.report.mesh.size[2], 2.0, 2e-3);
+
+    let hollow = build(json!({ "op": "difference", "children": [
+        { "op": "shell", "thickness": 0.05, "child": body },
+        { "op": "box", "size": [2, 2, 0.4], "at": [0, 0, 0] },
+    ] }));
+    let area = whole.report.mesh.area;
+    let volume = hollow.report.mesh.volume;
+    assert!(
+        volume < area * 0.05 && volume > area * 0.03,
+        "{volume} {area}"
+    );
+
+    // On both sides of the end at z = 0, which is flat.
+    let pair = build(json!({ "op": "mirror", "axis": "z", "child": body }));
+    close(
+        pair.report.mesh.volume,
+        whole.report.mesh.volume * 2.0,
+        2e-3,
+    );
+    assert_eq!(pair.report.mesh.shells, 1);
+
+    let wrong = error(json!({ "name": "t", "parts": [{ "name": "hull", "shape":
+        { "op": "loft", "sections": [square(0.0, 0.5)] } }] }));
+    assert!(
+        wrong.contains("hull") && wrong.contains("at least 2"),
+        "{wrong}"
+    );
+}

@@ -3,6 +3,7 @@
 //! The sign comes from the generalized winding number, so inverted, overlapping
 //! and leaky meshes, which are common in downloaded assets, still have an inside.
 
+use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use c3d_asset_mesh::MeshAssetData;
@@ -60,11 +61,19 @@ fn digest(mesh: &MeshAssetData) -> blake3::Hash {
 impl MeshField {
     /// Index a mesh. Fails when no triangle has an area.
     pub fn new(mesh: &MeshAssetData) -> Result<Self, String> {
+        Self::with_points(mesh, &|i| Vec3::from(mesh.positions[i].map(f64::from)))
+    }
+
+    /// Like [`Self::new`], with more exact places of the vertices.
+    pub(crate) fn with_points(
+        mesh: &MeshAssetData,
+        place: &dyn Fn(usize) -> Vec3,
+    ) -> Result<Self, String> {
         mesh.validate().map_err(|err| err.to_string())?;
         if mesh.positions.iter().flatten().any(|v| !v.is_finite()) {
             return Err("the mesh has non-finite positions".into());
         }
-        let point = |i: u32| Vec3::from(mesh.positions[i as usize].map(f64::from));
+        let point = |i: u32| place(i as usize);
         let turn = DQuat::from_xyzw(0.2718, 0.3141, 0.1618, 0.8944).normalize();
         let mut triangles: Vec<[Vec3; 3]> = mesh
             .indices
@@ -150,6 +159,75 @@ impl MeshField {
             -distance * certainty
         } else {
             distance * certainty
+        }
+    }
+
+    /// Bring triangles with the normals at their corners into the order of this field, for
+    /// [`Self::curved_distance`]. Those that are not `given` are flat.
+    pub(crate) fn curved_normals(&self, given: &[([Vec3; 3], [Vec3; 3])]) -> Vec<[Vec3; 3]> {
+        let key = |t: &[Vec3; 3]| t.map(|p| p.to_array().map(f64::to_bits));
+        let given: HashMap<_, _> = given
+            .iter()
+            .map(|(t, normals)| (key(&t.map(|p| self.turn * p)), normals))
+            .collect();
+        let normals = |t: &[Vec3; 3]| {
+            let face = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+            let curved = given.get(&key(t)).map(|n| n.map(|n| self.turn * n));
+            // Slivers say little about the surface that they are on.
+            let fits = |n: &[Vec3; 3]| n.iter().all(|n| n.dot(face) > 0.8);
+            curved.filter(fits).unwrap_or([face; 3])
+        };
+        self.triangles.iter().map(normals).collect()
+    }
+
+    /// Like [`Self::distance`] for a closed mesh, but to the curved surface that the
+    /// triangles stand for, which has these normals at their corners.
+    pub(crate) fn curved_distance(&self, p: Vec3, normals: &[[Vec3; 3]]) -> f64 {
+        let p = self.turn * p;
+        let mut best = (f64::INFINITY, 0);
+        self.closest(p, &mut best);
+        let corners = &self.triangles[best.1];
+        let closest = triangle_closest(corners, p);
+        let [a, b, c] = *corners;
+        let (u, v) = (b - a, c - a);
+        let across = u.cross(v);
+        let face = across.normalize();
+        // How far the normals lean from the face, and how steeply that changes along it.
+        let lean = normals[best.1].map(|n| n / n.dot(face) - face);
+        let most = lean.iter().map(|l| l.length()).fold(0.0, f64::max);
+        // An arc rises half as high above its chord as the tangents at both ends do.
+        let bulge = |q: Vec3, [x, y, z]: [f64; 3]| {
+            let rise = |k: usize| (corners[k] - q).dot(lean[k]);
+            (x * rise(0) + y * rise(1) + z * rise(2)) * 0.5
+        };
+        let shares = |q: Vec3| {
+            let area = across.length_squared();
+            let (y, z) = ((q - a).cross(v).dot(across), u.cross(q - a).dot(across));
+            [1.0 - (y + z) / area, y / area, z / area]
+        };
+        // The point of the curved surface with a normal that leads to `p`.
+        let height = (p - a).dot(face);
+        let along = u + (lean[1] - lean[0]) * height;
+        let beside = v + (lean[2] - lean[0]) * height;
+        let way = p - face * height - a - lean[0] * height;
+        let size = along.cross(beside).dot(face);
+        if size > 0.0 {
+            let y = way.cross(beside).dot(face) / size;
+            let z = along.cross(way).dot(face) / size;
+            let foot = a + u * y + v * z;
+            // Farther off the triangle ends, or `p` is beyond the center of the curve.
+            if foot.distance(closest) <= height.abs() * most * 1.5 {
+                let normal = face + lean[0] * (1.0 - y - z) + lean[1] * y + lean[2] * z;
+                let surface = foot + face * bulge(foot, [1.0 - y - z, y, z]);
+                return (p - surface).dot(normal.normalize());
+            }
+        }
+        let distance = best.0.sqrt();
+        let bulge = bulge(closest, shares(closest));
+        if self.crossings(p) == 0 {
+            distance - bulge
+        } else {
+            -distance - bulge
         }
     }
 

@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::blend::{smooth_min, Blend};
 use crate::gear::{Gear, Placed, Teeth};
+use crate::loft::{Loft, Section};
 use crate::outline::{trace, OutlinePoint};
 use crate::paint::{Area, Look, Paint};
 use crate::polygon::Polygon;
@@ -65,6 +66,7 @@ pub(crate) enum Op {
     Revolve {
         outline: Polygon,
     },
+    Loft(Loft),
     Gear(Gear),
     Union {
         children: Vec<Shape>,
@@ -141,6 +143,9 @@ enum RawOp {
     },
     Revolve {
         points: Vec<OutlinePoint>,
+    },
+    Loft {
+        sections: Vec<Section>,
     },
     Gear {
         teeth: u32,
@@ -309,7 +314,7 @@ impl Shape {
             Op::Tube(tube) => tube.smallest_feature(),
             Op::Gear(gear) => gear.smallest_feature(),
             // Lost mesh detail is measured after the build instead.
-            Op::Revolve { .. } | Op::Mesh { .. } => f64::INFINITY,
+            Op::Revolve { .. } | Op::Loft(_) | Op::Mesh { .. } => f64::INFINITY,
             Op::Union { children, .. }
             | Op::Difference { children, .. }
             | Op::Intersect { children, .. } => children
@@ -366,6 +371,7 @@ impl Shape {
                 let ends = [Vec3::Z, Vec3::NEG_Z].map(|n| Face::Flat(n, *half));
                 sides.chain(ends).collect()
             }
+            Op::Loft(loft) => loft.flat_ends().map(|(n, d)| Face::Flat(n, d)).collect(),
             Op::Revolve { outline } => {
                 let edges = outline.long_edges(true).into_iter();
                 let face = |(n, d): (DVec2, f64)| {
@@ -576,6 +582,7 @@ impl Shape {
                 radius: *radius,
             },
             Op::Tube(tube) => Op::Tube(tube.map(flip)),
+            Op::Loft(loft) => Op::Loft(loft.mirrored(flip(Vec3::ONE))),
             Op::Extrude { outline, half } => Op::Extrude {
                 outline: outline.map(|p| {
                     let f = flip(Vec3::new(p.x, p.y, 0.0));
@@ -658,6 +665,7 @@ impl Op {
                 (p - *from - axis * t).size() - radius
             }
             Op::Tube(tube) => tube.distance(p),
+            Op::Loft(loft) => loft.distance(p),
             Op::Extrude { outline, half } => {
                 let q = DVec2::new(
                     outline.distance(DVec2::new(p.x, p.y), false),
@@ -714,6 +722,7 @@ impl Op {
             Op::Torus { .. } => "torus",
             Op::Capsule { .. } => "capsule",
             Op::Tube(_) => "tube",
+            Op::Loft(_) => "loft",
             Op::Gear(_) => "gear",
             Op::Extrude { .. } => "extrude",
             Op::Revolve { .. } => "revolve",
@@ -743,6 +752,7 @@ impl Op {
                 from.max(*to) + Vec3::splat(*radius),
             ),
             Op::Tube(tube) => tube.bounds(),
+            Op::Loft(loft) => loft.bounds(),
             Op::Gear(gear) => gear.bounds(),
             Op::Extrude { outline, half } => {
                 let (lo, hi) = polygon(outline);
@@ -1113,6 +1123,11 @@ fn parse(
             Op::Revolve {
                 outline: trace(&points, true).map_err(fail)?,
             }
+        }
+        RawOp::Loft { sections } => {
+            let points = sections.iter().map(|s| s.points.len()).sum();
+            spend(context, points, path)?;
+            Op::Loft(Loft::new(&sections).map_err(fail)?)
         }
         RawOp::Gear {
             teeth,
