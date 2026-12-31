@@ -2047,3 +2047,15 @@ fn shallow_edges_stay_sharp() {
     let off = share_off(&shape, 60, 2.0);
     assert!(off < 0.002, "{off}");
 }
+
+#[test]
+fn work_in_blocks_leaves_no_trace() {
+    // Large enough for many blocks. The counts are those of thinning everything at once.
+    let part = build_at(json!({ "op": "box", "size": [1, 0.6, 0.3] }), 200);
+    assert_eq!(part.report.mesh.triangles, 12);
+    let shape = json!({ "op": "cylinder", "radius": 0.5, "height": 0.4, "round": 0.02,
+        "rotate": [20, 0, 30] });
+    let part = build_at(shape.clone(), 200);
+    assert!(part.report.mesh.triangles < 16_000, "{:?}", part.report);
+    assert!(share_off(&shape, 200, 4.0) < 0.002);
+}

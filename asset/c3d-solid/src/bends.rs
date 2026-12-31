@@ -18,7 +18,9 @@ const ROUNDS: usize = 2;
 /// Normals closer than this, about in radians, may as well be evenly spread.
 const LEAST: f64 = 0.05;
 /// Nor is there anything to do where they are this close.
-const FLAT: f64 = 0.02;
+const FLAT: f64 = 0.04;
+/// Edges with a normal in the middle this close to the mean of both ends have nothing to cut.
+const EVEN: f64 = 0.005;
 /// So much more has the normal to change over an edge at one end than at the other.
 const KINK: f64 = 0.08;
 /// How far from the ends of an edge to see how the normal changes there, as a share of it.
@@ -147,6 +149,9 @@ fn place(
     // Not something else that is close.
     let usable = |place: Vec3| length > cell * 0.1 && place.distance(middle) < length * 0.5;
     let [n, m] = normals;
+    if normal(0.5).distance((n + m) * 0.5) < EVEN {
+        return None;
+    }
     let change = m - n;
     // How the normal changes at both ends, as if it did so all the way.
     let first = (normal(STEP) - n) / STEP;

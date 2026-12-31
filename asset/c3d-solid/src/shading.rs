@@ -20,6 +20,8 @@ const ASIDE: f64 = 0.1;
 const FLAT_COS: f64 = 1.0 - 1.5e-6;
 /// Where all faces around a vertex are this close to their mean, that is good enough.
 const ALMOST_FLAT_COS: f64 = 0.9994;
+/// Where they are this close, no two of them are far enough apart for an edge.
+const NO_EDGE_COS: f64 = 0.999;
 /// How far from a corner to look at the normals of a face, in cells.
 const INWARD: f64 = 1.2;
 /// How far such a face may be tilted against them.
@@ -305,18 +307,22 @@ pub(crate) fn corner_normals(mesh: &Indexed, shape: &Local<'_>, cell: f64) -> Ve
         let around = &corners[*v];
         let mean = around.iter().map(|(face, _)| normals[*face]).sum::<Vec3>();
         let mean = mean.unit_or(Vec3::Y);
-        if (around.iter()).all(|(face, _)| normals[*face].dot(mean) >= ALMOST_FLAT_COS) {
+        let farthest = |cosine: f64, (face, _): &Corner| cosine.min(normals[*face].dot(mean));
+        let closest = around.iter().fold(1.0, farthest);
+        if closest >= ALMOST_FLAT_COS {
             return vec![(mean, around.clone())];
         }
         let p = mesh.positions[*v];
         let close = shape.within(p, cell * (ASIDE + 0.01)).0;
         let exact = close.normal(p, cell * 1e-3);
         // An edge of the shape has some of these on its other side.
-        let smooth = spread(mesh, around, *v, mean).into_iter().all(|way| {
-            let beside = close.normal(p + way * (cell * ASIDE), cell * 1e-3);
-            beside.dot(exact) >= JUMP_COS
-        });
-        if smooth && exact.dot(mean) >= CREASE_COS {
+        let smooth = || {
+            spread(mesh, around, *v, mean).into_iter().all(|way| {
+                let beside = close.normal(p + way * (cell * ASIDE), cell * 1e-3);
+                beside.dot(exact) >= JUMP_COS
+            })
+        };
+        if (closest >= NO_EDGE_COS || smooth()) && exact.dot(mean) >= CREASE_COS {
             return vec![(exact, around.clone())];
         }
         split_vertex(mesh, &normals, &[], around, *v, shape, cell)
