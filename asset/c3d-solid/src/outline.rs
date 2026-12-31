@@ -30,7 +30,7 @@ pub(crate) enum Curve {
 }
 
 impl OutlinePoint {
-    fn place(self) -> DVec2 {
+    pub(crate) fn place(self) -> DVec2 {
         match self {
             Self::Corner([x, y]) | Self::Rounded(x, y, _) | Self::Curve(x, y, _) => {
                 DVec2::new(x, y)
@@ -38,7 +38,7 @@ impl OutlinePoint {
         }
     }
 
-    fn is_curve(self) -> bool {
+    pub(crate) fn is_curve(self) -> bool {
         matches!(self, Self::Curve(..))
     }
 }
@@ -68,25 +68,9 @@ pub(crate) fn trace(given: &[OutlinePoint], revolved: bool) -> Result<Polygon, S
         return Err("`points` must outline an area with at least 3 distinct points".into());
     }
 
-    let on_axis = |p: OutlinePoint| revolved && p.place().x == 0.0;
-    let ends_side = |p: OutlinePoint| !p.is_curve() || on_axis(p);
-    let outline = match points.iter().position(|(p, _)| ends_side(*p)) {
+    let outline = match sides(&mut points, revolved) {
         None => closed_curve(&points),
-        Some(first) => {
-            points.rotate_left(first);
-            let mut sides = Vec::new();
-            let mut start = 0;
-            for end in 1..=points.len() {
-                let last = points[end % points.len()];
-                if ends_side(last.0) {
-                    let mut run = points[start..end].to_vec();
-                    run.push(last);
-                    sides.push(side(&run));
-                    start = end;
-                }
-            }
-            round_corners(&points, sides, revolved)?
-        }
+        Some(sides) => round_corners(&points, sides, revolved)?,
     };
     if let Some((p, _)) = outline
         .iter()
@@ -123,6 +107,77 @@ pub(crate) fn trace(given: &[OutlinePoint], revolved: bool) -> Result<Polygon, S
         return Err("`points` must outline an area with at least 3 distinct points".into());
     }
     Ok(Polygon::new(outline))
+}
+
+/// The sides from corner to corner, after turning `points` to start with one. None if there
+/// are only curves.
+fn sides(points: &mut [(OutlinePoint, usize)], revolved: bool) -> Option<Vec<Vec<Traced>>> {
+    let ends_side = |p: OutlinePoint| !p.is_curve() || (revolved && p.place().x == 0.0);
+    let first = points.iter().position(|(p, _)| ends_side(*p))?;
+    points.rotate_left(first);
+    let mut sides = Vec::new();
+    let mut start = 0;
+    for end in 1..=points.len() {
+        let last = points[end % points.len()];
+        if ends_side(last.0) {
+            let mut run = points[start..end].to_vec();
+            run.push(last);
+            sides.push(side(&run));
+            start = end;
+        }
+    }
+    Some(sides)
+}
+
+/// Like [`trace`], but cut into two pieces for each given point: the arc that rounds it, and
+/// the way to the next one. Each piece ends where the next one starts. Those without a
+/// length are there too, so that outlines of the same kind have pieces that belong together.
+pub(crate) fn pieces(given: &[OutlinePoint]) -> Result<Vec<Vec<DVec2>>, String> {
+    let mut points: Vec<_> = given.iter().copied().zip(0..).collect();
+    let mut found: Vec<Vec<DVec2>> = vec![Vec::new(); given.len() * 2];
+    let whole = match sides(&mut points, false) {
+        None => vec![[Vec::new(), closed_curve(&points)]],
+        Some(sides) => match arcs_and_sides(&points, sides.clone(), false) {
+            Ok(whole) => whole,
+            // Say what is wrong.
+            Err(_) => {
+                return Err(round_corners(&points, sides, false)
+                    .err()
+                    .unwrap_or_default())
+            }
+        },
+    };
+    let mut outline = Vec::new();
+    for [arc, side] in whole {
+        if let (Some((_, i)), Some((end, _))) = (arc.first(), arc.last()) {
+            found[i * 2].extend(arc.iter().map(|(p, _)| *p));
+            found[i * 2 + 1].push(*end);
+        }
+        for (p, i) in &side {
+            found[i * 2 + 1].push(*p);
+        }
+        outline.extend(arc);
+        outline.extend(side);
+    }
+    if let Some((a, b, p)) = crossing(&outline) {
+        return Err(format!(
+            "the outline crosses itself near [{:.5}, {:.5}]: the sides after `points` {a} and {b}",
+            p.x, p.y
+        ));
+    }
+    // Close the gaps, from the last piece to the first.
+    let mut next = found.iter().find_map(|piece| piece.first().copied());
+    for piece in found.iter_mut().rev() {
+        piece.extend(next);
+        next = piece.first().copied();
+    }
+    Ok(found)
+}
+
+/// Twice the area, above 0 if the points go around counterclockwise.
+pub(crate) fn turning(points: impl Iterator<Item = DVec2> + Clone) -> f64 {
+    let after = points.clone().cycle().skip(1);
+    points.zip(after).map(|(a, b)| a.perp_dot(b)).sum()
 }
 
 fn extent(outline: &[Traced]) -> f64 {
@@ -163,6 +218,57 @@ fn closed_curve(points: &[(OutlinePoint, usize)]) -> Vec<Traced> {
         .collect()
 }
 
+/// How a curve through points ends.
+#[derive(Clone, Copy)]
+pub(crate) enum End {
+    /// The bend of the last piece does not change.
+    Free,
+    /// The curve goes on as its mirror image: no slope there.
+    Even,
+    /// The curve goes on turned by half a turn: no bend there.
+    Odd,
+}
+
+/// Slopes of the curve without jumps in curvature (cubic spline) through values that are
+/// `steps` apart.
+pub(crate) fn slopes(steps: &[f64], values: &[f64], start: End, end: End) -> Vec<f64> {
+    let last = steps.len();
+    let rise = |i: usize| (values[i + 1] - values[i]) / steps[i];
+    let end_of = |end: End, rise: f64| match end {
+        End::Even => (1.0, 0.0, 0.0),
+        End::Odd => (2.0, 1.0, 3.0 * rise),
+        End::Free => (1.0, 1.0, 2.0 * rise),
+    };
+    // One equation for each point, linking it to its neighbors.
+    let (mut upper, mut right) = (vec![0.0; last + 1], vec![0.0; last + 1]);
+    for i in 0..=last {
+        let (lower, middle, above, value) = if i == 0 {
+            let (own, other, value) = end_of(start, rise(0));
+            (0.0, own, other, value)
+        } else if i == last {
+            let (own, other, value) = end_of(end, rise(last - 1));
+            (other, own, 0.0, value)
+        } else {
+            let (h0, h1) = (steps[i - 1], steps[i]);
+            let value = 3.0 * (h1 * rise(i - 1) + h0 * rise(i));
+            (h1, 2.0 * (h0 + h1), h0, value)
+        };
+        let (above_before, right_before) = match i {
+            0 => (0.0, 0.0),
+            i => (upper[i - 1], right[i - 1]),
+        };
+        let pivot = middle - lower * above_before;
+        // Only a single piece without any direction to follow has no unique answer.
+        let pivot = if pivot.abs() < 1e-9 { 1.0 } else { pivot };
+        upper[i] = above / pivot;
+        right[i] = (value - lower * right_before) / pivot;
+    }
+    for i in (0..last).rev() {
+        right[i] -= upper[i] * right[i + 1];
+    }
+    right
+}
+
 /// A curve through all points without jumps in curvature (cubic spline, centripetal), with
 /// the number of the point before each place on it. The last point is numbered like the piece
 /// it ends. `level` ends run parallel to x, as if the curve went on mirrored at the axis.
@@ -172,45 +278,14 @@ fn curve(points: &[DVec2], level_start: bool, level_end: bool) -> Vec<(DVec2, us
         .windows(2)
         .map(|w| w[0].distance(w[1]).sqrt())
         .collect();
-    // Slopes at the points: one equation each, linking it to its neighbors.
     let solve = |value: &dyn Fn(DVec2) -> f64, mirrored: bool| -> Vec<f64> {
-        let v: Vec<f64> = points.iter().map(|p| value(*p)).collect();
-        let rise = |i: usize| (v[i + 1] - v[i]) / steps[i];
-        let end = |level: bool, rise: f64| match (level, mirrored) {
-            // Even across the axis: no slope there.
-            (true, true) => (1.0, 0.0, 0.0),
-            // Odd across the axis: no bend there.
-            (true, false) => (2.0, 1.0, 3.0 * rise),
-            // The bend of the first piece does not change.
-            (false, _) => (1.0, 1.0, 2.0 * rise),
+        let values: Vec<f64> = points.iter().map(|p| value(*p)).collect();
+        let end = |level: bool| match (level, mirrored) {
+            (true, true) => End::Even,
+            (true, false) => End::Odd,
+            (false, _) => End::Free,
         };
-        let (mut upper, mut right) = (vec![0.0; last + 1], vec![0.0; last + 1]);
-        for i in 0..=last {
-            let (lower, middle, above, value) = if i == 0 {
-                let (own, other, value) = end(level_start, rise(0));
-                (0.0, own, other, value)
-            } else if i == last {
-                let (own, other, value) = end(level_end, rise(last - 1));
-                (other, own, 0.0, value)
-            } else {
-                let (h0, h1) = (steps[i - 1], steps[i]);
-                let value = 3.0 * (h1 * rise(i - 1) + h0 * rise(i));
-                (h1, 2.0 * (h0 + h1), h0, value)
-            };
-            let (above_before, right_before) = match i {
-                0 => (0.0, 0.0),
-                i => (upper[i - 1], right[i - 1]),
-            };
-            let pivot = middle - lower * above_before;
-            // Only a single piece without any direction to follow has no unique answer.
-            let pivot = if pivot.abs() < 1e-9 { 1.0 } else { pivot };
-            upper[i] = above / pivot;
-            right[i] = (value - lower * right_before) / pivot;
-        }
-        for i in (0..last).rev() {
-            right[i] -= upper[i] * right[i + 1];
-        }
-        right
+        slopes(&steps, &values, end(level_start), end(level_end))
     };
     let (dx, dy) = (solve(&|p| p.x, false), solve(&|p| p.y, true));
     let mut line = vec![(points[0], 0)];
@@ -273,9 +348,29 @@ const TOUCHING: f64 = 1e-9;
 
 fn corners(
     points: &[(OutlinePoint, usize)],
-    mut sides: Vec<Vec<Traced>>,
+    sides: Vec<Vec<Traced>>,
     revolved: bool,
 ) -> Result<Vec<Traced>, Misfit> {
+    let mut outline = Vec::new();
+    for [mut arc, mut side] in arcs_and_sides(points, sides, revolved)? {
+        outline.append(&mut arc);
+        outline.append(&mut side);
+    }
+    let largest = outline.iter().map(|(p, _)| p.abs().max_element());
+    let near = largest.fold(0.0, f64::max) * TOUCHING;
+    outline.dedup_by(|(p, _), (q, _)| p.distance(*q) <= near);
+    if outline.len() > 1 && outline[0].0.distance(outline[outline.len() - 1].0) <= near {
+        outline.pop();
+    }
+    Ok(outline)
+}
+
+/// The arc at each corner, if it has any, and what is left of the side after it.
+fn arcs_and_sides(
+    points: &[(OutlinePoint, usize)],
+    sides: Vec<Vec<Traced>>,
+    revolved: bool,
+) -> Result<Vec<[Vec<Traced>; 2]>, Misfit> {
     let count = sides.len();
     let mut arcs = vec![Vec::new(); count];
     // What each side loses at its start and end: segments, and a place on the next one.
@@ -348,8 +443,8 @@ fn corners(
         cuts[after].0 = Some((arc.ahead.0, arc.ahead.1, *index));
         arcs[after] = arc.points.into_iter().map(|p| (p, *index)).collect();
     }
-    let mut outline = Vec::new();
-    for (i, side) in sides.iter_mut().enumerate() {
+    let mut found = Vec::new();
+    for (i, side) in sides.iter().enumerate() {
         let (start, end) = cuts[i];
         if let (Some(start), Some(end)) = (start, end) {
             // Two that meet in the middle fit, also when rounding has them overlap.
@@ -358,19 +453,13 @@ fn corners(
                 return Err(Misfit::Both(start.2, end.2));
             }
         }
-        outline.append(&mut arcs[i]);
         let first = start.map_or(0, |(segment, _, _)| segment + 1);
         let stop = end.map_or(side.len() - 1, |(segment, _, _)| segment + 1);
         // Arcs include the points where they touch the sides, and the next side its corner.
-        outline.extend_from_slice(&side[first..stop.max(first)]);
+        let side = side[first..stop.max(first)].to_vec();
+        found.push([std::mem::take(&mut arcs[i]), side]);
     }
-    let largest = outline.iter().map(|(p, _)| p.abs().max_element());
-    let near = largest.fold(0.0, f64::max) * TOUCHING;
-    outline.dedup_by(|(p, _), (q, _)| p.distance(*q) <= near);
-    if outline.len() > 1 && outline[0].0.distance(outline[outline.len() - 1].0) <= near {
-        outline.pop();
-    }
-    Ok(outline)
+    Ok(found)
 }
 
 /// Largest radius that fits at some corners at once, or less where they ask for less. The

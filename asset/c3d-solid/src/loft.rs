@@ -1,0 +1,788 @@
+//! Solids that pass smoothly through cross-sections.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use c3d_asset_mesh::MeshAssetData;
+use c3d_core::math::{DVec2, Length};
+use serde::Deserialize;
+
+use crate::outline::{pieces, slopes, trace, turning, End, OutlinePoint};
+use crate::{MeshField, Vec3};
+
+/// Largest turn from one facet of the surface to the next, in radians.
+const TURN: f64 = 0.04;
+/// Most facets between two sections, and between two points of an outline.
+const MOST_STEPS: usize = 64;
+const MOST_FACETS: usize = 400_000;
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Section {
+    pub(crate) z: f64,
+    pub(crate) points: Vec<OutlinePoint>,
+}
+
+/// The sides are a mesh, taken as curved between its corners, which have normals. Where the solid ends
+/// flat, they go on beyond the end, so that the cut there stays exact.
+#[derive(Debug, Clone)]
+pub(crate) struct Loft {
+    sides: Arc<(MeshField, Vec<[Vec3; 3]>)>,
+    /// Where it ends along Z.
+    ends: (f64, f64),
+    /// Whether it is cut flat at either end, not closed by a tip.
+    is_flat: [bool; 2],
+    /// -1 on mirrored axes.
+    flip: Vec3,
+    bounds: (Vec3, Vec3),
+}
+
+/// Curves through the same point of all sections, with a common position along Z.
+struct Lines {
+    steps: Vec<f64>,
+    z: Curve,
+    points: Vec<[Curve; 2]>,
+    /// Radius of each point at each section, as a share of [`room`].
+    shares: Vec<Vec<f64>>,
+}
+
+/// Values at the sections, and slopes where each span between them starts and ends.
+struct Curve(Vec<f64>, Vec<[f64; 2]>);
+
+impl Curve {
+    fn at(&self, steps: &[f64], span: usize, t: f64) -> f64 {
+        let (p, q) = (self.0[span], self.0[span + 1]);
+        let [from, to] = self.1[span].map(|slope| slope * steps[span]);
+        p + t * (from + t * ((q - p) * 3.0 - from * 2.0 - to + t * ((p - q) * 2.0 + from + to)))
+    }
+}
+
+/// Largest radius of a corner that leaves half of both sides to its neighbors.
+fn room(before: DVec2, corner: DVec2, after: DVec2) -> f64 {
+    let (a, b) = (before - corner, after - corner);
+    let half = a.angle_to(b).abs() * 0.5;
+    half.tan().min(1e6) * a.length().min(b.length()) * 0.5
+}
+
+impl Lines {
+    fn new(sections: &[Section], count: usize) -> Self {
+        let last = sections.len() - 1;
+        let place = |i: usize, k: usize| {
+            // A tip is where all points meet.
+            let points = &sections[i].points;
+            points[if points.len() == 1 { 0 } else { k }].place()
+        };
+        let steps: Vec<f64> = (0..last)
+            .map(|i| {
+                let rise = sections[i + 1].z - sections[i].z;
+                let far = |k| (place(i + 1, k) - place(i, k)).extend(rise).size();
+                ((0..count).map(far).sum::<f64>() / count as f64).sqrt()
+            })
+            .collect();
+        // Straight between equal sections. The curves before and after start along Z.
+        let is_straight = |span: usize| (0..count).all(|k| place(span, k) == place(span + 1, k));
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for span in 0..last {
+            match runs.last_mut() {
+                Some(run) if !is_straight(span) && !is_straight(span - 1) => run.1 = span + 1,
+                _ => runs.push((span, span + 1)),
+            }
+        }
+        let is_round = |i: usize| sections[i].points.len() == 1 && sections[i].points[0].is_curve();
+        // How it ends at tips that are round, and next to straight pieces.
+        let curve = |value: &dyn Fn(usize) -> f64, round: End, straight: End| {
+            let values: Vec<f64> = (0..=last).map(value).collect();
+            let mut found = Vec::new();
+            for &(start, stop) in &runs {
+                let end = |i: usize| match i {
+                    _ if (i == 0 || i == last) && is_round(i) => round,
+                    _ if i == 0 || i == last => End::Free,
+                    _ => straight,
+                };
+                let (steps, values) = (&steps[start..stop], &values[start..=stop]);
+                let slopes = slopes(steps, values, end(start), end(stop));
+                found.extend(slopes.windows(2).map(|w| [w[0], w[1]]));
+            }
+            Curve(values, found)
+        };
+        let points = (0..count).map(|k| {
+            [
+                curve(&|i| place(i, k).x, End::Odd, End::Even),
+                curve(&|i| place(i, k).y, End::Odd, End::Even),
+            ]
+        });
+        let share = |i: usize, k: usize| match sections[i].points.get(k) {
+            Some(OutlinePoint::Rounded(_, _, radius)) if sections[i].points.len() > 1 => {
+                let (before, after) = ((k + count - 1) % count, (k + 1) % count);
+                radius / room(place(i, before), place(i, k), place(i, after))
+            }
+            _ => 0.0,
+        };
+        let shares = (0..count).map(|k| {
+            let mut shares: Vec<f64> = (0..=last).map(|i| share(i, k)).collect();
+            // Up to a tip, corners keep their shape.
+            for (tip, next) in [(0, 1), (last, last - 1)] {
+                if sections[tip].points.len() == 1 {
+                    shares[tip] = shares[next];
+                }
+            }
+            shares
+        });
+        Self {
+            points: points.collect(),
+            shares: shares.collect(),
+            z: curve(&|i| sections[i].z, End::Even, End::Free),
+            steps,
+        }
+    }
+
+    fn z(&self, span: usize, t: f64) -> f64 {
+        self.z.at(&self.steps, span, t)
+    }
+
+    fn point(&self, k: usize, span: usize, t: f64) -> DVec2 {
+        let [x, y] = &self.points[k];
+        DVec2::new(x.at(&self.steps, span, t), y.at(&self.steps, span, t))
+    }
+
+    /// The outline of the cross-section at a place, in pieces.
+    fn outline(
+        &self,
+        kinds: &[OutlinePoint],
+        span: usize,
+        t: f64,
+    ) -> Result<Vec<Vec<DVec2>>, String> {
+        let count = kinds.len();
+        let places: Vec<DVec2> = (0..count).map(|k| self.point(k, span, t)).collect();
+        let point = |(k, kind): (usize, &OutlinePoint)| {
+            let DVec2 { x, y } = places[k];
+            match kind {
+                OutlinePoint::Corner(_) => OutlinePoint::Corner([x, y]),
+                OutlinePoint::Curve(_, _, curve) => OutlinePoint::Curve(x, y, *curve),
+                OutlinePoint::Rounded(..) => {
+                    let (from, to) = (self.shares[k][span], self.shares[k][span + 1]);
+                    // Smoothly from one to the other, without going beyond either.
+                    let share = from + (to - from) * t * t * (3.0 - 2.0 * t);
+                    let (before, after) =
+                        (places[(k + count - 1) % count], places[(k + 1) % count]);
+                    OutlinePoint::Rounded(x, y, share * room(before, places[k], after))
+                }
+            }
+        };
+        let points: Vec<OutlinePoint> = kinds.iter().enumerate().map(point).collect();
+        pieces(&points).map_err(|message| {
+            let z = self.z(span, t);
+            if t == 0.0 || t == 1.0 {
+                return format!("`sections` {}: {message}", span + t as usize);
+            }
+            format!(
+                "between `sections` {span} and {}, at z = {z:.5}: {message}. Add a section \
+                 there, or change those next to it less abruptly",
+                span + 1
+            )
+        })
+    }
+
+    /// Facets needed from one section to the next.
+    fn steps_along(&self, span: usize) -> usize {
+        const PROBES: usize = 24;
+        let count = self.points.len();
+        let at = |k: usize, i: usize| {
+            let t = i as f64 / PROBES as f64;
+            self.point(k, span, t).extend(self.z(span, t))
+        };
+        let bends = (0..count).map(|k| {
+            let line: Vec<Vec3> = (0..=PROBES).map(|i| at(k, i)).collect();
+            line.windows(3)
+                .map(|w| angle(w[1] - w[0], w[2] - w[1]))
+                .sum::<f64>()
+        });
+        let twists = (0..count).map(|k| self.twist(k, span));
+        let most = bends.chain(twists).fold(0.0, f64::max);
+        facets(most)
+    }
+
+    /// How much the way from one point to the next turns between two sections.
+    fn twist(&self, k: usize, span: usize) -> f64 {
+        let next = (k + 1) % self.points.len();
+        let way = |t: f64| self.point(next, span, t) - self.point(k, span, t);
+        // At a tip there is no way any more.
+        let (from, to) = (way(0.02), way(0.98));
+        if from == DVec2::ZERO || to == DVec2::ZERO {
+            return 0.0;
+        }
+        from.angle_to(to).abs()
+    }
+}
+
+fn angle(a: Vec3, b: Vec3) -> f64 {
+    a.cross(b).size().atan2(a.dot(b))
+}
+
+fn facets(turn: f64) -> usize {
+    ((turn / TURN).ceil() as usize).clamp(1, MOST_STEPS)
+}
+
+/// Divide a smooth line, given by points on it, into parts of the same length.
+fn evenly(line: &[DVec2], count: usize) -> Vec<DVec2> {
+    let mut points = line.to_vec();
+    points.dedup_by(|a, b| a.distance(*b) < 1e-12);
+    if points.len() < 2 {
+        return vec![line[0]; count];
+    }
+    let steps: Vec<f64> = points.windows(2).map(|w| w[0].distance(w[1])).collect();
+    let curve = |values: Vec<f64>| {
+        let slopes = slopes(&steps, &values, End::Free, End::Free);
+        Curve(values, slopes.windows(2).map(|w| [w[0], w[1]]).collect())
+    };
+    let x = curve(points.iter().map(|p| p.x).collect());
+    let y = curve(points.iter().map(|p| p.y).collect());
+    let length: f64 = steps.iter().sum();
+    let (mut span, mut before) = (0, 0.0);
+    let mut places = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = length * i as f64 / count as f64;
+        while span + 1 < steps.len() && before + steps[span] < at {
+            before += steps[span];
+            span += 1;
+        }
+        let t = (at - before) / steps[span];
+        places.push(DVec2::new(x.at(&steps, span, t), y.at(&steps, span, t)));
+    }
+    places
+}
+
+impl Loft {
+    pub(crate) fn new(sections: &[Section]) -> Result<Self, String> {
+        let kinds = check(sections)?;
+        let lines = Lines::new(sections, kinds.len());
+        let last = sections.len() - 1;
+        let is_tip = |i: usize| sections[i].points.len() == 1;
+
+        // Places of the cross-sections: a span and the part of it.
+        let along: Vec<usize> = (0..last).map(|span| lines.steps_along(span)).collect();
+        let mut places = Vec::new();
+        for (span, &count) in along.iter().enumerate() {
+            places.extend((0..count).map(|i| (span, i as f64 / count as f64)));
+        }
+        places.push((last - 1, 1.0));
+        if is_tip(0) {
+            places.remove(0);
+        }
+        if is_tip(last) {
+            places.pop();
+        }
+        let mut before = f64::NEG_INFINITY;
+        for (span, t) in &places {
+            let z = lines.z(*span, *t);
+            if z <= before {
+                return Err(format!(
+                    "the surface folds back between `sections` {span} and {}: they are too \
+                     close together for how far the next ones are, or for how much they \
+                     differ. Leave one out, or move them apart",
+                    span + 1
+                ));
+            }
+            before = z;
+        }
+        let outlines = places
+            .iter()
+            .map(|(span, t)| lines.outline(kinds, *span, *t))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let way =
+            |outline: &[Vec<DVec2>]| turning(outline.iter().flat_map(|line| line.iter().copied()));
+        let given = turning(kinds.iter().map(|p| p.place())).signum();
+        let areas: Vec<f64> = sections
+            .iter()
+            .map(|s| turning(s.points.iter().map(|p| p.place())).abs())
+            .collect();
+        let vanishes = |i: &usize| {
+            let span = places[*i].0;
+            way(&outlines[*i]) * given <= areas[span].min(areas[span + 1]) * 0.01
+        };
+        if let Some(i) = (0..places.len()).find(vanishes) {
+            let (span, t) = places[i];
+            return Err(format!(
+                "the cross-section shrinks to nothing between `sections` {span} and {}, at \
+                 z = {:.5}: each point goes to the one with the same number. Start both \
+                 lists on the same side, or add a section between them",
+                span + 1,
+                lines.z(span, t)
+            ));
+        }
+
+        // The same number of facets for a piece everywhere.
+        let counts: Vec<usize> = (0..kinds.len() * 2)
+            .map(|piece| {
+                let turn = |line: &Vec<DVec2>| -> f64 {
+                    let ways: Vec<DVec2> = line
+                        .windows(2)
+                        .map(|w| w[1] - w[0])
+                        .filter(|way| *way != DVec2::ZERO)
+                        .collect();
+                    ways.windows(2).map(|w| w[0].angle_to(w[1]).abs()).sum()
+                };
+                let turn = outlines.iter().map(|o| turn(&o[piece])).fold(0.0, f64::max);
+                let twist = (0..last).map(|span| lines.twist(piece / 2, span));
+                let twist = if piece % 2 == 0 {
+                    0.0
+                } else {
+                    twist.fold(0.0, f64::max)
+                };
+                facets(turn.max(twist))
+            })
+            .collect();
+        let around: usize = counts.iter().sum();
+        if around * outlines.len() * 2 > MOST_FACETS {
+            return Err(format!(
+                "{} sections of {} points are too many; a smooth shape needs few",
+                sections.len(),
+                kinds.len()
+            ));
+        }
+
+        let ring = |(outline, (span, t)): (&Vec<Vec<DVec2>>, &(usize, f64))| {
+            let z = lines.z(*span, *t);
+            let lines = outline.iter().zip(&counts);
+            let points = lines.flat_map(|(line, count)| evenly(line, *count));
+            let mut points: Vec<Vec3> = points.map(|p| p.extend(z)).collect();
+            // What is left of a side between two arcs that touch is only rounding.
+            let near = points
+                .iter()
+                .map(|p| p.truncate().size())
+                .fold(0.0, f64::max)
+                * 1e-7;
+            for i in 1..points.len() {
+                for before in [i - 1, 0] {
+                    if points[i].distance(points[before]) <= near {
+                        points[i] = points[before];
+                    }
+                }
+            }
+            points
+        };
+        let mut rings: Vec<Vec<Vec3>> = outlines.iter().zip(&places).map(ring).collect();
+        let tip = |i: usize| vec![sections[i].points[0].place().extend(sections[i].z); around];
+        if is_tip(0) {
+            rings.insert(0, tip(0));
+        }
+        if is_tip(last) {
+            rings.push(tip(last));
+        }
+        let limits = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let bounds = rings
+            .iter()
+            .flatten()
+            .fold(limits, |(low, high), p| (low.min(*p), high.max(*p)));
+        let sides = Sides {
+            rings,
+            spans: along,
+            pieces: counts,
+            outward: given,
+        };
+        let is_flat = [!is_tip(0), !is_tip(last)];
+        Ok(Self {
+            sides: Arc::new(sides.field(is_flat)?),
+            is_flat,
+            ends: (sections[0].z, sections[last].z),
+            flip: Vec3::ONE,
+            bounds,
+        })
+    }
+
+    pub(crate) fn distance(&self, p: Vec3) -> f64 {
+        let p = p * self.flip;
+        let sides = self.sides.0.curved_distance(p, &self.sides.1);
+        sides.max(self.ends.0 - p.z).max(p.z - self.ends.1)
+    }
+
+    /// Directions and distances of the flat ends.
+    pub(crate) fn flat_ends(&self) -> impl Iterator<Item = (Vec3, f64)> + '_ {
+        let ends = [(Vec3::NEG_Z, -self.ends.0), (Vec3::Z, self.ends.1)];
+        let flat = ends.into_iter().zip(self.is_flat).filter(|(_, flat)| *flat);
+        flat.map(|((n, d), _)| (n * self.flip, d))
+    }
+
+    pub(crate) fn bounds(&self) -> (Vec3, Vec3) {
+        let (a, b) = (self.bounds.0 * self.flip, self.bounds.1 * self.flip);
+        (a.min(b), a.max(b))
+    }
+
+    /// Mirrored at the planes of the axes where `flip` is -1.
+    pub(crate) fn mirrored(&self, flip: Vec3) -> Self {
+        Self {
+            flip: self.flip * flip,
+            ..self.clone()
+        }
+    }
+}
+
+/// Look for mistakes; returns a section that is no tip.
+fn check(sections: &[Section]) -> Result<&[OutlinePoint], String> {
+    if sections.len() < 2 {
+        return Err("`sections` needs at least 2 sections".into());
+    }
+    if let Some(i) = sections.windows(2).position(|w| w[1].z <= w[0].z) {
+        return Err(format!(
+            "`sections` must be in the order of their `z`: {} is at {}, after {}",
+            i + 1,
+            sections[i + 1].z,
+            sections[i].z
+        ));
+    }
+    let last = sections.len() - 1;
+    let Some(model) = sections.iter().position(|s| s.points.len() > 1) else {
+        return Err("at least one of the `sections` must be an outline".into());
+    };
+    let kinds = &sections[model].points;
+    let way = |points: &[OutlinePoint]| turning(points.iter().map(|p| p.place())) > 0.0;
+    for (i, section) in sections.iter().enumerate() {
+        let points = &section.points;
+        if points.len() == 1 {
+            if i != 0 && i != last {
+                return Err(format!(
+                    "`sections` {i} is a single point; only the first and the last can be"
+                ));
+            }
+            continue;
+        }
+        trace(points, false).map_err(|message| format!("`sections` {i}: {message}"))?;
+        if points.len() != kinds.len() {
+            return Err(format!(
+                "`sections` {model} has {} points and {i} has {}; the surface joins points of \
+                 the same number, so each section needs as many",
+                kinds.len(),
+                points.len()
+            ));
+        }
+        let rounds = |p: &OutlinePoint| !p.is_curve();
+        if let Some(k) = (0..kinds.len()).find(|k| rounds(&kinds[*k]) != rounds(&points[*k])) {
+            return Err(format!(
+                "point {k} is a corner in one of `sections` {model} and {i} and a \"curve\" in \
+                 the other; it must be the same in all"
+            ));
+        }
+        if way(points) != way(kinds) {
+            return Err(format!(
+                "the points of `sections` {i} go around the other way than those of {model}"
+            ));
+        }
+    }
+    // A corner that is rounded in any section is so in all, if by 0.
+    let rounded = |section: &&Section| {
+        let is_rounded = |p: &&OutlinePoint| matches!(p, OutlinePoint::Rounded(..));
+        section.points.iter().filter(is_rounded).count()
+    };
+    let most = sections
+        .iter()
+        .max_by_key(rounded)
+        .unwrap_or(&sections[model]);
+    let same = sections.iter().filter(|s| s.points.len() > 1).all(|s| {
+        let fits = |(a, b): (&OutlinePoint, &OutlinePoint)| {
+            !matches!(a, OutlinePoint::Rounded(..)) || matches!(b, OutlinePoint::Rounded(..))
+        };
+        s.points.iter().zip(&most.points).all(fits)
+    });
+    if !same {
+        return Err(
+            "corners that are rounded in one section need a radius in all others, 0 if sharp"
+                .into(),
+        );
+    }
+    Ok(if most.points.len() > 1 {
+        &most.points
+    } else {
+        kinds
+    })
+}
+
+/// Rings of as many points each around the sides.
+struct Sides {
+    rings: Vec<Vec<Vec3>>,
+    /// Numbers of steps between sections, and in the pieces of the outlines. The surface is
+    /// smooth within these. From one to the next there may be an edge.
+    spans: Vec<usize>,
+    pieces: Vec<usize>,
+    /// -1 if the points go around clockwise.
+    outward: f64,
+}
+
+/// Slope at step `at` of `0..=count` even steps along a smooth line.
+fn slope(line: impl Fn(usize) -> Vec3, at: usize, count: usize) -> Vec3 {
+    match at {
+        _ if count == 1 => line(1) - line(0),
+        0 => line(1) * 2.0 - line(0) * 1.5 - line(2) * 0.5,
+        _ if at == count => line(at) * 1.5 + line(at - 2) * 0.5 - line(at - 1) * 2.0,
+        _ => (line(at + 1) - line(at - 1)) * 0.5,
+    }
+}
+
+impl Sides {
+    /// Normals of the part between two sections and along one piece, which start at `ring`
+    /// and `first`.
+    fn normals(&self, ring: usize, span: usize, first: usize, piece: usize) -> Vec<Vec<Vec3>> {
+        let around = self.rings[0].len();
+        let at = |i: usize, k: usize| self.rings[ring + i][(first + k) % around];
+        let size = at(0, 0).distance(at(span, 0)) + at(0, 0).distance(at(span, piece));
+        let normal = |i: usize, k: usize| {
+            // Where the piece has no length, as at a tip, it has the direction from beside it.
+            let beside = (0..=span).map(|step| {
+                if i * 2 <= span {
+                    i + step
+                } else {
+                    i.wrapping_sub(step)
+                }
+            });
+            let mut ways = beside
+                .filter(|i| *i <= span)
+                .map(|i| slope(|k| at(i, k), k, piece));
+            let way = ways
+                .find(|way| way.size() > size * 1e-9)
+                .unwrap_or(Vec3::ZERO);
+            way.cross(slope(|i| at(i, k), i, span)).unit_or(Vec3::ZERO) * self.outward
+        };
+        let row = |i: usize| (0..=piece).map(|k| normal(i, k)).collect();
+        (0..=span).map(row).collect()
+    }
+
+    /// The solid between the rings. Where it ends flat, it goes on far beyond.
+    fn field(&self, flat: [bool; 2]) -> Result<(MeshField, Vec<[Vec3; 3]>), String> {
+        let mut triangles: Vec<[Vec3; 3]> = Vec::new();
+        let mut normals: Vec<([Vec3; 3], [Vec3; 3])> = Vec::new();
+        let around = self.rings[0].len();
+        let is_real = |t: &[Vec3; 3]| t[0] != t[1] && t[1] != t[2] && t[2] != t[0];
+        let mut ring = 0;
+        for &span in &self.spans {
+            let mut first = 0;
+            for &piece in &self.pieces {
+                let found = self.normals(ring, span, first, piece);
+                for i in 0..span {
+                    for k in 0..piece {
+                        let corner =
+                            |(i, k): (usize, usize)| self.rings[ring + i][(first + k) % around];
+                        let (a, b) = ((i, k), (i, k + 1));
+                        let (c, d) = ((i + 1, k), (i + 1, k + 1));
+                        // The shorter diagonal follows a curved surface more closely.
+                        let is_short =
+                            corner(a).distance(corner(d)) <= corner(b).distance(corner(c));
+                        let halves = if is_short {
+                            [[a, b, d], [a, d, c]]
+                        } else {
+                            [[a, b, c], [b, d, c]]
+                        };
+                        for half in halves {
+                            let triangle = half.map(corner);
+                            if is_real(&triangle) {
+                                triangles.push(triangle);
+                                normals.push((triangle, half.map(|(i, k)| found[i][k])));
+                            }
+                        }
+                    }
+                }
+                first += piece;
+            }
+            ring += span;
+        }
+        let corners = || self.rings.iter().flatten().copied();
+        let (low, high) = corners().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), p| {
+            (low.min(p), high.max(p))
+        });
+        let far = (high - low).size() * 2.0;
+        for (is_flat, ring, way) in [(flat[0], 0, -1.0), (flat[1], ring, 1.0)] {
+            if !is_flat {
+                continue;
+            }
+            let ring = &self.rings[ring];
+            let beyond = |p: Vec3| p + Vec3::Z * (far * way);
+            let middle = beyond(ring.iter().sum::<Vec3>() / around as f64);
+            for k in 0..around {
+                let (a, b) = (ring[k], ring[(k + 1) % around]);
+                let (a, b) = if way > 0.0 { (a, b) } else { (b, a) };
+                let (c, d) = (beyond(a), beyond(b));
+                let closing = [[a, b, d], [a, d, c], [c, d, middle]];
+                triangles.extend(closing.iter().filter(|t| is_real(t)));
+            }
+        }
+
+        if self.outward < 0.0 {
+            triangles.iter_mut().for_each(|t| t.swap(1, 2));
+            for (triangle, normals) in &mut normals {
+                triangle.swap(1, 2);
+                normals.swap(1, 2);
+            }
+        }
+        let mut numbers: HashMap<[u64; 3], u32> = HashMap::new();
+        let mut points: Vec<Vec3> = Vec::new();
+        let mut number = |p: &Vec3| {
+            // Adding 0 makes -0 the same as 0.
+            *numbers
+                .entry((*p + Vec3::ZERO).to_array().map(f64::to_bits))
+                .or_insert_with(|| {
+                    points.push(*p);
+                    points.len() as u32 - 1
+                })
+        };
+        let indices = triangles.iter().flatten().map(&mut number).collect();
+        let mesh = MeshAssetData {
+            positions: points.iter().map(|p| p.as_vec3().to_array()).collect(),
+            indices,
+            ..MeshAssetData::default()
+        };
+        let field = MeshField::with_points(&mesh, &|i| points[i])?;
+        let normals = field.curved_normals(&normals);
+        Ok((field, normals))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loft(json: &str) -> Result<Loft, String> {
+        let sections: Vec<Section> = serde_json::from_str(json).expect("valid sections");
+        Loft::new(&sections)
+    }
+
+    fn circle(z: f64, radius: f64) -> String {
+        let points: Vec<String> = (0..8)
+            .map(|i| DVec2::from_angle(f64::from(i) * std::f64::consts::FRAC_PI_4) * radius)
+            .map(|p| format!("[{}, {}, \"curve\"]", p.x, p.y))
+            .collect();
+        format!(r#"{{"z": {z}, "points": [{}]}}"#, points.join(","))
+    }
+
+    #[test]
+    fn sections_of_a_ball_make_a_ball() {
+        let tip = |z: f64| format!(r#"{{"z": {z}, "points": [[0, 0, "curve"]]}}"#);
+        let middle = [-0.7, 0.0, 0.7].map(|z: f64| circle(z, (1.0 - z * z).sqrt()));
+        let ball = loft(&format!(
+            "[{},{},{}]",
+            tip(-1.0),
+            middle.join(","),
+            tip(1.0)
+        ))
+        .unwrap();
+        for i in 0..500 {
+            let (turn, z) = (f64::from(i) * 2.4, f64::from(i) / 249.5 - 1.0);
+            let p = (DVec2::from_angle(turn) * (1.0 - z * z).sqrt()).extend(z);
+            for away in [0.5, 1.0, 1.5] {
+                let distance = ball.distance(p * away);
+                assert!(
+                    (distance - (away - 1.0)).abs() < 0.006,
+                    "{p} {away} {distance}"
+                );
+            }
+        }
+        // No facets: the way out turns evenly along the surface.
+        let way = |i: i32| {
+            let (p, h) = (DVec2::from_angle(f64::from(i) * 0.004).extend(0.3), 1e-5);
+            let slope = |axis: Vec3| ball.distance(p + axis * h) - ball.distance(p - axis * h);
+            Vec3::new(slope(Vec3::X), slope(Vec3::Y), slope(Vec3::Z)) / (2.0 * h)
+        };
+        for i in 0..400 {
+            let turn = way(i).angle_between(way(i + 1));
+            assert!((0.002..0.006).contains(&turn), "{i} {turn}");
+        }
+        // Round at the ends, not a point.
+        assert!(ball.distance(Vec3::new(0.1, 0.0, 0.99)) < 0.0);
+    }
+
+    #[test]
+    fn equal_sections_make_an_extrusion_with_exact_ends() {
+        let square =
+            |z: f64| format!(r#"{{"z": {z}, "points": [[-1,-1],[1,-1,0.2],[1,1],[-1,1,0.2]]}}"#);
+        let block = loft(&format!(
+            "[{},{},{}]",
+            square(-0.5),
+            square(0.0),
+            square(2.0)
+        ))
+        .unwrap();
+        let check = |p: [f64; 3], expected: f64| {
+            let distance = block.distance(Vec3::from(p));
+            assert!((distance - expected).abs() < 1e-5, "{p:?} {distance}");
+        };
+        check([0.0, 0.0, 1.0], -1.0);
+        check([1.5, 0.0, 1.0], 0.5);
+        check([0.3, 0.2, 2.25], 0.25);
+        check([0.3, 0.2, 1.9], -0.1);
+        check([0.3, 0.2, -0.75], 0.25);
+        check([1.0, 1.0, 1.0], 0.0);
+        check([1.0, -1.0, 1.0], 0.2 * (2f64.sqrt() - 1.0));
+        assert_eq!(
+            block.bounds(),
+            (Vec3::new(-1.0, -1.0, -0.5), Vec3::new(1.0, 1.0, 2.0))
+        );
+        let turned = block.mirrored(Vec3::new(1.0, 1.0, -1.0));
+        assert!((turned.distance(Vec3::new(0.0, 0.0, -2.25)) - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn two_sections_are_joined_by_straight_lines() {
+        // A square that turns into a smaller one, 45 degrees on.
+        let hopper = loft(
+            r#"[{"z": 0, "points": [[1,0],[0,1],[-1,0],[0,-1]]},
+                {"z": 1, "points": [[0.5,0.5],[-0.5,0.5],[-0.5,-0.5],[0.5,-0.5]]}]"#,
+        )
+        .unwrap();
+        for i in 0..=20 {
+            let t = f64::from(i) / 20.0;
+            let from = Vec3::new(1.0, 0.0, 0.0).lerp(Vec3::new(0.0, 1.0, 0.0), 0.3);
+            let to = Vec3::new(0.5, 0.5, 1.0).lerp(Vec3::new(-0.5, 0.5, 1.0), 0.3);
+            assert!(hopper.distance(from.lerp(to, t)).abs() < 2e-4);
+        }
+    }
+
+    #[test]
+    fn equal_sections_are_straight_and_round_corners_become_a_circle() {
+        let s = |z: f64, a: f64, r: f64| {
+            format!(
+                r#"{{"z": {z}, "points": [[{a},{a},{r}],[-{a},{a},{r}],[-{a},-{a},{r}],[{a},-{a},{r}]]}}"#
+            )
+        };
+        let all = [
+            s(0.0, 3.0, 0.6),
+            s(5.0, 3.0, 0.6),
+            s(7.0, 1.2, 1.2),
+            s(9.0, 1.2, 1.2),
+        ];
+        let bottle = loft(&format!("[{}]", all.join(","))).unwrap();
+        for i in 0..=20 {
+            let z = f64::from(i) * 0.05;
+            let at = |x: f64, y: f64, z: f64| bottle.distance(Vec3::new(x, y, z)).abs();
+            assert!(at(3.0, 0.0, z * 5.0) < 1e-9);
+            let neck = DVec2::from_angle(z * 6.0) * 1.2;
+            assert!(at(neck.x, neck.y, 7.0 + z * 2.0) < 1e-3);
+        }
+        // Never beyond the straight pieces, and smooth where they start.
+        assert!(bottle.bounds().1.x < 3.0 + 1e-9);
+        assert!(bottle.distance(Vec3::new(3.0, 0.0, 5.05)) < 0.002);
+    }
+
+    #[test]
+    fn faults_are_explained() {
+        let fault = |sections: &str| match loft(sections) {
+            Ok(_) => panic!("must fail"),
+            Err(message) => message,
+        };
+        let square = r#"[[1,1],[-1,1],[-1,-1],[1,-1]]"#;
+        let s = |z: f64, points: &str| format!(r#"{{"z": {z}, "points": {points}}}"#);
+        let two = |a: &str, b: &str| fault(&format!("[{},{}]", s(0.0, a), s(1.0, b)));
+        assert!(two(square, "[[1,1],[-1,1],[-1,-1]]").contains("0 has 4 points and 1 has 3"));
+        assert!(two(square, "[[1,1],[1,-1],[-1,-1],[-1,1]]").contains("other way"));
+        let curved = square.replace("[1,1]", "[1,1,\"curve\"]");
+        assert!(two(square, &curved).contains("point 0 is a corner"));
+        assert!(two(square, "[[1,1],[-1,1],[1,-1],[-1,-1]]").contains("`sections` 1"));
+        assert!(two("[[0,0]]", "[[0,0]]").contains("outline"));
+        assert!(fault(&format!("[{}]", s(0.0, square))).contains("at least 2"));
+        let back = format!("[{},{}]", s(1.0, square), s(0.5, square));
+        assert!(fault(&back).contains("1 is at 0.5, after 1"));
+        let half = "[[-1,-1],[1,-1],[1,1],[-1,1]]";
+        assert!(
+            two(square, half).contains("shrinks to nothing"),
+            "{}",
+            two(square, half)
+        );
+    }
+}

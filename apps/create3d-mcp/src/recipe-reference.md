@@ -37,6 +37,7 @@ own origin), and `at: [x,y,z]`, applied in this order.
 | `tube` | `points: [[x,y,z],...]` on its center line, `radius` or a list with one per point, `wall`, `ends`, `curved` |
 | `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
 | `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
+| `loft` | `sections: [{"z": z, "points": [[x,y],...]}, ...]`: a smooth surface through cross-sections |
 | `gear`, `rack` | see topic `gears`; do not draw teeth yourself |
 | `mesh` | an imported file, see topic `meshes` |
 | `union`, `intersect` | `children`, `smooth` |
@@ -53,6 +54,13 @@ own origin), and `at: [x,y,z]`, applied in this order.
   `[x, y, "curve"]` one that a smooth curve passes through, from the last corner to the next. One per 45
   degrees of turn is enough; many make it wavy. With all points `"curve"`, the outline is a smooth
   loop. A `revolve` point `[0, y, "curve"]` closes a dome or bowl smoothly at the axis.
+- **Lofts** suit bodies such as mice, bottles, handles, hulls, and ducts. Give the outline at each `z` where
+  you know it, in rising order; curves join the points of the same number, so all sections have as many,
+  of the same kinds, starting on the same side. Outlines work as above, radii may differ. The surface
+  passes through every point; few sections make it smoothest. Two sections make straight sides, and
+  between two equal ones it stays straight. Ends are flat; a first or last section with the single point
+  `[x, y, "curve"]` closes it round, `[x, y]` to a tip. For a flat side along Z, such as the bottom of a
+  mouse, let the sections go below it and `intersect` with a box.
 - **Tubes** are smooth curves through all points, for example 5 for a handle, with bends wider than the
   radius. `"curved": false` makes straight pieces with round corners. Ends are cut flat, or round with
   `"ends": "round"`. `wall` makes a pipe, open at both ends.

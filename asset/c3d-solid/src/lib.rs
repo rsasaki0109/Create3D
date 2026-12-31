@@ -16,6 +16,7 @@ mod expr;
 mod field;
 mod gear;
 mod local;
+mod loft;
 mod mesher;
 mod outline;
 mod paint;
