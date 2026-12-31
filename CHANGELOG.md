@@ -30,6 +30,7 @@ AI agents can model without Blender.
 - **Faster coloring** — parts with several colors build in about half the time at high resolutions
 - **Export says what is nested** — when a moving part goes into the node of another one, `export` says so, and how to have them side by side
 - **Clean cut faces** — edges where a curved surface meets another one are exactly where the two meet, up to 0.08 grid cells closer than before. Next to a cut face, colors no longer leave tiny triangles of the wrong color
+- **Blends stay below faces** — where a shape meets a slightly wider one, such as a rod a box, `smooth` no longer raises a wrinkle at the edge of the wider one or a small mark on its side
 - **`separate` for carriers without a shape** — a moving part whose shapes are all in other parts, such as an arm of two bars, now also gets what it carries beside it instead of inside, and `export` tells about it
 - **Wall thickness at edges** — `measure` no longer takes tiny triangles at the edge of a hole for a wall of no thickness
 - **Better advice** — a rounded corner that does not fit says which radius would, and tubes that fold in tight bends are reported, with the place

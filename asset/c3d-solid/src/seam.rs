@@ -17,25 +17,106 @@ const RING: f64 = 0.25;
 pub(crate) struct Seam {
     points: Vec<Point>,
     boxes: Vec<(Vec3, Vec3)>,
-    /// Flat faces at which a curve ends because both shapes do: normals and distances from
-    /// the origin. Nothing is blended beyond, so that such faces stay flat.
-    ends: Vec<Face>,
+    /// Flat faces at which a curve ends because both shapes do, together with others that some
+    /// of the points are close to. Nothing is blended beyond, so that such faces stay flat.
+    ends: Vec<Vec<Face>>,
     /// How far the curves may be from the points.
     reach: f64,
 }
 
-/// A plane: its normal and distance from the origin.
-pub(crate) type Face = (Vec3, f64);
+/// A surface that a face lies on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Face {
+    /// A plane: its normal and distance from the origin.
+    Flat(Vec3, f64),
+    /// The outside of a cylinder: a place on its axis, the direction of that, and the radius.
+    Round(Vec3, Vec3, f64),
+}
+
+impl Face {
+    /// Height of a place over it, and the way up.
+    fn over(&self, p: Vec3) -> (f64, Vec3) {
+        match *self {
+            Self::Flat(normal, offset) => (p.dot(normal) - offset, normal),
+            Self::Round(at, along, radius) => {
+                let out = (p - at) - along * (p - at).dot(along);
+                (out.size() - radius, out.unit_or(Vec3::ZERO))
+            }
+        }
+    }
+
+    pub(crate) fn is_same(&self, other: &Self, turn: f64, off: f64) -> bool {
+        match (*self, *other) {
+            (Self::Flat(n, d), Self::Flat(m, e)) => n.dot(m) > 1.0 - turn && (d - e).abs() < off,
+            (Self::Round(p, n, a), Self::Round(q, m, b)) => {
+                let apart = (p - q) - n * (p - q).dot(n);
+                n.dot(m).abs() > 1.0 - turn && (a - b).abs() < off && apart.size() < off
+            }
+            _ => false,
+        }
+    }
+
+    /// The same after turning, scaling, and moving it.
+    pub(crate) fn placed(&self, turn: impl Fn(Vec3) -> Vec3, scale: f64, by: Vec3) -> Self {
+        match *self {
+            Self::Flat(n, d) => {
+                let n = turn(n);
+                Self::Flat(n, d * scale + n.dot(by))
+            }
+            Self::Round(at, along, radius) => {
+                Self::Round(turn(at) * scale + by, turn(along), radius * scale)
+            }
+        }
+    }
+}
+
+/// So many sets of ends are told apart at a place.
+const SETS: usize = 6;
 
 /// What is left of a blend at some place.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Share {
     /// Part of the full width.
     pub(crate) free: f64,
-    /// The same with curves that end close by at a flat face. This must not raise the face.
-    pub(crate) capped: f64,
-    /// Height over the highest one of those faces, below 0.
-    pub(crate) height: f64,
+    /// The same with curves that end close by at flat faces, and the height over the highest
+    /// one of those, below 0 inside. This must not raise the faces.
+    capped: [(f64, f64); SETS],
+    /// Which ends those are.
+    sets: [u32; SETS],
+    count: usize,
+}
+
+impl Share {
+    pub(crate) fn all() -> Self {
+        Self {
+            free: 1.0,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn capped(&self) -> &[(f64, f64)] {
+        &self.capped[..self.count]
+    }
+
+    /// The largest of them.
+    pub(crate) fn most(&self) -> f64 {
+        let parts = self.capped().iter().map(|(part, _)| *part);
+        parts.fold(self.free, f64::max)
+    }
+
+    fn cap(&mut self, set: u32, part: f64, height: impl FnOnce() -> f64) {
+        if let Some(i) = self.sets[..self.count].iter().position(|s| *s == set) {
+            self.capped[i].0 = part.max(self.capped[i].0);
+        } else if self.count < SETS {
+            self.capped[self.count] = (part, height());
+            self.sets[self.count] = set;
+            self.count += 1;
+        } else {
+            // Rather too little than too much.
+            let last = &mut self.capped[SETS - 1];
+            *last = (part.max(last.0), height().max(last.1));
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -44,15 +125,16 @@ struct Point {
     /// How much of a corner there is to fill: 1 where surfaces meet at a right angle or
     /// closer, 0 where they run on in one another.
     weight: f64,
-    /// Ends of the curve close by.
-    ends: Vec<u32>,
+    /// Which ends of the curve are close by, if any.
+    ends: Option<u32>,
 }
 
 impl Seam {
     /// Find where `a` and `b` are both zero, inside a box. `None` if they never are.
     ///
     /// `ranges` are their `Shape::range`, of either sign. A corner between them is where both are
-    /// positive, as for a union.
+    /// positive, as for a union. `faces` are flat faces that both have, and those that only
+    /// one of them does.
     pub(crate) fn find(
         (a, b): (
             &(impl Fn(Vec3) -> f64 + Sync),
@@ -63,7 +145,7 @@ impl Seam {
             &(impl Fn(Vec3) -> (f64, f64) + Sync),
         ),
         (low, high): (Vec3, Vec3),
-        faces: &[Face],
+        faces: (&[Face], &[Face]),
         width: f64,
     ) -> Option<Self> {
         if low.cmpgt(high).any() || !(high - low).is_finite() {
@@ -110,14 +192,18 @@ impl Seam {
         let found = parallel_map(&points, |(at, _)| {
             let mut found = ends(a, b, *at, apart * 2.0);
             // The rims of both may be rounded, which hides the face from the curve.
-            for (normal, offset) in faces {
-                let depth = offset - at.dot(*normal);
-                let above = *at + *normal * (depth + apart);
-                if depth > -width * 1e-3
-                    && depth < apart * 2.0
-                    && a(above).min(b(above)) > apart * 0.5
-                {
-                    found.push((*at + *normal * depth, *normal));
+            let shared = faces.0.iter().map(|face| (face, true));
+            for (face, shared) in shared.chain(faces.1.iter().map(|face| (face, false))) {
+                let (height, normal) = face.over(*at);
+                if height >= width * 1e-3 || height <= -apart * 2.0 {
+                    continue;
+                }
+                let place = *at - normal * height;
+                let above = least(place + normal * apart);
+                // Elsewhere on its plane, there may be no face.
+                let is_face = || above < apart * 1.5 && !rises(&least, place, face, width);
+                if above > apart * 0.5 && (shared || is_face()) {
+                    found.push((place, *face));
                 }
             }
             found
@@ -125,13 +211,10 @@ impl Seam {
         let mut ends: Vec<Face> = Vec::new();
         // Where the ends are, to tell which points are near.
         let mut places: Vec<(Vec3, u32)> = Vec::new();
-        for (place, normal) in found.into_iter().flatten() {
-            let offset = place.dot(normal);
-            let same = |(n, d): &(Vec3, f64)| {
-                n.dot(normal) > 1.0 - 1e-6 && (d - offset).abs() < width * 1e-3
-            };
+        for (place, face) in found.into_iter().flatten() {
+            let same = |known: &Face| known.is_same(&face, 1e-6, width * 1e-3);
             let index = ends.iter().position(same).unwrap_or_else(|| {
-                ends.push((normal, offset));
+                ends.push(face);
                 ends.len() - 1
             }) as u32;
             let near = |(p, i): &(Vec3, u32)| *i == index && p.gap(place) < width * 0.5;
@@ -139,25 +222,43 @@ impl Seam {
                 places.push((place, index));
             }
         }
-        let points = points
-            .into_iter()
-            .map(|(at, weight)| {
-                let near = places.iter().filter(|(place, index)| {
-                    let (normal, offset) = ends[*index as usize];
-                    place.gap(at) < width * 2.5 && at.dot(normal) < offset + width * 1e-3
-                });
-                let mut ends: Vec<u32> = near.map(|(_, index)| *index).collect();
-                ends.sort_unstable();
-                ends.dedup();
-                Point { at, weight, ends }
-            })
-            .collect();
+        // Where a surface is higher than a face, there is a corner above that to fill.
+        let is_single = |face: &Face| {
+            let same = |known: &Face| known.is_same(face, 1e-6, width * 1e-3);
+            faces.1.iter().any(same) && !faces.0.iter().any(same)
+        };
+        let single: Vec<bool> = ends.iter().map(is_single).collect();
+        let near = parallel_map(&points, |&(at, _)| {
+            let near = places.iter().filter(|(place, index)| {
+                place.gap(at) < width * 2.5 && ends[*index as usize].over(at).0 < width * 1e-3
+            });
+            let mut near: Vec<u32> = near.map(|(_, index)| *index).collect();
+            near.sort_unstable();
+            near.dedup();
+            near.retain(|index| {
+                let face = &ends[*index as usize];
+                let (height, normal) = face.over(at);
+                !single[*index as usize] || !rises(&least, at - normal * height, face, width)
+            });
+            near
+        });
+        let mut sets = near.clone();
+        sets.sort_unstable();
+        sets.dedup();
+        sets.retain(|set| !set.is_empty());
+        let points = points.into_iter().zip(near).map(|((at, weight), near)| {
+            let ends = sets.binary_search(&near).ok().map(|i| i as u32);
+            Point { at, weight, ends }
+        });
+        let points = points.collect();
+        let faces = |set: Vec<u32>| set.into_iter().map(|i| ends[i as usize]).collect();
+        let ends = sets.into_iter().map(faces).collect();
         // One box has at least one point no farther away than its own size.
         let reach = if radius > width * 0.125 { radius } else { 0.0 };
         Some(Self::new(points, ends, reach))
     }
 
-    fn new(points: Vec<Point>, ends: Vec<Face>, reach: f64) -> Self {
+    fn new(points: Vec<Point>, ends: Vec<Vec<Face>>, reach: f64) -> Self {
         Self {
             boxes: boxes(&points),
             points,
@@ -172,7 +273,12 @@ impl Seam {
             at: change(p.at),
             ..p.clone()
         });
-        let ends = self.ends.iter().map(|(n, d)| (change(*n), *d));
+        let faces = |set: &Vec<Face>| {
+            set.iter()
+                .map(|face| face.placed(&change, 1.0, Vec3::ZERO))
+                .collect()
+        };
+        let ends = self.ends.iter().map(faces);
         Self::new(points.collect(), ends.collect(), self.reach)
     }
 
@@ -180,10 +286,7 @@ impl Seam {
     /// surfaces cross as much as the corner there needs, nothing from twice that.
     pub(crate) fn share(&self, p: Vec3, width: f64) -> Share {
         let far = (width * 2.0 + self.reach).powi(2);
-        let mut share = Share {
-            height: f64::NEG_INFINITY,
-            ..Share::default()
-        };
+        let mut share = Share::default();
         for (group, (low, high)) in self.points.chunks(GROUP).zip(&self.boxes) {
             if p.distance_squared(p.clamp(*low, *high)) >= far {
                 continue;
@@ -193,24 +296,18 @@ impl Seam {
                 if squared >= far || point.weight <= share.free {
                     continue;
                 }
-                let height = point.ends.iter().map(|end| {
-                    let (normal, offset) = self.ends[*end as usize];
-                    p.dot(normal) - offset
-                });
-                let height = height.fold(f64::NEG_INFINITY, f64::max);
-                if height > 0.0 {
-                    continue;
-                }
                 let t = (2.0 - (squared.sqrt() - self.reach) / width).clamp(0.0, 1.0);
                 let part = point.weight * smoothstep(t);
-                if point.ends.is_empty() {
+                if let Some(set) = point.ends {
+                    share.cap(set, part, || {
+                        let heights = self.ends[set as usize].iter().map(|face| face.over(p).0);
+                        heights.fold(f64::NEG_INFINITY, f64::max)
+                    });
+                } else {
                     share.free = part.max(share.free);
                     if part >= 1.0 {
                         break;
                     }
-                } else {
-                    share.capped = part.max(share.capped);
-                    share.height = height.max(share.height);
                 }
             }
         }
@@ -256,13 +353,13 @@ fn weight(distance: &impl Fn(Vec3) -> f64, p: Vec3, radius: f64) -> f64 {
 }
 
 /// Where a curve through `p` ends within `step` at a flat face that both shapes share, and
-/// the normal of that. The rim of one of them may be rounded there.
+/// that. The rim of one of them may be rounded there.
 fn ends(
     a: &impl Fn(Vec3) -> f64,
     b: &impl Fn(Vec3) -> f64,
     p: Vec3,
     step: f64,
-) -> Vec<(Vec3, Vec3)> {
+) -> Vec<(Vec3, Face)> {
     let tiny = step * 1e-3;
     let along = slope(a, p, tiny)
         .cross(slope(b, p, tiny))
@@ -285,7 +382,8 @@ fn ends(
         } else {
             return None;
         };
-        (normal.dot(along) > 0.5).then(|| (there - normal * height, normal))
+        let place = there - normal * height;
+        (normal.dot(along) > 0.5).then(|| (place, Face::Flat(normal, place.dot(normal))))
     };
     [along, -along].into_iter().filter_map(end).collect()
 }
@@ -303,6 +401,21 @@ fn flat(f: &impl Fn(Vec3) -> f64, p: Vec3, normal: Vec3, step: f64) -> bool {
     };
     // Along a cylinder, this holds in opposite directions.
     (0..8).any(|i| same(i) && same((i + 1) % 8))
+}
+
+/// Whether a surface close to a place on a face is higher than that.
+fn rises(distance: &impl Fn(Vec3) -> f64, place: Vec3, face: &Face, width: f64) -> bool {
+    let normal = face.over(place).1;
+    let u = normal.any_orthogonal_vector().unit_or(Vec3::ZERO);
+    let v = normal.cross(u);
+    let height = width * 0.05;
+    (0..16).any(|i| {
+        let (sin, cos) = (f64::from(i) * std::f64::consts::FRAC_PI_4).sin_cos();
+        let far = if i < 8 { width * 0.5 } else { width };
+        let there = place + (u * cos + v * sin) * far;
+        let (off, up) = face.over(there);
+        distance(there + up * (height - off)) < height * 0.9
+    })
 }
 
 fn slope(f: &impl Fn(Vec3) -> f64, p: Vec3, step: f64) -> Vec3 {
