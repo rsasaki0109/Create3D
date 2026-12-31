@@ -5,6 +5,7 @@
 use std::io::{self, BufRead, Write};
 
 fn main() -> io::Result<()> {
+    create3d_mcp::explain_breakdowns();
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let line = line?;

@@ -1320,5 +1320,30 @@ fn export(args: ExportArgs) -> ToolResult {
              should be side by side, export with `separate: true`."
         )));
     }
+    if matches!(extension, Some("glb" | "usda")) {
+        let boxes = project
+            .node_boxes(args.separate)
+            .map_err(|err| err.to_string())?;
+        if !boxes.is_empty() {
+            let size = |size: [f64; 3]| {
+                let mut size = json!(size);
+                round(&mut size);
+                size
+            };
+            let lines = boxes.iter().take(LISTED).map(|node| {
+                let name = node.name.as_deref().unwrap_or("a node without a name");
+                format!("`{name}` {}, alone {}", size(node.whole), size(node.own))
+            });
+            let lines = lines.collect::<Vec<_>>().join("\n");
+            let more = match boxes.len().saturating_sub(LISTED) {
+                0 => String::new(),
+                count => format!("\nand {count} more"),
+            };
+            content.push(text(format!(
+                "Size of nodes with the nodes in them, where that makes them larger, in meters \
+                 at the start:\n{lines}{more}"
+            )));
+        }
+    }
     Ok(content)
 }

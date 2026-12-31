@@ -1,8 +1,9 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use c3d_animation::{Clip, NodeAnimation};
+use c3d_core::math::DVec3;
 use c3d_core::EntityId;
 use c3d_export_gltf::{export_scene_glb, GltfExportReport};
 use c3d_export_gsplat::{export_scene_gsplat_ply, GsplatExportReport};
@@ -12,7 +13,19 @@ use c3d_scene_doc::SceneDoc;
 
 use crate::animation::moving_joint;
 use crate::error::{ProjectError, ProjectResult};
+use crate::model::world_matrix;
 use crate::Project;
+
+/// Size of a node in a file.
+#[derive(Debug, Clone)]
+pub struct NodeBox {
+    /// Its name, if it has one.
+    pub name: Option<String>,
+    /// Width, height, and depth of its own mesh in the world, in meters.
+    pub own: [f64; 3],
+    /// The same with all nodes in it.
+    pub whole: [f64; 3],
+}
 
 impl Project {
     /// Export mesh and point cloud entities and all animations to a binary GLB file.
@@ -108,6 +121,51 @@ impl Project {
             path,
         )
         .map_err(|err| ProjectError::Export(err.to_string()))
+    }
+
+    /// Boxes around the nodes in a file that are larger than their own mesh, because of the
+    /// nodes in them, with every node where it starts. For `separate`, see
+    /// [`Project::export_gltf_with`].
+    pub fn node_boxes(&self, separate: bool) -> ProjectResult<Vec<NodeBox>> {
+        let scene = self.arranged(&mut self.baked_animations()?, separate)?;
+        let mut own: HashMap<EntityId, [DVec3; 2]> = HashMap::new();
+        for entity in scene.entities() {
+            let Some(mesh) = &entity.mesh_ref else {
+                continue;
+            };
+            let world = world_matrix(&scene, entity.id);
+            let start = [DVec3::INFINITY, DVec3::NEG_INFINITY];
+            let positions = self.mesh_asset(mesh.asset_id)?.positions;
+            let points = positions
+                .iter()
+                .map(|p| world.transform_point3((*p).into()));
+            let around = points.fold(start, |[low, high], p| {
+                [low.min(p.as_dvec3()), high.max(p.as_dvec3())]
+            });
+            own.insert(entity.id, around);
+        }
+        let mut whole = own.clone();
+        for (id, [low, high]) in &own {
+            let mut next = scene.get(*id).and_then(|entity| entity.parent);
+            while let Some(id) = next {
+                // Nodes without a mesh only hold others.
+                if let Some(around) = whole.get_mut(&id) {
+                    *around = [around[0].min(*low), around[1].max(*high)];
+                }
+                next = scene.get(id).and_then(|entity| entity.parent);
+            }
+        }
+        let boxes = scene.entities().filter_map(|entity| {
+            let (own, whole) = (own.get(&entity.id)?, whole.get(&entity.id)?);
+            let [own, whole] = [own, whole].map(|[low, high]| *high - *low);
+            let more = (whole - own).max_element() > own.max_element() * 1e-4;
+            more.then(|| NodeBox {
+                name: entity.name.as_ref().map(|name| name.value.clone()),
+                own: own.to_array(),
+                whole: whole.to_array(),
+            })
+        });
+        Ok(boxes.collect())
     }
 
     /// Names of parts with a joint of their own that go into the node of another part in
