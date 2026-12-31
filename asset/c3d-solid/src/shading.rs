@@ -12,6 +12,8 @@ use crate::{Indexed, Shape, Surface, Texture, Vec3};
 const CREASE_COS: f64 = 0.85;
 /// Faces are flat when the exact normals below them are within 0.1 degrees of each other.
 const FLAT_COS: f64 = 1.0 - 1.5e-6;
+/// How far from a corner to look at the normals of a face, in cells.
+const INWARD: f64 = 1.2;
 /// How far such a face may be tilted against them.
 const TILT_COS: f64 = 0.98;
 
@@ -210,7 +212,7 @@ fn split_vertex(
         ((a + b) / 3.0, a, b)
     };
     // Reduce the shape to what the samples can see.
-    let close = shape.within(p, cell * 0.26).0;
+    let close = shape.within(p, cell * (INWARD * 2.0 + 0.01)).0;
     let mut out = Vec::new();
     for id in 0..around.len() {
         let mut normal = Vec3::ZERO;
@@ -222,8 +224,11 @@ fn split_vertex(
         for ((face, slot), _) in around.iter().zip(&group).filter(|(_, g)| **g == id) {
             // Sample just inside the face: at a crease the gradient is ambiguous.
             let (inward, a, b) = inward(*face, *slot);
-            let nudge = inward * (cell * 0.25 / inward.size()).min(0.5);
-            let exact = close.normal(p + nudge, cell * 1e-3);
+            // Next to a small rounding, the normal of a large face would tint all of it, so
+            // go farther in and extend from there what the normals do inside.
+            let nudge = inward * (cell * INWARD / inward.size()).min(0.4);
+            let at = |far: f64| close.normal(p + nudge * far, cell * 1e-3);
+            let exact = (at(1.0) * 2.0 - at(2.0)).unit_or(Vec3::ZERO);
             let facing = normals[*face];
             // Reject the gradient when it belongs to the surface beyond a crease.
             let usable = exact.dot(facing) >= CREASE_COS;

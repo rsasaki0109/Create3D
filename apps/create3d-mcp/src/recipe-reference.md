@@ -197,7 +197,8 @@ For anything that moves; the other topics on moving parts build on it.
 - To loop with `keys`, end in the pose you start in, or on whole turns.
 - Tools call the animation `<recipe name>.<animation name>`. Look at it with `render`, then call
   `check_motion`, with the animation for collisions in it, and without for how far each joint can
-  go; set `limits` to that.
+  go; set `limits` to that. `touches` gives the exact value at which parts meet, such as a hammer
+  and its bell: put that into the keys, and need not work it out.
 - Parts may overlap where they turn on each other if one of them is round about the axis there,
   like a pin in a hole. A square peg turning in a block is a collision.
 - `overlaps_at_rest` lists parts that move against each other but overlap in the rest pose. Separate

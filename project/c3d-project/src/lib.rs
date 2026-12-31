@@ -36,7 +36,7 @@ pub use error::{ProjectError, ProjectResult};
 pub use gsplat::GaussianSplatImportReport;
 pub use import::ImportReport;
 pub use interference::{
-    Collision, GripReport, InterferenceReport, JointValue, Overlap, RangeReport,
+    Collision, GripReport, InterferenceReport, JointValue, Overlap, RangeReport, Touch,
 };
 pub use manifest::ProjectManifest;
 pub use measure::{

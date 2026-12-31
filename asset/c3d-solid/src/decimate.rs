@@ -116,8 +116,9 @@ struct Work {
 
 /// Remove vertices while every merged plane stays within `tolerance`.
 ///
-/// Survivors keep their original positions, so nothing drifts off the surface.
-pub fn decimate(mesh: Indexed, tolerance: f64) -> Indexed {
+/// Survivors keep their original positions, so nothing drifts off the surface. `shares` are the
+/// weights of the planes, 1 if there are none.
+pub fn decimate(mesh: Indexed, shares: &[f64], tolerance: f64) -> Indexed {
     // Work near the origin: quadrics lose precision for far-away models.
     let center = mesh.positions.iter().sum::<Vec3>() / mesh.positions.len().max(1) as f64;
     let count = mesh.positions.len();
@@ -132,7 +133,9 @@ pub fn decimate(mesh: Indexed, tolerance: f64) -> Indexed {
     for (i, t) in mesh.triangles.iter().enumerate() {
         let [a, b, c] = t.map(|v| work.positions[v as usize]);
         let normal = (b - a).cross(c - a).normalize_or_zero();
-        let quadric = Quadric::plane(normal, -normal.dot(a));
+        let mut quadric = Quadric::plane(normal, -normal.dot(a));
+        let share = shares.get(i).copied().unwrap_or(1.0);
+        quadric.0.iter_mut().for_each(|v| *v *= share);
         for v in t {
             work.faces[*v as usize].push(i as u32);
             work.quadrics[*v as usize].add(&quadric);

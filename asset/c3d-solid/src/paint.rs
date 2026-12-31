@@ -103,6 +103,7 @@ pub(crate) fn apply(
     // Pieces of the solid with a color of their own are where they were put.
     let mut marks: Vec<bool> = Vec::new();
     mesh.labels = vec![0; mesh.triangles.len()];
+    let mut settled = Vec::new();
     for area in areas {
         let known = paints.iter().position(|paint| **paint == area.paint);
         let label = known.unwrap_or_else(|| {
@@ -116,6 +117,7 @@ pub(crate) fn apply(
             area,
             cell,
             values: Vec::new(),
+            settled: &mut settled,
         };
         work.cover(label as u32 + 1);
     }
@@ -249,6 +251,8 @@ struct Work<'a> {
     cell: f64,
     /// For each vertex, positive outside of the area.
     values: Vec<f64>,
+    /// The closest point on the exact surface for each vertex, the same for all areas.
+    settled: &'a mut Vec<Vec3>,
 }
 
 type Edge = (u32, u32);
@@ -267,15 +271,25 @@ fn edges([a, b, c]: [u32; 3]) -> [Edge; 3] {
 impl Work<'_> {
     /// The closest point on the exact surface, for one that is nearly on it.
     fn settle(&self, p: Vec3) -> Vec3 {
-        let distance = self.solid.distance(p);
+        self.settle_on(&self.solid.within(p, self.cell * 0.01).0, p)
+    }
+
+    /// The same, with a solid reduced to a ball around `p`.
+    fn settle_on(&self, solid: &Local<'_>, p: Vec3) -> Vec3 {
+        let distance = solid.distance(p);
         if distance.abs() < self.cell * 1e-6 || distance.abs() > self.cell {
             return p;
         }
-        p - self.solid.normal(p, self.cell * 1e-3) * distance
+        p - solid.normal(p, self.cell * 1e-3) * distance
     }
 
     fn value(&self, p: Vec3) -> f64 {
-        self.area.distance(self.settle(p)) - self.cell * BORDER
+        self.height(self.settle(p))
+    }
+
+    /// The value at a point that is on the exact surface.
+    fn height(&self, p: Vec3) -> f64 {
+        self.area.distance(p) - self.cell * BORDER
     }
 
     fn at(&self, v: u32) -> Vec3 {
@@ -283,7 +297,10 @@ impl Work<'_> {
     }
 
     fn cover(&mut self, label: u32) {
-        self.values = parallel_map(&self.mesh.positions, |p| self.value(*p));
+        let new = &self.mesh.positions[self.settled.len()..];
+        let new = parallel_map(new, |p| self.settle(*p));
+        self.settled.extend(new);
+        self.values = parallel_map(self.settled, |p| self.height(*p));
         // Small marks need smaller triangles than the solid does.
         let mut target = self.cell * 0.4;
         if self.area.free {
@@ -331,10 +348,10 @@ impl Work<'_> {
         self.solid.distance(ahead).abs() > width
     }
 
-    /// Edges of triangles that `wanted` picks, each once.
-    fn edges(&self, wanted: impl Fn(Edge) -> bool + Sync) -> Vec<Edge> {
+    /// Edges of triangles that `wanted` picks, each once. Only asks for those that `may` be.
+    fn edges(&self, may: impl Fn(Edge) -> bool, wanted: impl Fn(Edge) -> bool + Sync) -> Vec<Edge> {
         let all = self.mesh.triangles.iter().flat_map(|t| edges(*t));
-        let mut all: Vec<Edge> = all.collect();
+        let mut all: Vec<Edge> = all.filter(|edge| may(*edge)).collect();
         all.sort_unstable();
         all.dedup();
         let wanted = parallel_map(&all, |edge| wanted(*edge));
@@ -345,24 +362,26 @@ impl Work<'_> {
 
     /// Halve long edges near the border. Returns whether there were any.
     fn refine(&mut self, target: f64) -> bool {
-        let long = self.edges(|(a, b)| {
-            let (pa, pb) = (self.at(a), self.at(b));
-            let length = pa.distance(pb);
-            if length <= target {
-                return false;
+        let values = |(a, b): Edge| (self.values[a as usize], self.values[b as usize]);
+        let length = |(a, b): Edge| self.at(a).distance(self.at(b));
+        let may = |edge: Edge| {
+            let (va, vb) = values(edge);
+            if self.area.free {
+                let length = length(edge);
+                length > target && va.abs().min(vb.abs()) <= length * 1.25
+            } else {
+                (va > 0.0) != (vb > 0.0) && length(edge) > target
             }
-            let (va, vb) = (self.values[a as usize], self.values[b as usize]);
+        };
+        let long = self.edges(may, |(a, b)| {
+            let (pa, pb) = (self.at(a), self.at(b));
+            let (va, vb) = values((a, b));
             if !self.area.free {
                 // A sharp edge between two shapes needs no more than it has.
-                return (va > 0.0) != (vb > 0.0) && {
-                    let (near, far) = if va > 0.0 { (pb, pa) } else { (pa, pb) };
-                    self.value(near.lerp(far, CLOSE)) <= 0.0
-                };
+                let (near, far) = if va > 0.0 { (pb, pa) } else { (pa, pb) };
+                return self.value(near.lerp(far, CLOSE)) <= 0.0;
             }
-            let reach = length * 0.75;
-            if va.abs().min(vb.abs()) > reach + length * 0.5 {
-                return false;
-            }
+            let reach = pa.distance(pb) * 0.75;
             let middle = self.value(pa.lerp(pb, 0.5));
             middle.abs() < reach && va.max(vb).max(middle) > 0.0
         });
@@ -371,17 +390,29 @@ impl Work<'_> {
         }
         let middles = parallel_map(&long, |(a, b)| {
             let p = self.settle(self.at(*a).lerp(self.at(*b), 0.5));
-            (p, self.value(p))
+            let settled = self.settle(p);
+            (p, settled, self.height(settled))
         });
         let mut added: HashMap<Edge, u32> = HashMap::new();
-        for (edge, (p, value)) in long.into_iter().zip(middles) {
+        // Looking up only edges between such vertices saves most of the time.
+        let mut ends = vec![false; self.mesh.positions.len()];
+        for (a, b) in &long {
+            ends[*a as usize] = true;
+            ends[*b as usize] = true;
+        }
+        for (edge, (p, settled, value)) in long.into_iter().zip(middles) {
             added.insert(edge, self.mesh.positions.len() as u32);
             self.mesh.positions.push(p);
+            self.settled.push(settled);
             self.values.push(value);
         }
         let old = std::mem::take(&mut self.mesh.triangles);
         let labels = std::mem::take(&mut self.mesh.labels);
         for (t, label) in old.into_iter().zip(labels) {
+            if t.iter().filter(|v| ends[**v as usize]).count() < 2 {
+                self.add(t, label);
+                continue;
+            }
             let halves = edges(t).map(|edge| added.get(&edge).copied());
             // Turn it so that the first edge is halved, and the last one is not, if any.
             let turn = (0..3).find(|i| halves[*i].is_some() && halves[(i + 2) % 3].is_none());
@@ -424,9 +455,11 @@ impl Work<'_> {
         let outer = if self.values[a as usize] > 0.0 { a } else { b };
         let (near, far) = (self.at(if outer == a { b } else { a }), self.at(outer));
         let (mut low, mut high) = (0.0, 1.0);
+        let reach = near.distance(far) * 0.5 + self.cell * 0.01;
+        let solid = self.solid.within(near.lerp(far, 0.5), reach).0;
         for _ in 0..24 {
             let middle = (low + high) * 0.5;
-            if self.value(near.lerp(far, middle)) > 0.0 {
+            if self.height(self.settle_on(&solid, near.lerp(far, middle))) > 0.0 {
                 high = middle;
             } else {
                 low = middle;
@@ -447,7 +480,7 @@ impl Work<'_> {
     fn cut(&mut self, label: u32) {
         let outside = |work: &Self, v: u32| work.values[v as usize] > 0.0;
         let (crossing, places) = loop {
-            let crossing = self.edges(|(a, b)| outside(self, a) != outside(self, b));
+            let crossing = self.edges(|(a, b)| outside(self, a) != outside(self, b), |_| true);
             let places = parallel_map(&crossing, |edge| self.crossing(*edge));
             // Move the border to vertices that it nearly goes through.
             let mut moved = false;
@@ -468,17 +501,19 @@ impl Work<'_> {
                 self.mesh.positions.push(place);
             }
         }
+        let whole = parallel_map(&self.mesh.triangles, |t| {
+            !t.iter().any(|v| outside(self, *v)) && self.is_inside(*t)
+        });
         let old = std::mem::take(&mut self.mesh.triangles);
         let labels = std::mem::take(&mut self.mesh.labels);
         // What was there before, for each of the new triangles.
         let (mut below, mut last) = (Vec::new(), 0);
-        for (t, before) in old.into_iter().zip(labels) {
+        for ((t, before), inside) in old.into_iter().zip(labels).zip(whole) {
             below.resize(self.mesh.labels.len(), last);
             last = before;
             let out = t.map(|v| outside(self, v));
             let count = out.iter().filter(|out| **out).count();
             if count == 0 || count == 3 {
-                let inside = count == 0 && self.is_inside(t);
                 self.add(t, if inside { label } else { before });
                 continue;
             }

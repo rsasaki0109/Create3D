@@ -20,6 +20,7 @@ mod outline;
 mod paint;
 mod polygon;
 mod recipe;
+mod refine;
 mod seam;
 mod shading;
 mod shape;
@@ -218,11 +219,12 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
             .into_iter()
             .fold(0.0, f64::max)
     };
-    let mut indexed = decimate::decimate(fine.clone(), cell_size * 0.2);
+    let shares = refine::refine(&mut fine, shape, cell_size);
+    let mut indexed = decimate::decimate(fine.clone(), &shares, cell_size * 0.15);
     let mut max_deviation = deviation(&indexed);
     if max_deviation > cell_size * 0.75 {
         // Where thin things cross, the other side is as close as what may be off.
-        let careful = decimate::decimate(fine, cell_size * 0.02);
+        let careful = decimate::decimate(fine, &shares, cell_size * 0.02);
         let better = deviation(&careful);
         if better < max_deviation * 0.8 {
             (indexed, max_deviation) = (careful, better);
