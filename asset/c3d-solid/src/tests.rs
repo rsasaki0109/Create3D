@@ -1688,3 +1688,81 @@ fn colors_end_at_edges_and_are_measured() {
     assert!(cut.max[2] < 1e-7, "{cut:?}");
     close(cut.area, 0.04 * 0.05 - 0.03 * 0.04, 0.005);
 }
+
+#[test]
+fn colors_of_the_same_size_are_reported_together() {
+    let mark = |i: usize| {
+        let long = if i == 2 { 0.02 } else { 0.01 };
+        json!({ "op": "box", "size": [0.002, 0.01, long], "color": [0, 0, 0],
+            "at": [i as f64 * 0.01 - 0.02, 0.005, 0] })
+    };
+    let recipe = Recipe::from_value(json!({ "name": "test", "resolution": 60, "parts": [{
+        "name": "part", "shape": { "op": "box", "size": [0.1, 0.01, 0.05] },
+        "paint": (0..5).map(mark).collect::<Vec<_>>()
+    }] }))
+    .expect("recipe");
+    let part = build_recipe(&recipe, &no_meshes)
+        .expect("build")
+        .parts
+        .remove(0);
+    let colors = part.solid.expect("solid").report.colors;
+    let [short, long] = &colors[..] else {
+        panic!("{colors:?}");
+    };
+    assert_eq!(short.shape, "paint[0-1], paint[3-4]");
+    assert_eq!((long.shape.as_str(), long.each), ("paint[2]", None));
+    let each = short.each.expect("size");
+    close(each[2], 0.01, 0.01);
+    close(short.max[0] - short.min[0], 0.042, 0.01);
+    close(short.area, 4.0 * 0.002 * 0.01, 0.02);
+}
+
+#[test]
+fn blunt_tips_hold_on_to_the_rest() {
+    let hand = json!([
+        [-0.0014, 0],
+        [0.0014, 0],
+        [0.0006, 0.0362],
+        [0, 0.038],
+        [-0.0006, 0.0362]
+    ]);
+    for resolution in (150..330).step_by(10) {
+        let shape =
+            json!({ "op": "extrude", "points": hand, "height": 0.001, "rotate": [0, 0, -60] });
+        let built = build_at(shape, resolution);
+        assert_eq!(built.report.mesh.shells, 1, "{resolution}");
+    }
+}
+
+#[test]
+fn edges_next_to_grid_nodes_are_sharp() {
+    // A grid line passes the lower edge of the cut at different distances.
+    for off in [0.0, 1e-8, 6e-8, 2e-7, 1e-6, 1e-5, 1e-4, 1e-3] {
+        let cell = 0.1 / 40.0;
+        // As in `Grid::new`, a node lies this far from the middle of the shape.
+        let cells = (0.05 / cell + 2.618_f64).ceil() * 0.5;
+        let low = (5.173 - cells + off) * cell;
+        let shape = json!({ "op": "difference", "children": [
+            { "op": "box", "size": [0.1, 0.05, 0.05] },
+            { "op": "box", "size": [0.2, 0.05, 0.05], "at": [0, low + 0.025, 0.025] }
+        ] });
+        let built = build_at(shape, 40);
+        let deviation = built.report.max_deviation / built.report.cell_size;
+        assert!(deviation < 1e-3, "{off}: {deviation}");
+    }
+}
+
+#[test]
+fn neighbors_do_not_share_a_place() {
+    let turn = [28.43586, 2.27956, 85.50974];
+    let shape = json!({ "op": "union", "children": [
+        { "op": "box", "size": [0.08, 0.00057, 0.05], "rotate": turn },
+        { "op": "box", "size": [0.00057, 0.05, 0.05], "rotate": turn },
+        { "op": "cylinder", "radius": 0.00057, "height": 0.08 }
+    ] });
+    let mesh = build_at(shape, 97).mesh;
+    for t in mesh.indices.chunks(3) {
+        let [a, b, c] = [t[0], t[1], t[2]].map(|i| mesh.positions[i as usize]);
+        assert!(a != b && b != c && c != a, "{a:?} {b:?} {c:?}");
+    }
+}

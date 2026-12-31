@@ -29,6 +29,7 @@ mod wide;
 use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;
 use c3d_core::math::DVec3;
+use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -233,6 +234,7 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
              cross. Raise `resolution` (max {MAX_RESOLUTION}) or make them thicker."
         ));
     }
+    separate(&mut indexed, cell_size);
     let report = analyze::analyze_indexed(&indexed);
 
     let whole = local::Local::whole(shape);
@@ -298,6 +300,29 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         warnings,
     };
     Ok((mesh, report))
+}
+
+/// Move neighbors apart that are at the same place, as the two sides of a tip can be.
+/// Triangles between them would have no area.
+fn separate(mesh: &mut Indexed, cell: f64) {
+    let close = |mesh: &Indexed, a: u32, b: u32| {
+        let [a, b] = [a, b].map(|v| mesh.positions[v as usize]);
+        a.distance(b) < cell * 1e-4
+    };
+    let sides = |t: &[u32; 3]| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+    let twins: Vec<_> = (mesh.triangles.iter().flat_map(sides))
+        .filter(|(a, b)| a < b && close(mesh, *a, *b))
+        .collect();
+    for (a, b) in twins {
+        if !close(mesh, a, b) {
+            continue;
+        }
+        let around = mesh.triangles.iter().filter(|t| t.contains(&b)).flatten();
+        let place = mesh.positions[b as usize];
+        let ways = around.map(|v| mesh.positions[*v as usize] - place);
+        let way = ways.sum::<Vec3>().unit_or(Vec3::ZERO);
+        mesh.positions[b as usize] += way * (cell * 1e-3);
+    }
 }
 
 /// The place farthest from the mesh, if it is far enough to be missed, and how far.

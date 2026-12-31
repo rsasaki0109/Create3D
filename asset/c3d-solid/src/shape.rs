@@ -741,7 +741,7 @@ impl Op {
 }
 
 /// Outward unit normal from differences at the corners of a small tetrahedron.
-pub(crate) fn normal(distance: impl Fn(Vec3) -> f64, p: Vec3, step: f64) -> Vec3 {
+pub(crate) fn normal(mut distance: impl FnMut(Vec3) -> f64, p: Vec3, step: f64) -> Vec3 {
     [
         Vec3::new(1.0, 1.0, 1.0),
         Vec3::new(1.0, -1.0, -1.0),

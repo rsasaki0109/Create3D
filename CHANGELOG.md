@@ -22,6 +22,9 @@ AI agents can model without Blender.
 - **Thin things come out whole** — the points of needles, hands, and blades reach their exact end instead of stopping up to a few grid cells short or breaking into pieces, and sheets and wires thinner than a grid cell have no holes. What is still too thin is reported, with the place
 - **Colors are measured** — a build tells the box and surface of each `paint` and each colored cut. Colors no longer run around the edge of a cut
 - **Closer motion in exported files** — GLB and USD follow waves, eased keys, and linkages within 0.005 degrees, where swift swings used to be up to 0.25 degrees off between keys and pinned parts 0.15 mm apart. Eased keys and waves also follow their formula more closely
+- **Shorter answers** — many marks of one size, such as those of a scale, are reported together, entities go by their names instead of ids, and values that say nothing are left out. The tool list is a fifth shorter
+- **Fix** — the tip of a hand or blade could come off as a piece of its own at some resolutions
+- **Fix** — flat cuts could stand out by up to a tenth of a grid cell along an edge when a grid line ran right next to it
 - **Better advice** — a rounded corner that does not fit says which radius would, and tubes that fold in tight bends are reported, with the place
 - **Less to read** — `recipe_reference` starts with the basics, a bit more than a third of the text, and gives details on motion, gears, linkages, and so on when asked
 - **Several motions of one part** — `joint` takes a list, so that a lid turns while it rises and a wheel steers and rolls. Parts without a `shape` are invisible and carry others
