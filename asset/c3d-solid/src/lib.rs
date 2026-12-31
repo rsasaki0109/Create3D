@@ -18,6 +18,7 @@ mod local;
 mod mesher;
 mod outline;
 mod paint;
+mod pattern;
 mod polygon;
 mod recipe;
 mod refine;
@@ -38,6 +39,7 @@ use thiserror::Error;
 pub use analyze::{analyze_mesh, MeshReport};
 pub use field::MeshField;
 pub use paint::ColorReport;
+pub use pattern::{Pattern, Turn};
 pub use recipe::{
     Joint, JointKind, Part, PartGearing, PartPin, Recipe, Surface, Texture, TextureSource,
     DEFAULT_RESOLUTION, MAX_RESOLUTION, MIN_RESOLUTION,

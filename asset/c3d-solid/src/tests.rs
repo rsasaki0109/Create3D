@@ -1800,11 +1800,14 @@ fn colors_of_the_same_size_are_reported_together() {
     assert_eq!((long.shape.as_str(), long.each), ("paint[2]", None));
     let each = short.each.expect("size");
     close(each[2], 0.01, 0.01);
-    let places: Vec<f64> = short.centers.iter().map(|p| p[0]).collect();
-    for (place, wanted) in places.iter().zip([-0.02, -0.01, 0.01, 0.02]) {
-        assert!((place - wanted).abs() < 5e-5, "{places:?}");
-    }
-    assert_eq!((places.len(), short.flat, short.ends.len()), (4, None, 0));
+    let row = short.pattern.as_ref().expect("a row");
+    assert!((row.first[0][0] + 0.02).abs() < 5e-5, "{row:?}");
+    assert!(
+        (row.step.expect("a step")[0] - 0.01).abs() < 5e-5,
+        "{row:?}"
+    );
+    assert_eq!((row.count, &row.without[..]), (5, &[2][..]));
+    assert_eq!((short.flat, short.centers.len()), (None, 0));
     close(short.max[0] - short.min[0], 0.042, 0.01);
     close(short.area, 4.0 * 0.002 * 0.01, 0.02);
 }
@@ -1842,7 +1845,9 @@ fn turned_marks_are_reported_with_their_ends() {
         let off = solid.report.cell_size * 0.1;
         assert!(solid.report.colors.len() <= 2, "{:?}", solid.report.colors);
         for marks in &solid.report.colors {
-            let (long, wide) = if marks.ends.len() == 12 {
+            let ring = marks.pattern.as_ref().expect("a ring");
+            let hours = ring.count == 12;
+            let (long, wide) = if hours {
                 (0.008, 0.003)
             } else {
                 (0.003, 0.001)
@@ -1852,16 +1857,39 @@ fn turned_marks_are_reported_with_their_ends() {
                 (flat[0] - long).abs() < off && (flat[1] - wide).abs() < off,
                 "{flat:?}"
             );
-            assert!([12, 48].contains(&marks.ends.len()) && marks.each.is_none());
-            for ends in &marks.ends {
-                let mut away = ends.map(|end| end[0].hypot(end[1]));
-                away.sort_by(f64::total_cmp);
-                assert!((away[0] - (0.042 - long)).abs() < off, "{away:?}");
-                assert!((away[1] - 0.042).abs() < off, "{away:?}");
-                assert!(ends.iter().all(|end| (end[2] - 0.005).abs() < off));
-            }
+            assert!(marks.each.is_none() && marks.ends.is_empty(), "{marks:?}");
+            let left = if hours { (12, 0) } else { (60, 12) };
+            assert_eq!((ring.count, ring.without.len()), left);
+            let turn = ring.turn.as_ref().expect("a turn");
+            assert!((turn.degrees - 360.0 / ring.count as f64).abs() < 1e-6);
+            assert!(turn.center[0].hypot(turn.center[1]) < off, "{turn:?}");
+            let mut away: Vec<_> = ring.first.iter().map(|p| p[0].hypot(p[1])).collect();
+            away.sort_by(f64::total_cmp);
+            assert!((away[0] - (0.042 - long)).abs() < off, "{away:?}");
+            assert!((away[1] - 0.042).abs() < off, "{away:?}");
         }
     }
+}
+
+#[test]
+fn marks_without_a_rule_are_listed() {
+    let mark = |x: f64| {
+        json!({ "op": "box", "size": [0.002, 0.01, 0.01], "color": [0, 0, 0],
+            "at": [x, 0.005, 0] })
+    };
+    let places = [-0.04, -0.03, -0.013, 0.01, 0.035];
+    let recipe = Recipe::from_value(json!({ "name": "test", "resolution": 60, "parts": [{
+        "name": "part", "shape": { "op": "box", "size": [0.1, 0.01, 0.05] },
+        "paint": places.map(mark)
+    }] }))
+    .expect("recipe");
+    let built = build_recipe(&recipe, &no_meshes).expect("build");
+    let colors = &built.parts[0].solid.as_ref().expect("solid").report.colors;
+    assert_eq!((colors.len(), &colors[0].pattern), (1, &None));
+    for (center, wanted) in colors[0].centers.iter().zip(places) {
+        assert!((center[0] - wanted).abs() < 5e-5, "{center:?}");
+    }
+    assert_eq!(colors[0].centers.len(), 5);
 }
 
 #[test]

@@ -133,8 +133,10 @@ only color. Whatever surface of the part lies in or on such a shape takes its co
   surfaces; more than expected means floating pieces or sealed cavities. `max_deviation`: distance
   between mesh and exact shape, with the place if it is not tiny.
 - `colors`: what each `paint` and each colored cut covers. From three areas of the same size on, they
-  are together, with the size and `centers` of `each` and the box and `area` of all. Flat ones that do not
-  lie along the axes, also those of one `polar_array`, have their length and width in `flat`, and in `ends` the middles of their short sides.
+  are together, with the size of `each`, where they are, and the box and `area` of all; so are those of one
+  `polar_array`. Flat ones that do not lie along the axes have their length and width in `flat`. A `pattern`
+  has every one of them in its place: number 0 at `first`, its center or for `flat` ones the middles of both
+  short sides, then `count` places in even steps, less those in `without`. Else `centers` or `ends` list them.
   These are measured on the finished surface, so there is no need to probe the edges again.
 - Compare `size`, `min`, `max`, `volume` with what you intended. Coordinates are those of the model
   with every joint at 0.
@@ -151,8 +153,8 @@ one, and `joint` says how it moves on it. The topics tell the rest.
 
 For anything that moves; the other topics on moving parts build on it.
 
-- `parent`: the part that carries this one. In exported files the node of this one is inside that of
-  the parent. For nodes side by side, model as usual and call `export` with `separate: true`.
+- `parent`: the part that carries this one. In exported files both are side by side on an empty node that
+  moves, unless this one has no joint: then its node is inside that of the parent.
 - `joint`: `{ "type": "revolute", "axis": "x", "at": [x,y,z], "limits": [-90, 90] }`. `at` is a
   point on the axis in model coordinates, `axis` is `"x"`, `"y"`, `"z"` or a vector. `revolute`
   turns in degrees, counterclockwise when the axis points at you; `prismatic` slides in meters.

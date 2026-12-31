@@ -28,8 +28,7 @@ AI agents can model without Blender.
 - **Exact contact** — `check_motion` tells at which angle or distance a joint first makes parts touch each way, which parts, and where
 - **Smooth small roundings** — roundings about as small as a grid cell no longer have wavy edges, and no longer leave streaks on the faces next to them. Meshes follow curves more closely where they bend a lot
 - **Faster coloring** — parts with several colors build in about half the time at high resolutions
-- **Export says what is nested** — when a moving part goes into the node of another one, `export` says so, and how to have them side by side
-- **Every mark is reported** — a build lists the place of each mark of a scale or dial, and the length, width, and ends of those that are turned, so that they need not be probed one by one
+- **Every mark is reported** — a build tells where the marks of a scale or dial are, as a rule with first, step, and count where they are evenly spaced, and else one by one, with length and width also of those that are turned
 - **Files tell their sizes** — `export` lists the nodes that get larger through the nodes in them, such as a tray with its pins
 - **Breakdowns name the part** — should the modeler break down, the answer tells the part that it was building and the cause
 - **No crash with flat tube ends** — a tube with flat ends that is blended with something else could stop the modeler ("The modeler broke down")
@@ -53,7 +52,7 @@ AI agents can model without Blender.
 - **Fix** — small chamfers were partly shaded like the faces beside them, and flat faces next to rounded edges had faint streaks
 - **Fix** — flat faces next to small rounded edges had fan-shaped streaks
 - **Exports can be checked** — `import_gltf` reads animations, so that `render`, `measure`, and `check_motion` work on an exported GLB, or on one from elsewhere. Changes of size or shape are left out, with a warning
-- **Parts side by side in files** — `export` with `separate` puts parts that move on their own beside the part that carries them instead of inside its node, for GLB and USD
+- **Parts side by side in files** — the MCP tool `export` now by default (`separate`) puts parts that move on their own beside the part that carries them instead of inside its node, for GLB and USD
 - **`c3d-render-cpu`** — multi-view PNG previews without a GPU
 - **Studio look** — `render` with `look: "studio"` traces light for soft shadows, reflections, and bounced light, with a built-in denoiser. On a CPU, from start to picture in less than half the time of [Blender's Cycles](docs/render-comparison.md)
 - **`create3d-web`** — modeling, animation, rendering, and export in a web page, with links that carry a model, with the same code compiled to WebAssembly; published to GitHub Pages

@@ -332,7 +332,7 @@ pub fn definitions() -> Value {
                 "project": project, "path": { "type": "string" },
                 "animation": { "type": "string", "description": "For .usda and .gif, default: the first" },
                 "view": { "type": "string", "description": "For .gif, as in render" },
-                "separate": { "type": "boolean", "description": "For .glb and .usda. Normally the node of a part contains the parts it carries. With true, those with a joint are beside it, both on an empty node that moves" }
+                "separate": { "type": "boolean", "description": "For .glb and .usda. By default, parts with a joint are beside the part that carries them, both on an empty node `<name>_frame` that moves. With false, they are inside its node" }
             }),
             &["project", "path"]
         )
@@ -1272,11 +1272,11 @@ struct ExportArgs {
     path: PathBuf,
     animation: Option<String>,
     view: Option<String>,
-    #[serde(default)]
-    separate: bool,
+    separate: Option<bool>,
 }
 
 fn export(args: ExportArgs) -> ToolResult {
+    let separate = args.separate.unwrap_or(true);
     let project = open(&args.project)?;
     let clips = project.animations().map_err(|err| err.to_string())?;
     let clip = match &args.animation {
@@ -1289,10 +1289,10 @@ fn export(args: ExportArgs) -> ToolResult {
     let extension = args.path.extension().and_then(|e| e.to_str());
     let detail = match extension {
         Some("glb") => project
-            .export_gltf_with(&args.path, args.separate)
+            .export_gltf_with(&args.path, separate)
             .map(|report| format!(", animations: {}", report.animation_count)),
         Some("usda") => project
-            .export_usd_with(&args.path, clip.as_ref(), args.separate)
+            .export_usd_with(&args.path, clip.as_ref(), separate)
             .map(|_| named.unwrap_or_default()),
         Some("gif") => {
             let clip = clip.ok_or("the project has no animation to show")?;
@@ -1307,22 +1307,9 @@ fn export(args: ExportArgs) -> ToolResult {
     }
     .map_err(|err| err.to_string())?;
     let mut content = vec![text(format!("wrote {}{detail}", args.path.display()))];
-    let nested = project.nested();
-    if let (Some([part, carrier]), Some("glb" | "usda"), false) =
-        (nested.first(), extension, args.separate)
-    {
-        let more = match nested.len() - 1 {
-            0 => String::new(),
-            count => format!(", and {count} more like this"),
-        };
-        content.push(text(format!(
-            "In the file, the node of `{part}` is inside that of `{carrier}`{more}. If they \
-             should be side by side, export with `separate: true`."
-        )));
-    }
     if matches!(extension, Some("glb" | "usda")) {
         let boxes = project
-            .node_boxes(args.separate)
+            .node_boxes(separate)
             .map_err(|err| err.to_string())?;
         if !boxes.is_empty() {
             let size = |size: [f64; 3]| {
