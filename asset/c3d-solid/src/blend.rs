@@ -63,16 +63,12 @@ impl Blend {
         for child in children {
             let other = distance(child, p);
             let seam = child.checked_sub(1).and_then(|i| self.seams[i].as_ref());
-            let all = Share {
-                free: 1.0,
-                ..Share::default()
-            };
             let left = if (least - other).abs() >= width {
                 Share::default()
             } else {
-                seam.map_or(all, |seam| seam.share(p, width))
+                seam.map_or_else(Share::all, |seam| seam.share(p, width))
             };
-            let share = left.free.max(left.capped);
+            let share = left.most();
             if share <= 0.0 {
                 if other < least {
                     (least, side) = (other, Side::Of(child));
@@ -108,15 +104,11 @@ impl Blend {
             let toward = if least <= other { near } else { 1.0 - near };
             side = Side::Facing((a * toward + b * (1.0 - toward)).unit_or(a));
             let sharp = least.min(other);
-            let mut joined = smooth_min(least, other, k);
-            if left.capped > left.free {
-                // Fill up to the flat face at which the corner ends, but not beyond.
-                joined = joined.max(left.height).min(smooth_min(
-                    least,
-                    other,
-                    width * left.free.min(needed),
-                ));
-            }
+            let filled = |share: f64| smooth_min(least, other, width * share.min(needed));
+            // Fill up to the flat faces at which a corner ends, but not beyond.
+            let capped = left.capped().iter();
+            let capped = capped.map(|(share, height)| filled(*share).max(*height));
+            let joined = capped.fold(filled(left.free), f64::min);
             least = joined.min(sharp);
         }
         least

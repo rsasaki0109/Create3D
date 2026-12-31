@@ -322,34 +322,42 @@ impl Shape {
         local * self.scale
     }
 
-    /// Planes of the larger flat faces.
+    /// The larger faces that are flat or round about an axis.
     fn faces(&self) -> Vec<Face> {
+        let round = |radius: f64| Face::Round(Vec3::ZERO, Vec3::Y, radius);
         let found = match &self.op {
             Op::Box { half, .. } => [Vec3::X, Vec3::Y, Vec3::Z]
                 .into_iter()
-                .flat_map(|n| [(n, half.dot(n)), (-n, half.dot(n))])
+                .flat_map(|n| [n, -n].map(|n| Face::Flat(n, half.dot(n.abs()))))
                 .collect(),
-            Op::Cylinder { half, .. } => vec![(Vec3::Y, *half), (Vec3::NEG_Y, *half)],
+            Op::Cylinder { half, radius, .. } => vec![
+                Face::Flat(Vec3::Y, *half),
+                Face::Flat(Vec3::NEG_Y, *half),
+                round(*radius),
+            ],
             Op::Extrude { outline, half } => {
                 let sides = outline.long_edges(false).into_iter();
-                let mut faces: Vec<Face> = sides.map(|(n, d)| (n.extend(0.0), d)).collect();
-                faces.extend([(Vec3::Z, *half), (Vec3::NEG_Z, *half)]);
-                faces
+                let sides = sides.map(|(n, d)| Face::Flat(n.extend(0.0), d));
+                let ends = [Vec3::Z, Vec3::NEG_Z].map(|n| Face::Flat(n, *half));
+                sides.chain(ends).collect()
             }
             Op::Revolve { outline } => {
                 let edges = outline.long_edges(true).into_iter();
-                let flat = edges.filter(|(n, _)| n.y.abs() > 1.0 - 1e-9);
-                flat.map(|(n, d)| (Vec3::Y * n.y.signum(), d)).collect()
+                let face = |(n, d): (DVec2, f64)| {
+                    if n.y.abs() > 1.0 - 1e-9 {
+                        Some(Face::Flat(Vec3::Y * n.y.signum(), d))
+                    } else {
+                        (n.x > 1.0 - 1e-9 && d > 0.0).then(|| round(d))
+                    }
+                };
+                edges.filter_map(face).collect()
             }
             Op::Union { children, .. } => children.iter().flat_map(Self::faces).collect(),
             Op::Difference { children, .. } => children[0].faces(),
             _ => Vec::new(),
         };
-        let place = |(n, d): Face| {
-            let n = self.rotation * n;
-            (n, d * self.scale + n.dot(self.at))
-        };
-        found.into_iter().map(place).collect()
+        let placed = |face: Face| face.placed(|v| self.rotation * v, self.scale, self.at);
+        found.into_iter().map(placed).collect()
     }
 
     /// Vertices of the imported meshes inside this shape, placed in its parent's space.
@@ -830,14 +838,17 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
     for (i, child) in children.iter().enumerate().skip(1) {
         let (low, high) = child.bounds();
         let more = child.faces();
-        let shared: Vec<Face> = more
-            .iter()
-            .filter(|(n, d)| {
-                let same = |(m, e): &Face| m.dot(*n) > 1.0 - 1e-9 && (d - e).abs() < width * 1e-5;
-                faces.iter().any(same)
-            })
-            .copied()
-            .collect();
+        let is_shared = |face: &Face| {
+            let same = |known: &Face| known.is_same(face, 1e-9, width * 1e-5);
+            matches!(face, Face::Flat(..)) && faces.iter().any(same)
+        };
+        // In a union, the other one can also end below a face.
+        let (shared, mut single): (Vec<Face>, Vec<Face>) =
+            more.iter().copied().partition(is_shared);
+        single.extend(&faces);
+        if join != Join::Union {
+            single.clear();
+        }
         faces.extend(more);
         let seam = Seam::find(
             (&|p| joined(&children[..i], &sharp, join, p), &|p| {
@@ -847,7 +858,7 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
                 child.range(p)
             }),
             (around.0.max(low), around.1.min(high)),
-            &shared,
+            (&shared, &single),
             width,
         );
         blend.seams.push(seam);

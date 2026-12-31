@@ -1451,6 +1451,40 @@ fn rounded_rims_leave_common_faces_flat() {
 }
 
 #[test]
+fn blends_do_not_rise_above_faces() {
+    // The rod is a little narrower than the box, and ends inside.
+    let rod = json!({ "op": "cylinder", "radius": 6.5, "height": 34, "at": [0, -13, 0] });
+    let block = json!({ "op": "box", "size": [14, 16, 16], "at": [0, 9, 0] });
+    let thick = json!({ "op": "cylinder", "radius": 7, "height": 20, "at": [0, 11, 0] });
+    let blend = |other: &serde_json::Value| {
+        let shape = json!({ "op": "union", "smooth": 3, "children": [rod, other] });
+        Shape::parse(shape, "shape", &no_meshes).expect("valid")
+    };
+    let (flat, round) = (blend(&block), blend(&thick));
+    for i in 0..=60 {
+        for j in 0..=40 {
+            let y = f64::from(i) * 0.2 - 4.0;
+            let side = Vec3::new(7.001, y, f64::from(j) * 0.35 - 7.0);
+            assert!(
+                flat.distance(side) > 0.0,
+                "{} at {side}",
+                flat.distance(side)
+            );
+            let (sin, cos) = (f64::from(j) * 9.0).to_radians().sin_cos();
+            let side = Vec3::new(7.001 * cos, y, 7.001 * sin);
+            assert!(
+                round.distance(side) > 0.0,
+                "{} at {side}",
+                round.distance(side)
+            );
+        }
+    }
+    // Corners below are filled still: the wide one and the narrow one.
+    assert!(flat.distance(Vec3::new(0.0, 0.7, 6.8)) < 0.0);
+    assert!(round.distance(Vec3::new(6.6, 0.9, 0.0)) < 0.0);
+}
+
+#[test]
 fn flat_faces_with_rounded_rims_are_shaded_flat() {
     let disk = json!({ "op": "cylinder", "radius": 10, "height": 10, "round": 0.7,
                        "rotate": [90, 0, 0] });
