@@ -98,6 +98,42 @@ pub(crate) fn analyze_indexed(mesh: &Indexed) -> MeshReport {
     }
 }
 
+/// One connected surface.
+pub(crate) struct Shell {
+    /// Signed, so below 0 for a cavity.
+    pub(crate) volume: f64,
+    pub(crate) min: Vec3,
+    pub(crate) max: Vec3,
+}
+
+/// All connected surfaces, the largest first.
+pub(crate) fn shells(mesh: &Indexed) -> Vec<Shell> {
+    let mut parent: Vec<u32> = (0..mesh.positions.len() as u32).collect();
+    for t in &mesh.triangles {
+        for (u, v) in [(t[0], t[1]), (t[1], t[2])] {
+            let (ru, rv) = (root(&mut parent, u), root(&mut parent, v));
+            parent[ru.max(rv) as usize] = ru.min(rv);
+        }
+    }
+    let mut shells: BTreeMap<u32, Shell> = BTreeMap::new();
+    for t in &mesh.triangles {
+        let shell = root(&mut parent, t[0]);
+        let anchor = mesh.positions[shell as usize];
+        let shell = shells.entry(shell).or_insert(Shell {
+            volume: 0.0,
+            min: anchor,
+            max: anchor,
+        });
+        let [a, b, c] = t.map(|v| mesh.positions[v as usize]);
+        shell.volume += (a - anchor).dot((b - anchor).cross(c - anchor)) / 6.0;
+        shell.min = shell.min.min(a).min(b).min(c);
+        shell.max = shell.max.max(a).max(b).max(c);
+    }
+    let mut shells: Vec<Shell> = shells.into_values().collect();
+    shells.sort_by(|a, b| b.volume.abs().total_cmp(&a.volume.abs()));
+    shells
+}
+
 fn root(parent: &mut [u32], mut v: u32) -> u32 {
     while parent[v as usize] != v {
         parent[v as usize] = parent[parent[v as usize] as usize];

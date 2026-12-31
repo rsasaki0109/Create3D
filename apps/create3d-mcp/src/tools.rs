@@ -264,7 +264,14 @@ pub fn definitions() -> Value {
                 "lines": { "type": "array", "items": {
                     "type": "object", "required": ["from", "to"],
                     "properties": { "from": vec3("[x, y, z]"), "to": vec3("[x, y, z]") } },
-                    "description": "Each part met, with the distances from the start where it is entered and left" },
+                    "description": "Each part met, with the distances from the start where it is entered and left, and the `colors` there" },
+                "paths": { "type": "array", "items": {
+                    "type": "object", "required": ["part", "point"],
+                    "properties": { "part": { "type": "string" },
+                        "point": vec3("[x, y, z] with every joint at 0"),
+                        "times": { "type": "array", "items": { "type": "number" },
+                            "description": "Seconds. Default: 9 from start to end" } } },
+                    "description": "Where a point of a part is during `animation`, and how the part has `turned`: [x, y, z] of the axis times degrees" },
                 "capacity": { "type": "array", "items": {
                     "type": "object", "required": ["parts"],
                     "properties": { "parts": { "type": "array", "items": { "type": "string" },
@@ -302,7 +309,8 @@ pub fn definitions() -> Value {
         tool(
             "import_gltf",
             "Add a .glb or .gltf file to the scene as is, with materials and animations. To check an \
-             export, use a new project each time; render, measure, and check_motion work there. To \
+             export, use a new project each time; render, measure (also colors and paths), and \
+             check_motion work there. To \
              modify the geometry use mesh_import.",
             false,
             json!({ "project": project, "path": { "type": "string" } }),
@@ -906,6 +914,8 @@ struct MeasureArgs {
     #[serde(default)]
     lines: Vec<LineArgs>,
     #[serde(default)]
+    paths: Vec<PathArgs>,
+    #[serde(default)]
     capacity: Vec<CapacityArgs>,
 }
 
@@ -933,6 +943,14 @@ struct LineArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PathArgs {
+    part: String,
+    point: [f64; 3],
+    times: Option<Vec<f64>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CapacityArgs {
     parts: Vec<String>,
     level: Option<f64>,
@@ -943,13 +961,17 @@ fn measure(args: MeasureArgs) -> ToolResult {
         + args.boxes.len()
         + args.thickness.len()
         + args.lines.len()
+        + args.paths.len()
         + args.capacity.len();
     if asked == 0 {
-        return Err("give `gaps`, `boxes`, `thickness`, `lines`, or `capacity`".into());
+        return Err("give `gaps`, `boxes`, `thickness`, `lines`, `paths`, or `capacity`".into());
     }
     let timed = args.boxes.iter().any(|around| around.time.is_some());
-    if args.animation.is_some() && args.gaps.is_empty() && !timed {
-        return Err("`animation` is only for `gaps`, and for `boxes` with a `time`".into());
+    if args.animation.is_some() && args.gaps.is_empty() && args.paths.is_empty() && !timed {
+        return Err("`animation` is only for `gaps`, `paths`, and `boxes` with a `time`".into());
+    }
+    if !args.paths.is_empty() && args.animation.is_none() {
+        return Err("`paths` needs `animation`".into());
     }
     if timed && args.animation.is_none() {
         return Err("a `time` needs `animation`".into());
@@ -1000,6 +1022,16 @@ fn measure(args: MeasureArgs) -> ToolResult {
             .map(|line| answer(measure.line(line.from.into(), line.to.into())))
             .collect(),
     );
+    if let Some(clip) = &clip {
+        let paths = args.paths.iter().map(|path| {
+            let times = path.times.clone().unwrap_or_else(|| {
+                let step = clip.duration / 8.0;
+                (0..=8).map(|i| step * f64::from(i)).collect()
+            });
+            answer(measure.path(&path.part, path.point.into(), clip, &times))
+        });
+        add("paths", paths.collect());
+    }
     let capacity = args.capacity.iter().map(|vessel| {
         let parts: Vec<&str> = vessel.parts.iter().map(String::as_str).collect();
         answer(measure.capacity(&parts, vessel.level))

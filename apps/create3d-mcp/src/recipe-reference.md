@@ -131,13 +131,13 @@ only color. Whatever surface of the part lies in or on such a shape takes its co
 
 - `watertight`: closed surface; `bad_edges` are only listed if there are any. `shells`: connected
   surfaces; more than expected means floating pieces or sealed cavities. `max_deviation`: distance
-  between mesh and exact shape.
+  between mesh and exact shape, with the place if it is not tiny.
 - `colors`: what each `paint` and each colored cut covers. From three areas of the same size on, they
   are together, with the size of `each` and the box and `area` of all.
 - Compare `size`, `min`, `max`, `volume` with what you intended. Coordinates are those of the model
   with every joint at 0.
-- `measure` finds gaps between parts, boxes, the thinnest wall, material along a line, and what a
-  vessel holds. Prefer it to computing these.
+- `measure` finds gaps between parts, boxes, the thinnest wall, material and colors along a line, paths of
+  points during an animation, and what a vessel holds. Prefer it to computing these.
 - `render` drafts are for checking shapes; magenta is the inside of a surface.
 
 ## Moving parts

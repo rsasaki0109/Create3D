@@ -499,6 +499,60 @@ fn measures_a_cup() {
 }
 
 #[test]
+fn exports_can_be_checked() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let [project, copy] = ["door.c3d", "copy.c3d"].map(|name| temp.path().join(name));
+    let file = temp.path().join("door.glb");
+    let mut client = Client::start();
+    let door = json!({ "project": project, "size": 64, "recipe": { "name": "door", "parts": [
+        { "name": "leaf", "color": [0.1, 0.2, 0.8],
+          "joint": { "type": "revolute", "axis": "y" },
+          "shape": { "op": "box", "size": [1, 2, 0.1], "at": [0.5, 0, 0] },
+          "paint": [{ "op": "box", "size": [0.4, 0.4, 0.1], "at": [0.5, 0, 0.05],
+                      "color": [0.9, 0.1, 0.1] }] }],
+        "animations": [{ "name": "open", "duration": 2,
+            "tracks": [{ "part": "leaf", "keys": [[0, 0], [2, -90]], "ease": "linear" }] }] } });
+    client.call("model_build", door).expect("build");
+    let export = json!({ "project": project, "path": file });
+    client.call("export", export).expect("export");
+    let import = json!({ "project": copy, "path": file });
+    client.call("import_gltf", import).expect("import");
+    let asked = json!({ "project": copy, "animation": "door.open",
+        "lines": [{ "from": [0.5, 0, 1], "to": [0.5, 0, -1] }, { "from": [0.5, 0, 1], "to": [0.5, 0, 0] }],
+        "paths": [{ "part": "leaf", "point": [1, 0, 0], "times": [0, 1, 2] },
+                  { "part": "leaf", "point": [1, 0, 0], "times": [3] }] });
+    let found = client.call("measure", asked).expect("measure");
+    let found: Value =
+        serde_json::from_str(found[0]["text"].as_str().expect("text")).expect("json");
+    let near = |value: &Value, expected: [f64; 3]| {
+        for (i, expected) in expected.iter().enumerate() {
+            let value = value[i].as_f64().expect("number");
+            assert!(
+                (value - expected).abs() < 2e-3,
+                "{value} {expected} {found}"
+            );
+        }
+    };
+    let solid = &found["lines"][0]["solid"][0];
+    near(&solid["colors"][0], [0.9, 0.1, 0.1]);
+    near(&solid["colors"][1], [0.1, 0.2, 0.8]);
+    // This one ends inside.
+    assert!(
+        found["lines"][1]["solid"][0]["colors"][1].is_null(),
+        "{found}"
+    );
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let path = &found["paths"][0];
+    near(&path["at"][1], [half, 0.0, half]);
+    near(&path["at"][2], [0.0, 0.0, 1.0]);
+    near(&path["turned"][1], [0.0, -45.0, 0.0]);
+    assert!(found["paths"][1]["error"].is_string(), "{found}");
+    let still = json!({ "project": copy, "paths": [{ "part": "leaf", "point": [1, 0, 0] }] });
+    let message = client.call("measure", still).expect_err("no animation");
+    assert!(message.contains("animation"), "{message}");
+}
+
+#[test]
 fn the_reference_comes_in_parts() {
     let mut client = Client::start();
     let mut read = |arguments: Value| {

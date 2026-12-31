@@ -198,11 +198,12 @@ pub fn render_sheet<S: AsRef<[Instance]> + Sync>(
             "image would exceed 16 megapixels; use fewer views or a smaller size".into(),
         ));
     }
-    let framing = Framing::new(states, focus)?;
+    let framings = Framing::fitted(states, focus, views, look)?;
+    let views: Vec<(View, Framing)> = views.iter().copied().zip(framings).collect();
     check_look(look)?;
     let by_state = each(states, look, |state| {
-        each(views, look, |view| {
-            render_view(world_triangles(state.as_ref()), *view, &framing, size, look)
+        each(&views, look, |(view, framing)| {
+            render_view(world_triangles(state.as_ref()), *view, framing, size, look)
         })
     });
 
@@ -236,7 +237,7 @@ pub fn render_frames<S: AsRef<[Instance]> + Sync>(
 ) -> Result<Vec<RgbImage>, RenderError> {
     check_size(size)?;
     check_look(look)?;
-    let framing = Framing::new(states, focus)?;
+    let framing = Framing::fitted(states, focus, &[view], look)?[0];
     Ok(each(states, look, |state| {
         render_view(world_triangles(state.as_ref()), view, &framing, size, look)
     }))
@@ -295,24 +296,97 @@ pub struct Framing {
     extent: f32,
     /// Height of the lowest point.
     lowest: f32,
+    /// How a single view fills its picture, instead of being ready for any.
+    fit: Option<Fit>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Fit {
+    /// The camera moves so much to its right and up.
+    aside: Vec2,
+    /// Its distance from the center, or if parallel, half the width of the picture in meters.
+    size: f32,
+}
+
+fn world_points<S: AsRef<[Instance]>>(states: &[S]) -> impl Iterator<Item = Vec3> + '_ {
+    states.iter().flat_map(|s| s.as_ref()).flat_map(|instance| {
+        let mesh = &instance.mesh;
+        let place = |i: &u32| {
+            let point = mesh.positions[*i as usize].into();
+            instance.transform.transform_point3(point)
+        };
+        mesh.indices.iter().map(place)
+    })
 }
 
 impl Framing {
+    /// Frame everything in all of the states for each view, as large as it fits.
+    /// Parallel views have the same scale, to be compared. A `focus` is framed as it is.
+    fn fitted<S: AsRef<[Instance]>>(
+        states: &[S],
+        focus: Option<Focus>,
+        views: &[View],
+        look: Look,
+    ) -> Result<Vec<Self>, RenderError> {
+        let framing = Self::new(states, focus)?;
+        if focus.is_some() {
+            return Ok(vec![framing; views.len()]);
+        }
+        // Shadows need some room.
+        let margin = match look {
+            Look::Draft => 1.06,
+            Look::Studio { .. } => 1.15,
+        };
+        let Focus { center, radius } = framing.focus;
+        let mut fits: Vec<Fit> = views
+            .iter()
+            .map(|view| {
+                let camera = Camera::new(*view, &framing);
+                // Farthest points to the right, left, top, and bottom. In perspective, how far
+                // the edges of the picture have to be out at the center.
+                let slope = if camera.parallel {
+                    0.0
+                } else {
+                    camera.half / margin
+                };
+                let most = world_points(states).fold([f32::NEG_INFINITY; 4], |most, p| {
+                    let p = p - center;
+                    let (x, y) = (p.dot(camera.right), p.dot(camera.up));
+                    let nearer = p.dot(camera.forward) * slope;
+                    let out = [x - nearer, -x - nearer, y - nearer, -y - nearer];
+                    std::array::from_fn(|i| most[i].max(out[i]))
+                });
+                let [right, left, top, bottom] = most;
+                let aside = Vec2::new(right - left, top - bottom) * 0.5;
+                let half = (right + left).max(top + bottom) * 0.5;
+                let size = if camera.parallel {
+                    half.max(radius * 0.01) * margin
+                } else {
+                    // Any closer, the front would look distorted.
+                    (half / slope).max(radius * 1.5)
+                };
+                Fit { aside, size }
+            })
+            .collect();
+        let parallel = |view: &View| matches!(view, View::Axis { .. });
+        let shared = views.iter().zip(&fits).filter(|(view, _)| parallel(view));
+        let shared = shared.map(|(_, fit)| fit.size).fold(0.0, f32::max);
+        for (_, fit) in views.iter().zip(&mut fits).filter(|(v, _)| parallel(v)) {
+            fit.size = shared;
+        }
+        let with = |fit| Self {
+            fit: Some(fit),
+            ..framing
+        };
+        Ok(fits.into_iter().map(with).collect())
+    }
+
     /// Frame everything in all of the states, or a `focus`.
     pub fn new<S: AsRef<[Instance]>>(
         states: &[S],
         focus: Option<Focus>,
     ) -> Result<Self, RenderError> {
-        let points = || {
-            states.iter().flat_map(|s| s.as_ref()).flat_map(|instance| {
-                let mesh = &instance.mesh;
-                mesh.indices.iter().map(|i| {
-                    instance
-                        .transform
-                        .transform_point3(mesh.positions[*i as usize].into())
-                })
-            })
-        };
+        let points = || world_points(states);
         let (min, max) = points().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
             (lo.min(p), hi.max(p))
         });
@@ -331,6 +405,7 @@ impl Framing {
             focus,
             extent: radius + center.distance(focus.center),
             lowest: min.y,
+            fit: None,
         })
     }
 }
@@ -430,11 +505,17 @@ impl Camera {
         };
         let forward = -from;
         let right = forward.cross(up).normalize();
+        let up = right.cross(forward);
+        let (mut distance, mut half, mut aside) = (distance, half, Vec3::ZERO);
+        if let Some(fit) = &framing.fit {
+            aside = right * fit.aside.x + up * fit.aside.y;
+            *(if parallel { &mut half } else { &mut distance }) = fit.size;
+        }
         Self {
-            eye: center + from * distance,
+            eye: center + aside + from * distance,
             forward,
             right,
-            up: right.cross(forward),
+            up,
             half,
             parallel,
         }
@@ -483,7 +564,7 @@ fn render_draft(triangles: &[Triangle], camera: &Camera, framing: &Framing, size
         let (near, far) = (extent * 0.9, extent * 3.1);
         (Mat4::orthographic_rh(-r, r, -r, r, near, far), near, far)
     } else {
-        let distance = camera.eye.distance(center);
+        let distance = (center - camera.eye).dot(camera.forward);
         let near = (distance - extent * 1.06).max(distance * 0.05);
         let far = distance + extent * 1.06;
         let fov = FIELD_OF_VIEW.to_radians();
@@ -803,6 +884,30 @@ mod tests {
             assert!(r > g + 60, "{view}");
         }
         assert!(matches!(shoot("front", 0.0), Err(RenderError::Invalid(_))));
+    }
+
+    #[test]
+    fn pictures_are_filled() {
+        // A long thin plate, whose middle is not the middle of its picture.
+        let mut plate = quad(false);
+        plate.transform = Mat4::from_scale(Vec3::new(0.4, 5.0, 1.0));
+        for name in ["front", "orbit:0:0", "orbit:0:50", "orbit:5:-50"] {
+            let view = View::parse(name).expect("view");
+            let png = render_png(&[plate.clone()], &[view], 128, None, Look::Draft).expect("png");
+            let image = image::load_from_memory(&png).expect("decode").to_rgb8();
+            let green = |y: u32| {
+                (0..128).any(|x| {
+                    let [r, g, _] = image.get_pixel(x, y).0;
+                    g > r.saturating_add(40)
+                })
+            };
+            let rows: Vec<u32> = (0..128).filter(|y| green(*y)).collect();
+            let (first, last) = (rows[0], 127 - rows[rows.len() - 1]);
+            assert!(
+                (1..12).contains(&first) && (1..12).contains(&last),
+                "{name}: {first} {last}"
+            );
+        }
     }
 
     #[test]

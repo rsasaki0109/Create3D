@@ -322,6 +322,31 @@ impl Shape {
         local * self.scale
     }
 
+    /// What has the [`Shape::smallest_feature`], and the middle of it.
+    pub(crate) fn smallest_place(&self) -> (&'static str, Vec3) {
+        let children = match &self.op {
+            Op::Union { children, .. }
+            | Op::Difference { children, .. }
+            | Op::Intersect { children, .. } => children.as_slice(),
+            Op::Offset { child, .. } => std::slice::from_ref(&**child),
+            Op::Shell { child, thickness } if child.smallest_feature() < *thickness => {
+                std::slice::from_ref(&**child)
+            }
+            _ => &[],
+        };
+        let smallest = children
+            .iter()
+            .min_by(|a, b| a.smallest_feature().total_cmp(&b.smallest_feature()));
+        let (name, at) = smallest.map_or_else(
+            || {
+                let (low, high) = self.op.bounds();
+                (self.op.name(), (low + high) * 0.5)
+            },
+            Self::smallest_place,
+        );
+        (name, self.rotation * (at * self.scale) + self.at)
+    }
+
     /// The larger faces that are flat or round about an axis.
     fn faces(&self) -> Vec<Face> {
         let round = |radius: f64| Face::Round(Vec3::ZERO, Vec3::Y, radius);
@@ -678,6 +703,23 @@ impl Op {
                 let distance = self.distance(p);
                 (distance, distance)
             }
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Op::Box { .. } => "box",
+            Op::Sphere { .. } => "sphere",
+            Op::Cylinder { .. } => "cylinder",
+            Op::Torus { .. } => "torus",
+            Op::Capsule { .. } => "capsule",
+            Op::Tube(_) => "tube",
+            Op::Gear(_) => "gear",
+            Op::Extrude { .. } => "extrude",
+            Op::Revolve { .. } => "revolve",
+            Op::Mesh { .. } => "mesh",
+            Op::Shell { .. } => "shell",
+            _ => "shape",
         }
     }
 
