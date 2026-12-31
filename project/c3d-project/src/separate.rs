@@ -47,6 +47,30 @@ pub(crate) fn separate(
     Ok(work.out)
 }
 
+/// Whether an entity shows something itself, or moves something that does and has no joint
+/// of its own.
+pub(crate) fn has_shape(
+    scene: &SceneDoc,
+    entity: &Entity,
+    moves: &dyn Fn(EntityId) -> bool,
+) -> bool {
+    fn shows(scene: &SceneDoc, entity: &Entity, moves: &dyn Fn(EntityId) -> bool) -> bool {
+        let mut children = entity.children.iter().filter(|id| !moves(**id));
+        entity.mesh_ref.is_some()
+            || entity.point_cloud_ref.is_some()
+            || entity.gaussian_splat_ref.is_some()
+            || children.any(|id| {
+                scene
+                    .get(*id)
+                    .is_some_and(|child| shows(scene, child, moves))
+            })
+    }
+    let itself = entity.mesh_ref.is_some()
+        || entity.point_cloud_ref.is_some()
+        || entity.gaussian_splat_ref.is_some();
+    itself || moves(entity.id) && shows(scene, entity, moves)
+}
+
 impl Work<'_> {
     /// Copy an entity with everything on it. `parent` is what it goes on. `outside` stands at
     /// the same place, but is not in a node with a shape.
@@ -56,9 +80,7 @@ impl Work<'_> {
         parent: Option<EntityId>,
         outside: Option<EntityId>,
     ) -> ProjectResult<()> {
-        let shown = entity.mesh_ref.is_some()
-            || entity.point_cloud_ref.is_some()
-            || entity.gaussian_splat_ref.is_some();
+        let shown = has_shape(self.from, entity, self.moves);
         let within = parent != outside;
         let (mut parent, mut outer) = (parent, Some(entity.id));
         let mut copy = Entity {
@@ -215,5 +237,36 @@ mod tests {
             let again = copy.import_gltf(&file, &mut ids).expect("import");
             assert_eq!(again.animations, ["engine.run-2"]);
         }
+    }
+
+    #[test]
+    fn carriers_need_no_shape_of_their_own() {
+        let bar = |name: &str, x: f64| {
+            json!({ "name": name, "parent": "arm", "shape":
+                { "op": "box", "size": [0.1, 1, 0.1], "at": [x, 0.5, 0] } })
+        };
+        let joint = |at: [f64; 3]| json!({ "type": "revolute", "axis": "x", "at": at });
+        let recipe = json!({ "name": "lift", "resolution": 8, "parts": [
+            { "name": "arm", "joint": joint([0.0; 3]) }, bar("left", -0.5), bar("right", 0.5),
+            { "name": "tray", "parent": "arm", "joint": joint([0.0, 1.0, 0.0]), "shape":
+                { "op": "box", "size": [0.8, 0.1, 0.3], "at": [0, 1, 0] } }] });
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path().join("p"), "p").expect("project");
+        let recipe = Recipe::from_value(recipe).expect("recipe");
+        project.build_model(&mut ids, &recipe).expect("build");
+        assert_eq!(project.nested(), [["tray".to_string(), "arm".to_string()]]);
+
+        let moves = |id| crate::animation::moving_joint(project.scene(), id).is_some();
+        let scene = separate(project.scene(), &moves).expect("separate").scene;
+        let named = |name: &str| {
+            let is = |e: &&Entity| e.name.as_ref().is_some_and(|n| n.value == name);
+            scene.entities().find(is).expect("part")
+        };
+        let (arm, tray) = (named("arm"), named("tray"));
+        assert_eq!(arm.parent, tray.parent);
+        assert_eq!(arm.parent, Some(named("arm_frame").id));
+        assert_eq!(named("left").parent, Some(arm.id));
+        assert_eq!(named("right").parent, Some(arm.id));
     }
 }

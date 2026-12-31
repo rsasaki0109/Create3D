@@ -1794,3 +1794,28 @@ fn small_roundings_on_large_parts_are_smooth() {
     }
     assert!(all > 100.0 && tinted < all * 0.02, "{tinted} of {all}");
 }
+
+#[test]
+fn curved_edges_are_where_the_surfaces_meet() {
+    // A pipe cut open along its axis. The grid is wide compared to how much it is curved.
+    for resolution in [30, 41, 52, 63, 74, 85] {
+        let part = build_at(
+            json!({ "op": "difference", "children": [
+                { "op": "box", "size": [1, 0.3, 0.3], "color": [0, 0, 1] },
+                { "op": "cylinder", "radius": 0.08, "height": 2, "rotate": [0, 0, 90], "color": [0, 1, 0] },
+                { "op": "box", "size": [2, 1, 1], "at": [0, 0, 0.5], "color": [1, 0, 0] } ] }),
+            resolution,
+        );
+        let cell = part.report.cell_size;
+        let mesh = &part.mesh.positions;
+        // Nothing is just beside the edge.
+        for p in mesh.iter().map(|p| p.map(f64::from)) {
+            let (up, along) = (p[1].abs() - 0.08, p[2].abs());
+            let beside = (up * up + along * along).sqrt() / cell;
+            assert!(
+                p[0].abs() > 0.499 || !(2e-3..0.09).contains(&beside),
+                "{resolution}: {p:?} is {beside} cells off"
+            );
+        }
+    }
+}
