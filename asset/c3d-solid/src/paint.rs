@@ -17,6 +17,10 @@ const BORDER: f64 = 0.01;
 /// cell, go through it.
 const CLOSE: f64 = 0.02;
 const MOST_ROUNDS: usize = 8;
+/// Difference in size up to which areas are reported together, in grid cells.
+const ALIKE: f64 = 0.05;
+/// So many areas of the same size are reported one by one.
+const FEW: usize = 2;
 /// Width of what may only be a strip along an edge where an area ends, in grid cells.
 const STRIP: f64 = 0.06;
 
@@ -60,9 +64,13 @@ impl Area {
 /// What a color covers in the finished part.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColorReport {
-    /// Shape in the part's recipe that has the color.
+    /// Shape in the part's recipe that has the color. Those that cover areas of the same size
+    /// are together, as in `paint[0-3], paint[5]`.
     pub shape: String,
-    /// Separate areas, left out if there is one.
+    /// Size of the box around each of them, if there are several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub each: Option<[f64; 3]>,
+    /// Separate areas of each, left out if there is one.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub pieces: usize,
     /// Lowest corner of the box around them.
@@ -112,6 +120,7 @@ pub(crate) fn apply(
         work.cover(label as u32 + 1);
     }
     let (seen, unseen) = reports(mesh, &paints, &marks);
+    let seen = together(seen, cell * ALIKE);
     let mut looks: Vec<Look> = Vec::new();
     let mut labels = vec![0];
     for paint in paints {
@@ -162,6 +171,7 @@ fn reports(mesh: &Indexed, paints: &[&Paint], marks: &[bool]) -> (Vec<ColorRepor
                 Some((_, inside)) => inside.into(),
                 None => paint.path.clone(),
             },
+            each: None,
             pieces: measured.shells,
             min: measured.min,
             max: measured.max,
@@ -169,6 +179,67 @@ fn reports(mesh: &Indexed, paints: &[&Paint], marks: &[bool]) -> (Vec<ColorRepor
         });
     }
     (seen, unseen)
+}
+
+/// Report marks of the same size as one, such as the many of a scale.
+fn together(reports: Vec<ColorReport>, tolerance: f64) -> Vec<ColorReport> {
+    let size = |r: &ColorReport| Vec3::from(r.max) - Vec3::from(r.min);
+    let mut groups: Vec<Vec<ColorReport>> = Vec::new();
+    for report in reports {
+        let alike = groups.iter_mut().find(|group| {
+            let off = (size(&group[0]) - size(&report)).abs().max_element();
+            group[0].pieces == report.pieces && off < tolerance
+        });
+        match alike {
+            Some(group) => group.push(report),
+            None => groups.push(vec![report]),
+        }
+    }
+    let join = |group: Vec<ColorReport>| {
+        if group.len() <= FEW {
+            return group;
+        }
+        let corners = |corner: fn(&ColorReport) -> [f64; 3], pick: fn(Vec3, Vec3) -> Vec3| {
+            let corners = group.iter().map(|r| Vec3::from(corner(r)));
+            corners.reduce(pick).unwrap_or_default().to_array()
+        };
+        vec![ColorReport {
+            shape: names(group.iter().map(|r| r.shape.as_str())),
+            each: Some(size(&group[0]).to_array()),
+            pieces: group[0].pieces,
+            min: corners(|r| r.min, Vec3::min),
+            max: corners(|r| r.max, Vec3::max),
+            area: group.iter().map(|r| r.area).sum(),
+        }]
+    };
+    groups.into_iter().flat_map(join).collect()
+}
+
+/// List paths, with runs of numbers at the end as in `paint[0-3]`.
+fn names<'a>(paths: impl Iterator<Item = &'a str>) -> String {
+    let split = |path: &'a str| {
+        let (start, number) = path.strip_suffix(']')?.rsplit_once('[')?;
+        Some((start, number.parse::<usize>().ok()?))
+    };
+    let mut runs: Vec<(&str, Option<(usize, usize)>)> = Vec::new();
+    for path in paths {
+        let Some((start, number)) = split(path) else {
+            runs.push((path, None));
+            continue;
+        };
+        match runs.last_mut() {
+            Some((known, Some((_, last)))) if *known == start && *last + 1 == number => {
+                *last = number;
+            }
+            _ => runs.push((start, Some((number, number)))),
+        }
+    }
+    let runs = runs.into_iter().map(|(start, run)| match run {
+        None => start.to_string(),
+        Some((first, last)) if first == last => format!("{start}[{first}]"),
+        Some((first, last)) => format!("{start}[{first}-{last}]"),
+    });
+    runs.collect::<Vec<_>>().join(", ")
 }
 
 struct Work<'a> {

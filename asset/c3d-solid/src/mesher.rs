@@ -283,25 +283,25 @@ impl<'a> Grid<'a> {
                 Nearby::TooThin(place) => lost.push(place),
             }
         }
-        let mut joints = Vec::new();
+        let slim: Vec<_> = thin.iter().map(|(n, ..)| *n).collect();
         for (n, _, place) in self.needed(thin) {
             let index = self.index(n);
             self.moved.insert(index, place);
             self.inside[index] = true;
-            joints.push(n);
         }
-        self.bridge(joints);
+        self.bridge(&slim);
         lost
     }
 
     /// Join inside nodes that are only next to each other across a corner, where something
-    /// thin goes through that corner. Cells would keep them apart.
-    fn bridge(&mut self, mut open: Vec<[usize; 3]>) {
-        // Regular nodes next to those that moved can be apart as well.
-        let mut known: HashSet<usize> = open.iter().map(|n| self.index(*n)).collect();
-        for i in 0..open.len() {
-            for step in around() {
-                let next = self.step(open[i], step);
+    /// thin goes through that corner. Cells would keep them apart. `slim` are the nodes that
+    /// were outside and close to something thin, whether they moved or not.
+    fn bridge(&mut self, slim: &[[usize; 3]]) {
+        let mut known = HashSet::new();
+        let mut open = Vec::new();
+        for n in slim {
+            for step in around().chain([[0; 3]]) {
+                let next = self.step(*n, step);
                 if let Some(m) = next.filter(|m| self.inside[self.index(*m)]) {
                     if known.insert(self.index(m)) {
                         open.push(m);
@@ -591,7 +591,7 @@ impl<'a> Grid<'a> {
         let point = (a + b) * 0.5;
         Crossing {
             point,
-            normal: shape.normal(point, self.cell * 1e-4),
+            normal: shape.side(point, self.cell * 1e-4),
         }
     }
 

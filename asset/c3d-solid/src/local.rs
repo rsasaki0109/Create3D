@@ -66,6 +66,23 @@ impl<'a> Local<'a> {
         crate::shape::normal(|p| self.distance(p), p, step)
     }
 
+    /// The normal at a point of the surface. Right next to an edge it is that of the side
+    /// the point is on, not something in between.
+    pub(crate) fn side(&self, p: Vec3, step: f64) -> Vec3 {
+        let mut sum = 0.0;
+        let distance = |p| {
+            let distance = self.distance(p);
+            sum += distance;
+            distance
+        };
+        let normal = crate::shape::normal(distance, p, step);
+        // Around a flat place the distances cancel out.
+        if sum.abs() < step * 0.05 {
+            return normal;
+        }
+        self.normal(p, step * 0.01)
+    }
+
     /// Leave out what cannot matter within `radius` of `center`, which must be inside the
     /// ball so far. Also returns `Shape::range` at the center.
     pub(crate) fn within(&self, center: Vec3, radius: f64) -> (Local<'a>, (f64, f64)) {

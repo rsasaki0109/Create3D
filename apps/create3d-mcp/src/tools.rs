@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -23,6 +24,7 @@ fn reference() -> (&'static str, Vec<(&'static str, &'static str)>) {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RecipeReference {
     #[serde(default)]
     topics: Vec<String>,
@@ -62,37 +64,36 @@ fn recipe_reference(args: RecipeReference) -> ToolResult {
 }
 
 pub const INSTRUCTIONS: &str = "\
-Create3D models 3D objects from JSON recipes. Work in a loop: call `recipe_reference` once, and \
-again with the topics a model needs, `model_build` a recipe, look at the returned image and measurements, then correct it with \
-`model_set_parameters` or another `model_build` under the same name. `measure` finds gaps, wall thickness, and capacity. `render` shows other \
-angles, or an animation at several times; `mesh_import` brings in existing meshes to modify; `export` writes GLB, USD, or an animated GIF. `project` is a directory path, created on first build.";
+Create3D models 3D objects from JSON recipes. Read `recipe_reference`, once without topics and once \
+with all topics the model needs, `model_build` a recipe, look at the returned image and \
+measurements, then correct it with `model_set_parameters` or another `model_build` under the same \
+name. Several questions fit in one call of `measure` or `render`. `project` is a directory path; the \
+project is created when needed.";
 
 type Content = Vec<Value>;
 type ToolResult = Result<Content, String>;
 
 /// Tool list in the shape `tools/list` returns.
 pub fn definitions() -> Value {
-    let project = json!({ "type": "string", "description": "Project directory" });
+    let project = json!({ "type": "string" });
     let views = json!({
-        "type": "array", "minItems": 1, "maxItems": 9,
-        "items": { "type": "string" },
+        "type": "array", "items": { "type": "string" },
         "description": format!(
-            "Any of {}, or orbit:<azimuth>:<elevation> in degrees (0 looks from +Z, 90 from +X). \
-             Tiled left to right, top to bottom. Default: iso, front, right, top",
+            "Up to 9 of {}, or orbit:<azimuth>:<elevation> in degrees (0 looks from +Z, 90 from \
+             +X), tiled in that order. Default: iso, front, right, top",
             View::NAMES.join(", ")
         )
     });
     let size = json!({
-        "type": "integer", "minimum": 64, "maximum": 2048,
-        "description": "Pixels per view, default 384"
+        "type": "integer", "description": "Pixels per view, 64 to 2048, default 384"
     });
     let views_too = json!({
         "type": "array", "items": { "type": "string" }, "description": "As in render"
     });
+    let size_too = json!({ "type": "integer" });
     let vec3 = |text: &str| {
         json!({
-            "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3,
-            "description": text
+            "type": "array", "items": { "type": "number" }, "description": text
         })
     };
     let tool =
@@ -100,18 +101,15 @@ pub fn definitions() -> Value {
             json!({
                 "name": name,
                 "description": description,
-                "inputSchema": {
-                    "type": "object", "properties": properties, "required": required,
-                    "additionalProperties": false
-                },
+                "inputSchema": { "type": "object", "properties": properties, "required": required },
                 "annotations": { "readOnlyHint": read_only, "openWorldHint": false }
             })
         };
     json!([
         tool(
             "recipe_reference",
-            "Recipe format. Read before modeling: without `topics` the basics and what topics \
-             there are, with `topics` only those.",
+            "The recipe format, to be read before modeling. Without `topics`: the basics, and what \
+             topics there are. With `topics`: only those.",
             true,
             json!({ "topics": { "type": "array", "items": { "type": "string", "enum":
                 reference().1.iter().map(|(name, _)| *name).collect::<Vec<_>>() } } }),
@@ -119,14 +117,13 @@ pub fn definitions() -> Value {
         ),
         tool(
             "model_build",
-            "Build a parametric model from a recipe into a project (created if missing). \
-             Returns measurements, warnings, and a rendered image. Reusing a recipe name \
-             updates that model in place.",
+            "Build a parametric model from a recipe. Returns measurements, warnings, and an image. \
+             A recipe name used before updates that model.",
             false,
             json!({
                 "project": project,
                 "recipe": { "type": "object", "description": "See recipe_reference" },
-                "views": views_too, "size": size
+                "views": views_too, "size": size_too
             }),
             &["project", "recipe"]
         ),
@@ -141,7 +138,7 @@ pub fn definitions() -> Value {
                     "type": "object",
                     "description": "Parameter names to new numbers or \"=expressions\""
                 },
-                "views": views_too, "size": size
+                "views": views_too, "size": size_too
             }),
             &["project", "model", "parameters"]
         ),
@@ -154,21 +151,23 @@ pub fn definitions() -> Value {
         ),
         tool(
             "scene_list",
-            "List models, imported meshes and images, and all entities with ids, parents, and transforms.",
+            "List models, animations, imported meshes and images, and all entities, with transforms \
+             relative to their parents. Those without a name of their own have an `id`.",
             true,
             json!({ "project": project }),
             &["project"]
         ),
         tool(
             "entity_transform",
-            "Place an entity relative to its parent. Omitted fields keep their value.",
+            "Place an entity, such as a whole model, relative to its parent. Omitted fields keep \
+             their value.",
             false,
             json!({
                 "project": project,
-                "entity": { "type": "string", "description": "Entity id" },
-                "translation": vec3("Meters"),
+                "entity": { "type": "string", "description": "Name or id" },
+                "translation": vec3("[x, y, z] in meters"),
                 "rotation": vec3("Degrees about X, then Y, then Z"),
-                "scale": vec3("Factors, non-zero")
+                "scale": vec3("[x, y, z]")
             }),
             &["project", "entity"]
         ),
@@ -176,37 +175,33 @@ pub fn definitions() -> Value {
             "entity_delete",
             "Delete an entity and everything below it. Model recipes are kept.",
             false,
-            json!({ "project": project, "entity": { "type": "string", "description": "Entity id" } }),
+            json!({ "project": project, "entity": { "type": "string", "description": "Name or id" } }),
             &["project", "entity"]
         ),
         tool(
             "render",
-            "Render the scene's meshes from one or more angles. With `animation`, shows it at \
-             several times so you can check the motion.",
+            "Render the scene from one or more angles. With `animation`, shows it at several times.",
             true,
             json!({ "project": project, "views": views, "size": size, "focus": {
-                "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4,
-                "description": "Zoom in on [x, y, z, radius] in meters. Default: the whole scene"
+                "type": "array", "items": { "type": "number" },
+                "description": "Zoom in on [x, y, z, radius] in meters"
             },
-            "animation": { "type": "string", "description": "Animation name; default view is then iso" },
+            "animation": { "type": "string", "description": "Its name; default view is then iso" },
             "times": {
-                "type": "array", "items": { "type": "number" }, "minItems": 1, "maxItems": 16,
+                "type": "array", "items": { "type": "number" },
                 "description": "Seconds. Default: 8 even steps, or 4 with several views. At most 16 images in all"
             },
             "look": { "type": "string", "enum": ["draft", "studio"], "description":
-                "draft (default): instant, outlined, back faces in magenta; best for checking shapes. \
-                 studio: soft shadows, reflections, and bounced light, some seconds per image; for \
-                 judging materials and for final pictures" },
-            "samples": { "type": "integer", "description": "Light paths per pixel in studio, at most. The default, 32, is denoised and enough for most pictures; time grows with it" },
-            "floor": { "type": "boolean", "description":
-                "Stand the scene on a floor that takes its shadow in studio. Default true" } }),
+                "draft (default): instant, outlined, back faces in magenta, for checking shapes. \
+                 studio: real light, some seconds per image, for materials and final pictures" },
+            "samples": { "type": "integer", "description": "Light paths per pixel in studio. The default, 32, is denoised and enough for most pictures" },
+            "floor": { "type": "boolean", "description": "In studio, default true" } }),
             &["project"]
         ),
         tool(
             "animation_set",
-            "Animate joints that did not come from a recipe, such as those of a URDF robot; \
-             scene_list shows them. Replaces an animation of the same name; no tracks deletes it. \
-             Models built from recipes are animated in the recipe instead.",
+            "Animate joints that are not from a recipe, such as those of a URDF robot; scene_list \
+             shows them. Replaces an animation of the same name; no tracks deletes it.",
             false,
             json!({
                 "project": project,
@@ -225,113 +220,110 @@ pub fn definitions() -> Value {
         ),
         tool(
             "check_motion",
-            "Find parts that run into each other when joints move, with depth, place, time, and \
-             joint values, plus a close-up of the worst case. With `animation`, checks all of it; \
-             without, moves each joint alone, with what is pinned or geared to it, and returns \
-             how far it can go. `overlaps_at_rest`: parts that move against each other but \
-             overlap with every joint at 0, right only for a pin drawn into its hole.",
+            "Find parts that run into each other, with depth, place, time, and joint values, and a \
+             close-up of the worst case: during `animation`, or else moving each joint alone, with \
+             what is pinned or geared to it, to return how far it can go. `overlaps_at_rest`: \
+             parts that move against each other but overlap with every joint at 0, right only for \
+             a pin drawn into its hole.",
             true,
             json!({
                 "project": project,
                 "animation": { "type": "string" },
                 "tolerance": { "type": "number", "exclusiveMinimum": 0,
-                    "description": "Ignore contacts up to this many meters deep. Default: 0.5% of the scene's diagonal" },
-                "size": size
+                    "description": "Ignore overlaps up to this many meters. Default: 0.5% of the scene's diagonal" },
+                "size": size_too
             }),
             &["project"]
         ),
         tool(
             "measure",
-            "Measure what is there, instead of computing it: gaps between parts, also over a whole \
-             `animation`, boxes, the thinnest wall, the material along a line, and what a vessel \
-             holds. World coordinates with every joint at 0. Ask for several things at once.",
+            "Measure what is there instead of computing it, several things at once. World \
+             coordinates with every joint at 0.",
             true,
             json!({
                 "project": project,
                 "gaps": { "type": "array", "items": {
-                    "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
-                    "description": "Pairs of part names, each with everything attached to it that does not move against it; `pieces` names the closest ones. Name such a piece to measure it alone. Returns `gap`, or 0 and the depth as `overlap`, and the closest points" },
+                    "type": "array", "items": { "type": "string" } },
+                    "description": "Pairs of parts, each with all that is attached to it and does not move against it. Returns the smallest `gap`, or 0 and the depth as `overlap`, where, and between which `pieces`; name such a piece to measure it alone" },
                 "animation": { "type": "string",
-                    "description": "For `gaps`: the smallest at any time, and when, and `largest_gap`. For `boxes`: with `time`" },
+                    "description": "For `gaps`: the smallest at any time, when, and `largest_gap`. For `boxes` with `time`" },
                 "boxes": { "type": "array", "items": {
-                    "type": "object", "additionalProperties": false,
+                    "type": "object",
                     "properties": {
                         "parts": { "type": "array", "items": { "type": "string" },
                             "description": "Default: the whole scene" },
-                        "time": { "type": "number", "description": "Seconds in `animation`. Default: every joint at 0" } } },
-                    "description": "Outer size, with everything attached to the parts" },
+                        "time": { "type": "number", "description": "Seconds in `animation`" } } },
+                    "description": "Outer sizes, with everything attached to the parts" },
                 "thickness": { "type": "array", "items": {
-                    "type": "object", "required": ["part"], "additionalProperties": false,
+                    "type": "object", "required": ["part"],
                     "properties": { "part": { "type": "string" },
-                        "within": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4,
-                            "description": "[x, y, z, radius]: only look at surface in this ball" } } },
-                    "description": "Thinnest wall, measured straight through from one side to the other. Corners do not count" },
+                        "within": { "type": "array", "items": { "type": "number" },
+                            "description": "Only surface in the ball [x, y, z, radius]" } } },
+                    "description": "Thinnest wall, straight through from side to side. Corners do not count" },
                 "lines": { "type": "array", "items": {
-                    "type": "object", "required": ["from", "to"], "additionalProperties": false,
-                    "properties": { "from": vec3("Start"), "to": vec3("End") } },
-                    "description": "Lists each part met, with the distances from the start where it is entered and left" },
+                    "type": "object", "required": ["from", "to"],
+                    "properties": { "from": vec3("[x, y, z]"), "to": vec3("[x, y, z]") } },
+                    "description": "Each part met, with the distances from the start where it is entered and left" },
                 "capacity": { "type": "array", "items": {
-                    "type": "object", "required": ["parts"], "additionalProperties": false,
-                    "properties": { "parts": { "type": "array", "items": { "type": "string" }, "minItems": 1,
-                            "description": "Parts that hold the water, such as a pot without its lid" },
+                    "type": "object", "required": ["parts"],
+                    "properties": { "parts": { "type": "array", "items": { "type": "string" },
+                            "description": "What holds the water, such as a pot without its lid" },
                         "level": { "type": "number", "description": "Fill only up to this height" } } },
-                    "description": "Fills with water from above, spouts included" }
+                    "description": "How much water a vessel holds" }
             }),
             &["project"]
         ),
         tool(
             "mesh_import",
-            "Make an existing mesh usable in recipes as {\"op\": \"mesh\", \"name\": ...}, so it can \
-             be cut, joined, and hollowed. Give either `path` (.glb, .gltf, .stl, .dae) or \
-             `entity` (with everything below it, in world coordinates). Returns its size; \
-             the scene is unchanged. Creates the project if missing.",
+            "Make a mesh usable in recipes as {\"op\": \"mesh\", \"name\": ...}, to cut, join, or \
+             hollow it. Give either `path` (.glb, .gltf, .stl, .dae) or `entity` (with everything \
+             below it, in world coordinates). The scene is unchanged.",
             false,
             json!({
                 "project": project,
-                "name": { "type": "string", "description": "Name for recipes; replaces an earlier import" },
+                "name": { "type": "string", "description": "Name for recipes" },
                 "path": { "type": "string" },
-                "entity": { "type": "string", "description": "Entity id" }
+                "entity": { "type": "string", "description": "Name or id" }
             }),
             &["project", "name"]
         ),
         tool(
             "image_import",
-            "Make a PNG or JPEG usable in recipes as {\"texture\": {\"image\": name}}. Creates the \
-             project if missing.",
+            "Make a PNG or JPEG usable in recipes as {\"texture\": {\"image\": name}}.",
             false,
             json!({
                 "project": project,
-                "name": { "type": "string", "description": "Name for recipes; replaces an earlier import" },
+                "name": { "type": "string", "description": "Name for recipes" },
                 "path": { "type": "string" }
             }),
             &["project", "name", "path"]
         ),
         tool(
             "import_gltf",
-            "Place a .glb or .gltf file in the scene as is, with materials and animations, also to \
-             check an export: render, measure, and check_motion work on it. To modify the \
-             geometry use mesh_import. Creates the project if missing.",
+            "Add a .glb or .gltf file to the scene as is, with materials and animations. To check an \
+             export, use a new project each time; render, measure, and check_motion work there. To \
+             modify the geometry use mesh_import.",
             false,
             json!({ "project": project, "path": { "type": "string" } }),
             &["project", "path"]
         ),
         tool(
             "import_urdf",
-            "Place a URDF robot in the scene with its joints. Creates the project if missing.",
+            "Add a URDF robot to the scene with its joints.",
             false,
             json!({ "project": project, "path": { "type": "string" } }),
             &["project", "path"]
         ),
         tool(
             "export",
-            "Write the scene to a file by extension, replacing it if it exists: .glb with all \
-             animations, .usda with one, or .gif showing one loop of an animation.",
+            "Write the scene to `path`, replacing it: .glb with all animations, .usda with one, or \
+             .gif showing one loop.",
             false,
             json!({
                 "project": project, "path": { "type": "string" },
-                "animation": { "type": "string", "description": "For .usda and .gif; default: the first" },
-                "view": { "type": "string", "description": "For .gif: a view as in render, default iso" },
-                "separate": { "type": "boolean", "description": "For .glb and .usda. The node of a part contains the parts it carries; with true, those with a joint are beside it, all on an empty node that moves" }
+                "animation": { "type": "string", "description": "For .usda and .gif, default: the first" },
+                "view": { "type": "string", "description": "For .gif, as in render" },
+                "separate": { "type": "boolean", "description": "For .glb and .usda. Normally the node of a part contains the parts it carries. With true, those with a joint are beside it, both on an empty node that moves" }
             }),
             &["project", "path"]
         )
@@ -518,22 +510,39 @@ fn build(project: &mut Project, recipe: &Recipe, camera: &Camera) -> ToolResult 
 
 fn summary(report: &ModelBuildReport) -> Result<String, String> {
     let mut value = serde_json::to_value(report).map_err(|err| err.to_string())?;
+    // Entities go by their names, and what is as it should be needs no words.
+    value.as_object_mut().map(|report| report.remove("root"));
+    for part in value["parts"].as_array_mut().into_iter().flatten() {
+        let Some(part) = part.as_object_mut() else {
+            continue;
+        };
+        part.remove("entity_id");
+        part.retain(|name, value| name != "bad_edges" || value != 0);
+    }
     round(&mut value);
     Ok(value.to_string())
 }
 
-/// Six significant digits are plenty for a reader and save tokens.
+/// Five significant digits are plenty for a reader and save tokens. In a list, as of
+/// coordinates, less than a tenth of a micrometer is noise.
 fn round(value: &mut Value) {
     match value {
         Value::Number(number) if number.is_f64() => {
             if let Some(short) = number
                 .as_f64()
-                .and_then(|n| format!("{n:.5e}").parse::<f64>().ok())
+                .and_then(|n| format!("{n:.4e}").parse::<f64>().ok())
             {
                 *value = json!(short);
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(round),
+        Value::Array(items) => {
+            for item in items {
+                round(item);
+                if item.as_f64().is_some_and(|n| n.abs() < 1e-7) {
+                    *item = json!(0);
+                }
+            }
+        }
         Value::Object(map) => map.values_mut().for_each(round),
         _ => {}
     }
@@ -593,21 +602,47 @@ struct ProjectArgs {
 
 fn scene_list(args: ProjectArgs) -> ToolResult {
     let project = open(&args.project)?;
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    for name in project.scene().entities().filter_map(|e| e.name.as_ref()) {
+        *names.entry(&name.value).or_default() += 1;
+    }
+    // Only a name that nothing else has tells an entity.
+    let name_of = |id: EntityId| {
+        let name = &project.scene().get(id)?.name.as_ref()?.value;
+        (names.get(name.as_str()) == Some(&1)).then(|| name.clone())
+    };
     let entities: Vec<_> = project
         .scene()
         .entities()
         .map(|entity| {
             let t = entity.transform;
-            json!({
-                "id": entity.id.to_string(),
-                "name": entity.name.as_ref().map(|n| n.value.clone()),
-                "parent": entity.parent.map(|id| id.to_string()),
-                "has_mesh": entity.mesh_ref.is_some(),
-                "joint": entity.robot_joint.as_ref().map(describe_joint),
-                "translation": t.translation.to_array(),
-                "rotation": degrees(t.rotation),
-                "scale": t.scale.to_array(),
-            })
+            let mut about = Map::new();
+            if let Some(name) = &entity.name {
+                about.insert("name".into(), json!(name.value));
+            }
+            if name_of(entity.id) != entity.name.as_ref().map(|n| n.value.clone()) {
+                about.insert("id".into(), json!(entity.id.to_string()));
+            }
+            if let Some(parent) = entity.parent {
+                let name = name_of(parent).unwrap_or_else(|| parent.to_string());
+                about.insert("parent".into(), json!(name));
+            }
+            if entity.mesh_ref.is_none() {
+                about.insert("has_mesh".into(), json!(false));
+            }
+            if let Some(joint) = &entity.robot_joint {
+                about.insert("joint".into(), describe_joint(joint));
+            }
+            if t.translation != Vec3::ZERO {
+                about.insert("translation".into(), json!(t.translation.to_array()));
+            }
+            if !t.rotation.is_near_identity() {
+                about.insert("rotation".into(), json!(degrees(t.rotation)));
+            }
+            if t.scale != Vec3::ONE {
+                about.insert("scale".into(), json!(t.scale.to_array()));
+            }
+            Value::Object(about)
         })
         .collect();
     let models = project.model_names().map_err(|err| err.to_string())?;
@@ -648,13 +683,9 @@ fn degrees(rotation: Quat) -> [f32; 3] {
     [x.to_degrees(), y.to_degrees(), z.to_degrees()]
 }
 
-fn entity(project: &Project, id: &str) -> Result<EntityId, String> {
-    let id = EntityId::parse(id).map_err(|err| err.to_string())?;
-    if project.scene().contains(id) {
-        Ok(id)
-    } else {
-        Err(format!("no entity {id}; call scene_list for current ids"))
-    }
+fn entity(project: &Project, name: &str) -> Result<EntityId, String> {
+    let found = project.link_entity(name);
+    found.map_err(|err| format!("{err}; scene_list shows them"))
 }
 
 #[derive(Deserialize)]

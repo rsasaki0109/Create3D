@@ -158,16 +158,14 @@ fn model_measure_adjust_export() {
         )
         .expect("set");
     assert_eq!(body(&changed)["parts"][0]["size"][0], 0.2);
-    assert_eq!(body(&changed)["root"], body(&built)["root"]);
     let saved = client
         .call("model_get", json!({ "project": project, "model": "plate" }))
         .expect("get");
     assert_eq!(body(&saved)["parameters"]["width"], 0.2);
 
-    let root = body(&built)["root"].clone();
     client
         .call("entity_transform", json!({
-            "project": project, "entity": root, "translation": [0, 1, 0], "rotation": [10, 20, 30]
+            "project": project, "entity": "plate", "translation": [0, 1, 0], "rotation": [10, 20, 30]
         }))
         .expect("transform");
     let scene = body(
@@ -179,9 +177,9 @@ fn model_measure_adjust_export() {
         .as_array()
         .expect("entities")
         .iter()
-        .find(|e| e["id"] == root)
+        .find(|e| e["name"] == "plate" && e.get("parent").is_none())
         .expect("root");
-    assert_eq!(entity["translation"], json!([0.0, 1.0, 0.0]));
+    assert_eq!(entity["translation"], json!([0, 1.0, 0]));
     for (axis, expected) in [10.0, 20.0, 30.0].into_iter().enumerate() {
         let angle = entity["rotation"][axis].as_f64().expect("angle");
         assert!((angle - expected).abs() < 1e-3);
@@ -191,7 +189,7 @@ fn model_measure_adjust_export() {
     client
         .call(
             "mesh_import",
-            json!({ "project": project, "name": "placed", "entity": root }),
+            json!({ "project": project, "name": "placed", "entity": "plate" }),
         )
         .expect("mesh import");
     let cut = client
@@ -310,11 +308,10 @@ fn recipe_and_urdf_animations_render_and_export() {
     assert_ne!(image(&rest), image(&turned));
     let message = client.call("render", shoot(json!([2]))).expect_err("late");
     assert!(message.contains("lasts 1 s"), "{message}");
-    let blade = body(&built)["parts"][0]["entity_id"].clone();
     let message = client
         .call(
             "entity_transform",
-            json!({ "project": project, "entity": blade, "translation": [0, 1, 0] }),
+            json!({ "project": project, "entity": "blade", "translation": [0, 1, 0] }),
         )
         .expect_err("jointed");
     assert!(message.contains("fan/blade"), "{message}");
