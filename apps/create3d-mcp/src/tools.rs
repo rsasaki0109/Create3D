@@ -66,8 +66,8 @@ fn recipe_reference(args: RecipeReference) -> ToolResult {
 pub const INSTRUCTIONS: &str = "\
 Create3D models 3D objects from JSON recipes. Read `recipe_reference`, once without topics and once \
 with all topics the model needs, `model_build` a recipe, look at the returned image and \
-measurements, then correct it with `model_set_parameters` or another `model_build` under the same \
-name. Several questions fit in one call of `measure` or `render`. `project` is a directory path; the \
+measurements, then correct it with `model_set_parameters` or by building it again under the same \
+name. Ask `measure` and `render` several things in one call. `project` is a directory path; the \
 project is created when needed.";
 
 type Content = Vec<Value>;
@@ -96,6 +96,8 @@ pub fn definitions() -> Value {
             "type": "array", "items": { "type": "number" }, "description": text
         })
     };
+    let objects =
+        |text: &str| json!({ "type": "array", "items": { "type": "object" }, "description": text });
     let tool =
         |name: &str, description: &str, read_only: bool, properties: Value, required: &[&str]| {
             json!({
@@ -108,8 +110,8 @@ pub fn definitions() -> Value {
     json!([
         tool(
             "recipe_reference",
-            "The recipe format, to be read before modeling. Without `topics`: the basics, and what \
-             topics there are. With `topics`: only those.",
+            "The recipe format. Without `topics`: the basics, and what topics there are. With \
+             `topics`: only those.",
             true,
             json!({ "topics": { "type": "array", "items": { "type": "string", "enum":
                 reference().1.iter().map(|(name, _)| *name).collect::<Vec<_>>() } } }),
@@ -152,7 +154,7 @@ pub fn definitions() -> Value {
         tool(
             "scene_list",
             "List models, animations, imported meshes and images, and all entities, with transforms \
-             relative to their parents. Those without a name of their own have an `id`.",
+             relative to their parents.",
             true,
             json!({ "project": project }),
             &["project"]
@@ -165,8 +167,8 @@ pub fn definitions() -> Value {
             json!({
                 "project": project,
                 "entity": { "type": "string", "description": "Name or id" },
-                "translation": vec3("[x, y, z] in meters"),
-                "rotation": vec3("Degrees about X, then Y, then Z"),
+                "translation": vec3("[x, y, z]"),
+                "rotation": vec3("As in recipes"),
                 "scale": vec3("[x, y, z]")
             }),
             &["project", "entity"]
@@ -184,17 +186,17 @@ pub fn definitions() -> Value {
             true,
             json!({ "project": project, "views": views, "size": size, "focus": {
                 "type": "array", "items": { "type": "number" },
-                "description": "Zoom in on [x, y, z, radius] in meters"
+                "description": "Zoom in on [x, y, z, radius]"
             },
-            "animation": { "type": "string", "description": "Its name; default view is then iso" },
+            "animation": { "type": "string", "description": "Default view is then iso" },
             "times": {
                 "type": "array", "items": { "type": "number" },
                 "description": "Seconds. Default: 8 even steps, or 4 with several views. At most 16 images in all"
             },
             "look": { "type": "string", "enum": ["draft", "studio"], "description":
-                "draft (default): instant, outlined, back faces in magenta, for checking shapes. \
-                 studio: real light, some seconds per image, for materials and final pictures" },
-            "samples": { "type": "integer", "description": "Light paths per pixel in studio. The default, 32, is denoised and enough for most pictures" },
+                "draft (default): instant, for checking shapes, back faces in magenta. studio: real \
+                 light, some seconds per image, for materials and final pictures" },
+            "samples": { "type": "integer", "description": "Light paths per pixel in studio. The default, 32, is denoised and mostly enough" },
             "floor": { "type": "boolean", "description": "In studio, default true" } }),
             &["project"]
         ),
@@ -208,30 +210,28 @@ pub fn definitions() -> Value {
                 "name": { "type": "string" },
                 "duration": { "type": "number", "description": "Seconds" },
                 "tracks": { "type": "array", "items": { "type": "object" }, "description":
-                    "[{\"joint\": name or entity id, \"keys\": [[seconds, degrees or meters], ...], \
-                     \"ease\": \"smooth\"|\"linear\"|\"step\"}], or \"wave\" instead of \"keys\", see \
-                     recipe_reference. Or move a point and have the joints solved: \
-                     [{\"link\": entity name or id, \"reach\": {\"point\": [x,y,z] in the link's own \
-                     coordinates, \"keys\": [[seconds, [x,y,z] in the world], ...], \"aim\": {\"axis\": \
-                     direction in the link, \"toward\": direction in the world}}}]. Or carry something: \
-                     [{\"link\": entity, \"held\": [{\"by\": entity, \"from\": seconds, \"to\": seconds}]}]" }
+                    "[{\"joint\": name or id, \"keys\": [[seconds, value], ...], \"ease\": \"linear\"}], \
+                     or \"wave\" as in recipes. Or for a point of a link: [{\"link\": name or id, \
+                     \"reach\": {\"point\": [x,y,z] in the link's own coordinates, \"keys\": [[seconds, \
+                     [x,y,z] in the world], ...], \"aim\": {\"axis\": direction in the link, \"toward\": \
+                     direction in the world}}}]. Or to carry it: [{\"link\": name or id, \"held\": \
+                     [{\"by\": name or id, \"from\": seconds, \"to\": seconds}]}]" }
             }),
             &["project", "name", "duration", "tracks"]
         ),
         tool(
             "check_motion",
-            "Find parts that run into each other, with depth, place, time, and joint values, and a \
+            "Find parts that run into each other, with depth, place, time, joint values, and a \
              close-up of the worst case: during `animation`, or else moving each joint alone, with \
-             what is pinned or geared to it, to return how far it can go and exactly where it first \
-             touches what (`touches`). `overlaps_at_rest`: \
-             parts that move against each other but overlap with every joint at 0, right only for \
-             a pin drawn into its hole.",
+             what is pinned or geared to it, to tell how far it can go and where exactly it first \
+             touches what (`touches`). `overlaps_at_rest` are right only for a pin drawn into its \
+             hole.",
             true,
             json!({
                 "project": project,
                 "animation": { "type": "string" },
                 "tolerance": { "type": "number", "exclusiveMinimum": 0,
-                    "description": "Ignore overlaps up to this many meters. Default: 0.5% of the scene's diagonal" },
+                    "description": "Ignore overlaps up to this. Default: 0.5% of the scene's diagonal" },
                 "size": size_too
             }),
             &["project"]
@@ -247,49 +247,29 @@ pub fn definitions() -> Value {
                     "type": "array", "items": { "type": "string" } },
                     "description": "Pairs of parts, each with all that is attached to it and does not move against it. Returns the smallest `gap`, or 0 and the depth as `overlap`, where, and between which `pieces`; name such a piece to measure it alone" },
                 "animation": { "type": "string",
-                    "description": "For `gaps`: the smallest at any time, when, and `largest_gap`. For `boxes` with `time`" },
-                "boxes": { "type": "array", "items": {
-                    "type": "object",
-                    "properties": {
-                        "parts": { "type": "array", "items": { "type": "string" },
-                            "description": "Default: the whole scene" },
-                        "time": { "type": "number", "description": "Seconds in `animation`" } } },
-                    "description": "Outer sizes, with everything attached to the parts" },
-                "thickness": { "type": "array", "items": {
-                    "type": "object", "required": ["part"],
-                    "properties": { "part": { "type": "string" },
-                        "within": { "type": "array", "items": { "type": "number" },
-                            "description": "Only surface in the ball [x, y, z, radius]" } } },
-                    "description": "Thinnest wall, straight through from side to side. Corners do not count" },
-                "lines": { "type": "array", "items": {
-                    "type": "object", "required": ["from", "to"],
-                    "properties": { "from": vec3("[x, y, z]"), "to": vec3("[x, y, z]") } },
-                    "description": "Each part met, with the distances from the start where it is entered and left, and the `colors` there" },
-                "paths": { "type": "array", "items": {
-                    "type": "object", "required": ["part", "point"],
-                    "properties": { "part": { "type": "string" },
-                        "point": vec3("[x, y, z] with every joint at 0"),
-                        "times": { "type": "array", "items": { "type": "number" },
-                            "description": "Seconds. Default: 9 from start to end" } } },
-                    "description": "Where a point of a part is during `animation`, and how the part has `turned`: [x, y, z] of the axis times degrees" },
-                "capacity": { "type": "array", "items": {
-                    "type": "object", "required": ["parts"],
-                    "properties": { "parts": { "type": "array", "items": { "type": "string" },
-                            "description": "What holds the water, such as a pot without its lid" },
-                        "level": { "type": "number", "description": "Fill only up to this height" } } },
-                    "description": "How much water a vessel holds" }
+                    "description": "For `gaps` (smallest at any time, when, and `largest_gap`), `boxes` with `time`, and `paths`" },
+                "boxes": objects("{\"parts\": [names], \"time\": seconds}, both optional: outer \
+                    size of the parts with everything attached to them, or of the whole scene"),
+                "thickness": objects("{\"part\": name, \"within\": [x, y, z, radius]}, the latter \
+                    optional: thinnest wall, straight through from side to side, not at corners"),
+                "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z]}: each part met, with the \
+                    distances from the start where it is entered and left, and the `colors` there"),
+                "paths": objects("{\"part\": name, \"point\": [x, y, z] with every joint at 0, \
+                    \"times\": [seconds]}, the latter optional: where the point is during `animation`, \
+                    and how the part has `turned`, as axis times degrees"),
+                "capacity": objects("{\"parts\": [names], \"level\": height}, the latter optional: \
+                    how much water the parts hold, such as a pot without its lid, filled up to there")
             }),
             &["project"]
         ),
         tool(
             "mesh_import",
-            "Make a mesh usable in recipes as {\"op\": \"mesh\", \"name\": ...}, to cut, join, or \
-             hollow it. Give either `path` (.glb, .gltf, .stl, .dae) or `entity` (with everything \
+            "Make a mesh usable in recipes as {\"op\": \"mesh\", \"name\": ...}. Give either `path` (.glb, .gltf, .stl, .dae) or `entity` (with everything \
              below it, in world coordinates). The scene is unchanged.",
             false,
             json!({
                 "project": project,
-                "name": { "type": "string", "description": "Name for recipes" },
+                "name": { "type": "string" },
                 "path": { "type": "string" },
                 "entity": { "type": "string", "description": "Name or id" }
             }),
@@ -301,7 +281,7 @@ pub fn definitions() -> Value {
             false,
             json!({
                 "project": project,
-                "name": { "type": "string", "description": "Name for recipes" },
+                "name": { "type": "string" },
                 "path": { "type": "string" }
             }),
             &["project", "name", "path"]
@@ -309,8 +289,7 @@ pub fn definitions() -> Value {
         tool(
             "import_gltf",
             "Add a .glb or .gltf file to the scene as is, with materials and animations. To check an \
-             export, use a new project each time; render, measure (also colors and paths), and \
-             check_motion work there. To \
+             export, use a new project each time; render, measure, and check_motion work there. To \
              modify the geometry use mesh_import.",
             false,
             json!({ "project": project, "path": { "type": "string" } }),
@@ -332,7 +311,7 @@ pub fn definitions() -> Value {
                 "project": project, "path": { "type": "string" },
                 "animation": { "type": "string", "description": "For .usda and .gif, default: the first" },
                 "view": { "type": "string", "description": "For .gif, as in render" },
-                "separate": { "type": "boolean", "description": "For .glb and .usda. By default, parts with a joint are beside the part that carries them, both on an empty node `<name>_frame` that moves. With false, they are inside its node" }
+                "separate": { "type": "boolean", "description": "For .glb and .usda, default true: parts with a joint are beside the part that carries them, both on an empty node `<name>_frame` that moves. With false, they are inside its node" }
             }),
             &["project", "path"]
         )
