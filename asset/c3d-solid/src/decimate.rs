@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 use c3d_core::math::{DMat3, DVec3, DVec4};
+use c3d_core::parallel::parallel_map;
 
 use crate::{Indexed, Vec3};
 
@@ -40,6 +41,10 @@ impl Quadric {
         (square + 2.0 * (cross + linear)).max(0.0)
     }
 }
+
+/// Triangles to work on at once. Fewer of them fit into the processor's cache, but have more
+/// borders between them.
+const BLOCK: usize = 6_000;
 
 /// How far the normals between the vertices may be from those of the surface, about in radians.
 const TILT: f64 = 0.2;
@@ -149,6 +154,32 @@ impl Linear {
 }
 
 impl Fans {
+    /// Fill with those of some vertices of others, in this order.
+    fn take<'a>(&mut self, vertices: impl Iterator<Item = (&'a Fans, u32)> + Clone) {
+        let bent = |all: &mut Vec<Linear>, from: &Fans, fan: Fan| {
+            let Some(bent) = from.bent.get(fan.bent as usize) else {
+                return NONE;
+            };
+            all.push(*bent);
+            all.len() as u32 - 1
+        };
+        let known = vertices.filter(|(from, _)| !from.all.is_empty());
+        for (from, v) in known.clone() {
+            let fan = from.all[v as usize];
+            let bent = bent(&mut self.bent, from, fan);
+            let next = NONE;
+            self.all.push(Fan { bent, next, ..fan });
+        }
+        for (i, (from, v)) in known.enumerate() {
+            for fan in from.of(v).skip(1).map(|fan| from.all[fan as usize]) {
+                let bent = bent(&mut self.bent, from, fan);
+                let next = self.all[i].next;
+                self.all[i].next = self.all.len() as u32;
+                self.all.push(Fan { bent, next, ..fan });
+            }
+        }
+    }
+
     fn of(&self, vertex: u32) -> impl Iterator<Item = u32> + '_ {
         let known = |i: u32| (i != NONE).then_some(i);
         std::iter::successors(Some(vertex), move |i| known(self.all[*i as usize].next))
@@ -276,8 +307,11 @@ impl Queue {
     }
 }
 
+#[derive(Default)]
 struct Work {
     positions: Vec<Vec3>,
+    /// Numbers of the vertices in the mesh.
+    origins: Vec<u32>,
     labels: Vec<u32>,
     triangles: Vec<Option<[u32; 3]>>,
     faces: Vec<Vec<u32>>,
@@ -297,6 +331,7 @@ pub fn decimate(mesh: Indexed, shares: &[f64], tolerance: f64, normals: &[[Vec3;
     let count = mesh.positions.len();
     let mut work = Work {
         positions: mesh.positions.iter().map(|p| *p - center).collect(),
+        origins: (0..count as u32).collect(),
         labels: mesh.labels.clone(),
         triangles: mesh.triangles.iter().copied().map(Some).collect(),
         faces: vec![Vec::new(); count],
@@ -320,50 +355,34 @@ pub fn decimate(mesh: Indexed, shares: &[f64], tolerance: f64, normals: &[[Vec3;
     work.keep_normals(&mesh, shares, normals);
 
     let limit = tolerance * tolerance;
-    let mut queue = Queue::default();
-    for v in 0..count as u32 {
-        work.queue(v, limit, &mut queue);
+    let blocks = work.blocks();
+    if blocks.len() > 1 {
+        // Everything but the borders between blocks is done at once.
+        let parts = parallel_map(&blocks, |faces| {
+            let mut part = work.part(faces);
+            let free = |v: usize| part.faces[v].len() == work.faces[part.origins[v] as usize].len();
+            let free: Vec<bool> = (0..part.positions.len()).map(free).collect();
+            part.reduce(limit, &free);
+            (part, free)
+        });
+        work = work.join(&parts);
     }
-    let (mut near, mut nearer) = (Vec::new(), Vec::new());
-    while let Some(mut next) = queue.pop(|next| work.is_current(next)) {
-        if !next.complete && work.is_current(&next) {
-            let tilt = work.tilt(next.from, next.to) / (TILT * TILT);
-            if tilt > MINOR {
-                next.cost += tilt * limit;
-                next.complete = true;
-                if tilt <= 1.0 || work.is_thin(next.from, next.to) {
-                    queue.push(next);
-                }
-                continue;
-            }
-        }
-        if !work.is_current(&next)
-            || work.faces[next.from as usize].is_empty()
-            || work.faces[next.to as usize].is_empty()
-            || !work.allowed(next.from, next.to, &mut near, &mut nearer)
-        {
-            continue;
-        }
-        work.collapse(next.from, next.to);
-        work.neighbors(next.to, &mut near);
-        for v in near.iter().copied() {
-            work.queue_pair(v, next.to, limit, &mut queue);
-            work.queue_pair(next.to, v, limit, &mut queue);
-        }
-    }
+    let free = vec![true; work.positions.len()];
+    work.reduce(limit, &free);
 
-    let mut remap = vec![u32::MAX; count];
+    let mut remap = vec![u32::MAX; work.positions.len()];
     let mut out = Indexed::default();
-    for (i, t) in work.triangles.into_iter().enumerate() {
+    for (i, t) in work.triangles.iter().enumerate() {
         let Some(t) = t else {
             continue;
         };
-        out.labels.extend(mesh.labels.get(i));
+        out.labels.extend(work.labels.get(i));
         out.triangles.push(t.map(|v| {
             let slot = &mut remap[v as usize];
             if *slot == u32::MAX {
                 *slot = out.positions.len() as u32;
-                out.positions.push(mesh.positions[v as usize]);
+                out.positions
+                    .push(mesh.positions[work.origins[v as usize] as usize]);
             }
             *slot
         }));
@@ -372,6 +391,143 @@ pub fn decimate(mesh: Indexed, shares: &[f64], tolerance: f64, normals: &[[Vec3;
 }
 
 impl Work {
+    /// Triangles in groups of about the same number that are close to each other.
+    fn blocks(&self) -> Vec<Vec<u32>> {
+        let middle = |f: u32| {
+            let t = self.triangles[f as usize].expect("live face");
+            t.iter().map(|v| self.positions[*v as usize]).sum::<Vec3>()
+        };
+        let all: Vec<(Vec3, u32)> = (0..self.triangles.len() as u32)
+            .map(|f| (middle(f), f))
+            .collect();
+        let (mut open, mut done) = (vec![all], Vec::new());
+        while let Some(mut group) = open.pop() {
+            if group.len() <= BLOCK {
+                let mut faces: Vec<u32> = group.into_iter().map(|(_, f)| f).collect();
+                faces.sort_unstable();
+                done.push(faces);
+                continue;
+            }
+            let ends = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+            let (low, high) = (group.iter()).fold(ends, |(a, b), (p, _)| (a.min(*p), b.max(*p)));
+            let size = high - low;
+            let axis = (0..3).fold(0, |a, b| if size[b] > size[a] { b } else { a });
+            let half = group.len() / 2;
+            group.select_nth_unstable_by(half, |a, b| {
+                a.0[axis].total_cmp(&b.0[axis]).then(a.1.cmp(&b.1))
+            });
+            open.push(group.split_off(half));
+            open.push(group);
+        }
+        done
+    }
+
+    /// Take over a vertex of another one, without its triangles and fans.
+    fn add_vertex(&mut self, from: &Self, v: u32, origin: u32) -> u32 {
+        self.positions.push(from.positions[v as usize]);
+        self.origins.push(origin);
+        self.quadrics.push(from.quadrics[v as usize]);
+        self.faces.push(Vec::new());
+        self.stamps.push(0);
+        self.positions.len() as u32 - 1
+    }
+
+    fn add_triangle(&mut self, t: [u32; 3], label: Option<&u32>) {
+        for v in t {
+            self.faces[v as usize].push(self.triangles.len() as u32);
+        }
+        self.triangles.push(Some(t));
+        self.labels.extend(label);
+    }
+
+    /// Only some of the triangles, with `origins` being the numbers of the vertices here.
+    fn part(&self, faces: &[u32]) -> Self {
+        let mut part = Self::default();
+        let corners = |f: &u32| self.triangles[*f as usize].expect("live face");
+        let mut used: Vec<u32> = faces.iter().flat_map(corners).collect();
+        used.sort_unstable();
+        used.dedup();
+        for v in &used {
+            part.add_vertex(self, *v, *v);
+        }
+        for f in faces {
+            let at = |v: u32| used.binary_search(&v).unwrap_or(0) as u32;
+            part.add_triangle(corners(f).map(at), self.labels.get(*f as usize));
+        }
+        part.fans.take(used.iter().map(|v| (&self.fans, *v)));
+        part
+    }
+
+    /// What is left of all parts. Vertices that are not free are as they were.
+    fn join(&self, parts: &[(Self, Vec<bool>)]) -> Self {
+        let mut all = Self::default();
+        let mut fans = Vec::new();
+        let mut shared = vec![u32::MAX; self.positions.len()];
+        for (part, free) in parts {
+            let mut own = vec![u32::MAX; free.len()];
+            for (i, t) in part.triangles.iter().enumerate() {
+                let Some(t) = t else {
+                    continue;
+                };
+                let t = t.map(|v| {
+                    let origin = part.origins[v as usize];
+                    let (slot, from, at) = if free[v as usize] {
+                        (&mut own[v as usize], part, v)
+                    } else {
+                        (&mut shared[origin as usize], self, origin)
+                    };
+                    if *slot == u32::MAX {
+                        *slot = all.add_vertex(from, at, self.origins[origin as usize]);
+                        fans.push((&from.fans, at));
+                    }
+                    *slot
+                });
+                all.add_triangle(t, part.labels.get(i));
+            }
+        }
+        all.fans.take(fans.into_iter());
+        all
+    }
+
+    /// Remove vertices that are free onto others that are.
+    fn reduce(&mut self, limit: f64, free: &[bool]) {
+        let mut queue = Queue::default();
+        let mut around = Vec::new();
+        for v in (0..free.len() as u32).filter(|v| free[*v as usize]) {
+            self.neighbors(v, &mut around);
+            for n in around.iter().filter(|n| free[**n as usize]) {
+                self.queue_pair(v, *n, limit, &mut queue);
+            }
+        }
+        let (mut near, mut nearer) = (Vec::new(), Vec::new());
+        while let Some(mut next) = queue.pop(|next| self.is_current(next)) {
+            if !next.complete && self.is_current(&next) {
+                let tilt = self.tilt(next.from, next.to) / (TILT * TILT);
+                if tilt > MINOR {
+                    next.cost += tilt * limit;
+                    next.complete = true;
+                    if tilt <= 1.0 || self.is_thin(next.from, next.to) {
+                        queue.push(next);
+                    }
+                    continue;
+                }
+            }
+            if !self.is_current(&next)
+                || self.faces[next.from as usize].is_empty()
+                || self.faces[next.to as usize].is_empty()
+                || !self.allowed(next.from, next.to, &mut near, &mut nearer)
+            {
+                continue;
+            }
+            self.collapse(next.from, next.to);
+            self.neighbors(next.to, &mut near);
+            for v in near.iter().copied().filter(|v| free[*v as usize]) {
+                self.queue_pair(v, next.to, limit, &mut queue);
+                self.queue_pair(next.to, v, limit, &mut queue);
+            }
+        }
+    }
+
     /// Whether nothing has changed at its ends since it was queued.
     fn is_current(&self, collapse: &Collapse) -> bool {
         let stamp = |v: u32| self.stamps[v as usize];
@@ -387,14 +543,6 @@ impl Work {
         }
         out.sort_unstable();
         out.dedup();
-    }
-
-    fn queue(&self, v: u32, limit: f64, queue: &mut Queue) {
-        let mut around = Vec::new();
-        self.neighbors(v, &mut around);
-        for n in around {
-            self.queue_pair(v, n, limit, queue);
-        }
     }
 
     fn queue_pair(&self, from: u32, to: u32, limit: f64, queue: &mut Queue) {
