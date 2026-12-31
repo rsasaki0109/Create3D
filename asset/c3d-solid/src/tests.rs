@@ -320,7 +320,7 @@ fn sample_recipe_builds() {
     for part in build_recipe(&recipe, &no_meshes).expect("build").parts {
         let report = part.solid.expect("solid").report;
         assert!(report.mesh.watertight, "{}", part.name);
-        assert!(report.mesh.triangles < 15_000, "{}", part.name);
+        assert!(report.mesh.triangles < 17_000, "{}", part.name);
         assert!(report.max_deviation < report.cell_size * 0.5);
     }
 }
@@ -1993,4 +1993,57 @@ fn curved_edges_are_where_the_surfaces_meet() {
             );
         }
     }
+}
+
+/// Share of the surface where the normal that a renderer gets is off by more than an angle.
+fn share_off(shape: &Value, resolution: u32, degrees: f64) -> f64 {
+    let built = build_at(shape.clone(), resolution);
+    let recipe = Recipe::from_value(json!({
+        "name": "test", "parts": [{ "name": "part", "shape": shape }]
+    }));
+    let parts = recipe.expect("recipe").parts(&no_meshes).expect("parts");
+    let exact = crate::local::Local::whole(parts[0].shape.as_ref().expect("shape"));
+    let (mut off, mut all) = (0.0, 0.0);
+    for t in built.mesh.indices.chunks(3) {
+        let of =
+            |from: &[[f32; 3]]| [0, 1, 2].map(|i| Vec3::from(from[t[i] as usize].map(f64::from)));
+        let (p, n) = (of(&built.mesh.positions), of(&built.mesh.normals));
+        let area = (p[1] - p[0]).cross(p[2] - p[0]).length();
+        for (i, j) in (0..36).map(|k| (k / 6, k % 6)).filter(|(i, j)| i + j < 6) {
+            let (u, v) = ((f64::from(i) + 0.33) / 6.0, (f64::from(j) + 0.33) / 6.0);
+            let mix = |a: [Vec3; 3]| a[0] * (1.0 - u - v) + a[1] * u + a[2] * v;
+            let normal = exact.normal(mix(p), built.report.cell_size * 1e-3);
+            all += area;
+            if mix(n).normalize_or_zero().dot(normal) < degrees.to_radians().cos() {
+                off += area;
+            }
+        }
+    }
+    off / all
+}
+
+#[test]
+fn small_roundings_look_round_and_leave_the_faces_flat() {
+    // Radii of one, one and a half, and three grid cells.
+    for round in [0.01, 0.015, 0.03] {
+        let shape = json!({ "op": "box", "size": [1, 0.6, 0.3], "round": round });
+        let off = share_off(&shape, 100, 6.0);
+        assert!(off < 0.002, "{round}: {off}");
+    }
+    let ring = json!({ "op": "revolve", "points": [
+        [0.045, 0.018], [0.045, 0.02], [0.0468, 0.0255, 0.0008], [0.05, 0.0255, 0.002],
+        [0.0525, 0.021, 0.002], [0.0525, 0.015, 0.0006], [0.05, 0.015]
+    ] });
+    let off = share_off(&ring, 150, 6.0);
+    assert!(off < 0.004, "{off}");
+}
+
+#[test]
+fn shallow_edges_stay_sharp() {
+    // The top bends by 20 degrees in the middle.
+    let shape = json!({ "op": "extrude", "height": 0.5, "points": [
+        [-0.5, 0], [0.5, 0], [0.5, 0.2], [0, "=0.2 + 0.5 * tan(10)"], [-0.5, 0.2]
+    ] });
+    let off = share_off(&shape, 60, 2.0);
+    assert!(off < 0.002, "{off}");
 }

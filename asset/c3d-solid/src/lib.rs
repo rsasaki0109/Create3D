@@ -9,6 +9,7 @@
 #![warn(missing_docs)]
 
 mod analyze;
+mod bends;
 mod blend;
 mod decimate;
 mod expr;
@@ -225,12 +226,15 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         let most = off.into_iter().zip(points);
         most.fold((0.0, Vec3::ZERO), |a, b| if b.0 > a.0 { b } else { a })
     };
-    let shares = refine::refine(&mut fine, shape, cell_size);
-    let mut indexed = decimate::decimate(fine.clone(), &shares, cell_size * 0.15);
+    let mut shares = refine::refine(&mut fine, shape, cell_size);
+    let whole = local::Local::whole(shape);
+    let mut normals = shading::corner_normals(&fine, &whole, cell_size);
+    bends::cut(&mut fine, &mut shares, &mut normals, &whole, cell_size);
+    let mut indexed = decimate::decimate(fine.clone(), &shares, cell_size * 0.15, &normals);
     let (mut max_deviation, mut worst) = deviation(&indexed);
     if max_deviation > cell_size * 0.75 {
         // Where thin things cross, the other side is as close as what may be off.
-        let careful = decimate::decimate(fine, &shares, cell_size * 0.02);
+        let careful = decimate::decimate(fine, &shares, cell_size * 0.02, &normals);
         let better = deviation(&careful);
         if better.0 < max_deviation * 0.8 {
             indexed = careful;
@@ -247,7 +251,6 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
     separate(&mut indexed, cell_size);
     let report = analyze::analyze_indexed(&indexed);
 
-    let whole = local::Local::whole(shape);
     warnings.extend(shape.folds(&|p, size| whole.distance(p).abs() < size));
     let smallest = shape.smallest_feature();
     if smallest < cell_size * 2.0 {
