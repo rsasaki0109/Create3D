@@ -205,7 +205,8 @@ fn shell_leaves_a_reported_cavity() {
         { "op": "box", "size": [1, 1, 1] } }));
     close(part.report.mesh.volume, 1.0 - 0.512, 1e-6);
     assert_eq!(part.report.mesh.shells, 2);
-    assert!(part.report.warnings[0].contains("cavities"));
+    let warning = &part.report.warnings[0];
+    assert!(warning.contains("a closed cavity, "), "{warning}");
 }
 
 #[test]
@@ -1448,6 +1449,29 @@ fn rounded_rims_leave_common_faces_flat() {
     // The shallow corner between the disk and the side of the bar is filled still.
     let corner = Vec3::new((14.0f64.powi(2) - 12.5f64.powi(2)).sqrt(), 12.5, 0.0);
     assert!(web.distance(corner) < -0.03, "{}", web.distance(corner));
+}
+
+#[test]
+fn reports_say_where() {
+    // A thin wire and a small ball away from a block, everything turned and moved.
+    let shape = json!({ "op": "union", "at": [1, 0, 0], "rotate": [0, 0, 90], "children": [
+        { "op": "box", "size": [1, 1, 1] },
+        { "op": "sphere", "radius": 0.2, "at": [2, 0, 0] },
+        { "op": "cylinder", "radius": 0.02, "height": 1, "at": [0, 0.8, 0] },
+    ]});
+    let report = build_at(shape, 48).report;
+    let has = |text: &str| report.warnings.iter().any(|w| w.contains(text));
+    // Along X becomes along Y, and along Y against X.
+    assert!(
+        has("of the cylinder around [0.2000, 0.0000, 0.0000]"),
+        "{:?}",
+        report.warnings
+    );
+    assert!(has("a piece on its own, 0.40"), "{:?}", report.warnings);
+    assert!(has("around [1.00"), "{:?}", report.warnings);
+    if report.max_deviation > report.cell_size * 0.1 {
+        assert!(report.max_deviation_at.is_some());
+    }
 }
 
 #[test]

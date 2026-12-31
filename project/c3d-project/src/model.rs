@@ -533,7 +533,7 @@ impl Project {
         Ok(instances)
     }
 
-    fn preview_surface(&self, material_id: AssetId) -> ProjectResult<Surface> {
+    pub(crate) fn preview_surface(&self, material_id: AssetId) -> ProjectResult<Surface> {
         let material = self
             .material_asset(material_id)?
             .resolved()

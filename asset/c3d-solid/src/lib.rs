@@ -106,6 +106,9 @@ pub struct PartReport {
     pub cell_size: f64,
     /// Largest sampled distance between the mesh and the exact shape, in meters.
     pub max_deviation: f64,
+    /// Where that is, if it is more than a small part of a grid cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deviation_at: Option<[f64; 3]>,
     /// Farthest sampled vertex of an imported mesh from the built surface, in meters.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_detail_loss: Option<f64>,
@@ -215,25 +218,27 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
             corners.sum::<Vec3>() / 3.0
         });
         let points: Vec<Vec3> = centers.chain(mesh.positions.iter().copied()).collect();
-        parallel_map(&points, |p| shape.distance(*p).abs())
-            .into_iter()
-            .fold(0.0, f64::max)
+        let off = parallel_map(&points, |p| shape.distance(*p).abs());
+        let most = off.into_iter().zip(points);
+        most.fold((0.0, Vec3::ZERO), |a, b| if b.0 > a.0 { b } else { a })
     };
     let shares = refine::refine(&mut fine, shape, cell_size);
     let mut indexed = decimate::decimate(fine.clone(), &shares, cell_size * 0.15);
-    let mut max_deviation = deviation(&indexed);
+    let (mut max_deviation, mut worst) = deviation(&indexed);
     if max_deviation > cell_size * 0.75 {
         // Where thin things cross, the other side is as close as what may be off.
         let careful = decimate::decimate(fine, &shares, cell_size * 0.02);
         let better = deviation(&careful);
-        if better < max_deviation * 0.8 {
-            (indexed, max_deviation) = (careful, better);
+        if better.0 < max_deviation * 0.8 {
+            indexed = careful;
+            (max_deviation, worst) = better;
         }
     }
     if max_deviation > cell_size * 1.5 {
         warnings.push(format!(
-            "the mesh is up to {max_deviation:.6} m off somewhere, as with thin things that \
-             cross. Raise `resolution` (max {MAX_RESOLUTION}) or make them thicker."
+            "the mesh is up to {max_deviation:.6} m off around {}, as with thin things that \
+             cross. Raise `resolution` (max {MAX_RESOLUTION}) or make them thicker.",
+            place(worst)
         ));
     }
     separate(&mut indexed, cell_size);
@@ -243,17 +248,22 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
     warnings.extend(shape.folds(&|p, size| whole.distance(p).abs() < size));
     let smallest = shape.smallest_feature();
     if smallest < cell_size * 2.0 {
+        let small = shape.smallest_place();
         warnings.push(format!(
-            "smallest feature is {smallest:.6} m but the grid cell is {cell_size:.6} m; \
+            "smallest feature is {smallest:.6} m, of the {} around {}, but the grid cell is \
+             {cell_size:.6} m; \
              it may be missing or distorted. Raise `resolution` (max {MAX_RESOLUTION}) or \
-             split the detail into its own part."
+             split the detail into its own part.",
+            small.0,
+            place(small.1)
         ));
     }
     if report.shells > 1 {
         warnings.push(format!(
-            "the part has {} separate surfaces: either disconnected pieces or closed \
-             internal cavities. Check that this is intended.",
-            report.shells
+            "the part has {} separate surfaces. Besides the largest: {}. Check that this is \
+             intended.",
+            report.shells,
+            others(&indexed)
         ));
     }
     // Compare the other way round too: imported detail finer than the grid is
@@ -265,12 +275,12 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         .collect();
     let mut mesh = shading::render_mesh(&indexed, shape, cell_size, part.surface.texture.as_ref());
     mesh.areas = shading::areas(&indexed, &looks, &part.surface);
-    if let Some((place, off)) = missing(&solid.lost, &mesh, cell_size) {
-        let [x, y, z] = place.to_array();
+    if let Some((at, off)) = missing(&solid.lost, &mesh, cell_size) {
         warnings.push(format!(
-            "something too thin for the grid is missing around [{x:.4}, {y:.4}, {z:.4}], up to \
+            "something too thin for the grid is missing around {}, up to \
              {off:.6} m from what was built. Make it thicker than {:.6} m, raise `resolution` \
              (max {MAX_RESOLUTION}), or split it into its own part.",
+            place(at),
             cell_size * mesher::THINNEST
         ));
     }
@@ -297,11 +307,44 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         mesh: report,
         cell_size,
         max_deviation,
+        max_deviation_at: (max_deviation > cell_size * 0.1).then(|| worst.to_array()),
         max_detail_loss,
         colors,
         warnings,
     };
     Ok((mesh, report))
+}
+
+fn place(at: Vec3) -> String {
+    // Adding 0 makes -0 a plain 0.
+    let [x, y, z] = at.to_array().map(|v| (v * 1e4).round() / 1e4 + 0.0);
+    format!("[{x:.4}, {y:.4}, {z:.4}]")
+}
+
+/// Says what and where the surfaces are, apart from the largest.
+fn others(mesh: &Indexed) -> String {
+    /// So many are told in full.
+    const TOLD: usize = 3;
+    let shells = analyze::shells(mesh);
+    let mut told: Vec<String> = shells
+        .iter()
+        .skip(1)
+        .take(TOLD)
+        .map(|shell| {
+            let kind = if shell.volume < 0.0 {
+                "a closed cavity"
+            } else {
+                "a piece on its own"
+            };
+            let across = (shell.max - shell.min).max_element();
+            let at = place((shell.min + shell.max) * 0.5);
+            format!("{kind}, {across:.4} m across, around {at}")
+        })
+        .collect();
+    if shells.len() > TOLD + 1 {
+        told.push(format!("{} smaller ones", shells.len() - TOLD - 1));
+    }
+    told.join("; ")
 }
 
 /// Move neighbors apart that are at the same place, as the two sides of a tip can be.

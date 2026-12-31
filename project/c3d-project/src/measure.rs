@@ -4,15 +4,19 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use c3d_animation::Clip;
-use c3d_core::math::{DMat4, DVec3};
+use c3d_asset_mesh::MeshAssetData;
+use c3d_core::math::{DMat4, DVec3, Vec3};
 use c3d_core::parallel::parallel_map;
 use c3d_core::EntityId;
+use c3d_render_cpu::Surface;
+use c3d_scene_doc::SceneDoc;
 use c3d_solid::MeshField;
 use serde::Serialize;
 
 use crate::cloud::{Cloud, Search};
 use crate::error::{ProjectError, ProjectResult};
 use crate::interference::{motions, repeats, steps, Body};
+use crate::model::world_matrix;
 use crate::Project;
 
 /// Columns along the longer horizontal side when filling a vessel.
@@ -87,6 +91,23 @@ pub struct LineSolid {
     pub from_to: [f64; 2],
     /// Length of the piece in meters.
     pub length: f64,
+    /// Linear RGB where the line enters and leaves; none where it starts or ends inside, and
+    /// on textures.
+    pub colors: [Option<[f32; 3]>; 2],
+}
+
+/// Where a point of a part goes during an animation.
+#[derive(Debug, Clone, Serialize)]
+pub struct PathReport {
+    /// Name of the part.
+    pub part: String,
+    /// Seconds.
+    pub times: Vec<f64>,
+    /// The point in the world at these times.
+    pub at: Vec<[f64; 3]>,
+    /// Turn of the part since the pose with every joint at 0: degrees, times the direction
+    /// of the axis.
+    pub turned: Vec<[f64; 3]>,
 }
 
 /// What parts hold when filled from above until they run over.
@@ -136,16 +157,82 @@ fn find<'a>(bodies: &'a [Body], skipped: &[String], name: &str) -> ProjectResult
 /// Solid parts of the scene with every joint at 0, ready to be measured.
 pub struct Measure<'a> {
     project: &'a Project,
+    /// The scene with every joint at 0.
+    rest: SceneDoc,
     bodies: Vec<Body>,
     skipped: Vec<String>,
 }
 
+/// Color where a line crosses a surface at a distance from its start.
+fn color_at(
+    mesh: &MeshAssetData,
+    surface: &Surface,
+    from: DVec3,
+    along: DVec3,
+    at: f64,
+) -> Option<[f32; 3]> {
+    let p = from + along * at;
+    let corner = |i: u32| Vec3::from(mesh.positions[i as usize]).as_dvec3() - p;
+    let off = |t: &[u32]| {
+        let [a, b, c] = [corner(t[0]), corner(t[1]), corner(t[2])];
+        // Squared distance from `p`, which is at 0 here.
+        let edge = |a: DVec3, b: DVec3| {
+            let side = b - a;
+            let share = -a.dot(side) / side.length_squared().max(f64::MIN_POSITIVE);
+            (a + side * share.clamp(0.0, 1.0)).length_squared()
+        };
+        let normal = (b - a).cross(c - a).normalize_or_zero();
+        let within = [(a, b), (b, c), (c, a)]
+            .into_iter()
+            .all(|(a, b)| (b - a).cross(-a).dot(normal) >= 0.0);
+        if within && normal != DVec3::ZERO {
+            a.dot(normal).powi(2)
+        } else {
+            edge(a, b).min(edge(b, c)).min(edge(c, a))
+        }
+    };
+    let triangles = mesh.indices.chunks_exact(3).map(off).enumerate();
+    let (triangle, _) = triangles.min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let looks = mesh.looks();
+    let (area, _) = looks.iter().find(|(_, range)| range.contains(&triangle))?;
+    match area {
+        Some(area) => Some([area.color[0], area.color[1], area.color[2]]),
+        None => surface.texture.is_none().then_some(surface.color),
+    }
+}
+
 impl Project {
+    /// The mesh of an entity in the world, and its look.
+    fn colored(
+        &self,
+        rest: &SceneDoc,
+        entity: EntityId,
+    ) -> ProjectResult<Option<(MeshAssetData, Surface)>> {
+        let Some(found) = rest.get(entity) else {
+            return Ok(None);
+        };
+        let Some(mesh) = &found.mesh_ref else {
+            return Ok(None);
+        };
+        let mut mesh = self.mesh_asset(mesh.asset_id)?;
+        let world = world_matrix(rest, entity);
+        for p in &mut mesh.positions {
+            *p = world.transform_point3((*p).into()).into();
+        }
+        let surface = match &found.material_binding {
+            Some(binding) => self.preview_surface(binding.material_id)?,
+            None => Surface::default(),
+        };
+        Ok(Some((mesh, surface)))
+    }
+
     /// Prepare to measure the scene. Everything is in world coordinates.
     pub fn measure(&self) -> ProjectResult<Measure<'_>> {
-        let (bodies, skipped) = self.bodies(&self.rest_scene()?)?;
+        let rest = self.rest_scene()?;
+        let (bodies, skipped) = self.bodies(&rest)?;
         Ok(Measure {
             project: self,
+            rest,
             bodies,
             skipped,
         })
@@ -374,21 +461,66 @@ impl Measure<'_> {
         if !(length > 0.0 && length.is_finite()) {
             return Err(fail("a line needs two different points".into()));
         }
+        let along = (to - from) / length;
         let mut solid: Vec<LineSolid> = Vec::new();
         for body in &self.bodies {
-            for [enter, leave] in body.field.solid_along(from, (to - from) / length) {
-                let (enter, leave) = (enter.max(0.0), leave.min(length));
+            let mut surface = None;
+            for ends in body.field.solid_along(from, along) {
+                let [enter, leave] = [ends[0].max(0.0), ends[1].min(length)];
                 if leave > enter {
+                    if surface.is_none() {
+                        surface = self.project.colored(&self.rest, body.entity)?;
+                    }
+                    let color = |at: f64| {
+                        let inside = (0.0..=length).contains(&at);
+                        let (mesh, surface) = surface.as_ref().filter(|_| inside)?;
+                        color_at(mesh, surface, from, along, at)
+                    };
                     solid.push(LineSolid {
                         part: body.name.clone(),
                         from_to: [enter, leave],
                         length: leave - enter,
+                        colors: ends.map(color),
                     });
                 }
             }
         }
         solid.sort_by(|a, b| a.from_to[0].total_cmp(&b.from_to[0]));
         Ok(LineReport { solid })
+    }
+
+    /// Where a point of a part, given with every joint at 0, goes during a clip, and how the
+    /// part turns.
+    pub fn path(
+        &self,
+        part: &str,
+        point: DVec3,
+        clip: &Clip,
+        times: &[f64],
+    ) -> ProjectResult<PathReport> {
+        let entity = match self.find(part) {
+            Ok(body) => body.entity,
+            Err(err) => self.project.link_entity(part).map_err(|_| err)?,
+        };
+        let still = world_matrix(&self.rest, entity).as_dmat4().inverse();
+        let (mut at, mut turned) = (Vec::new(), Vec::new());
+        for time in times {
+            if !(0.0..=clip.duration).contains(time) {
+                return Err(fail(format!("times must be 0 to {}", clip.duration)));
+            }
+            let scene = self.project.posed_scene(clip, *time)?;
+            let motion = world_matrix(&scene, entity).as_dmat4() * still;
+            at.push(motion.transform_point3(point).to_array());
+            let (_, turn, _) = motion.to_scale_rotation_translation();
+            let turn = if turn.w < 0.0 { -turn } else { turn };
+            turned.push(turn.to_scaled_axis().map(f64::to_degrees).to_array());
+        }
+        Ok(PathReport {
+            part: part.into(),
+            times: times.to_vec(),
+            at,
+            turned,
+        })
     }
 
     /// How much parts hold together, up to where it runs over or up to a height.
