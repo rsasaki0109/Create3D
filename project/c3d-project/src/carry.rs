@@ -12,7 +12,9 @@ use crate::animation::moving_joint;
 
 const SAMPLES_PER_SECOND: f64 = 30.0;
 /// Accepted error between samples, as a share of the distance carried.
-const TOLERANCE: f64 = 2e-4;
+const TOLERANCE: f64 = 5e-5;
+/// The same for turns, in radians.
+const TURN_TOLERANCE: f64 = 2e-4;
 const MIN_GAP: f64 = 1e-3;
 
 /// Evaluates a clip including what it holds.
@@ -145,7 +147,7 @@ impl<'a> Poser<'a> {
             if b.0 - a.0 > MIN_GAP {
                 let middle = place((a.0 + b.0) / 2.0);
                 let bent = middle.1.distance(a.1.lerp(b.1, 0.5)) > tolerance
-                    || middle.2.angle_between(a.2.slerp(b.2, 0.5)) > 0.002;
+                    || middle.2.angle_between(a.2.slerp(b.2, 0.5)) > TURN_TOLERANCE;
                 if bent {
                     frames.insert(index + 1, middle);
                     continue;

@@ -453,7 +453,7 @@ fn lost_import_detail_is_reported() {
     let source = build_at(
         json!({ "op": "union", "children": [
             { "op": "box", "size": [1, 1, 1] },
-            { "op": "box", "size": [0.02, 0.4, 0.02], "at": [0, 0.6, 0] }
+            { "op": "box", "size": [0.0015, 0.4, 0.0015], "at": [0, 0.6, 0] }
         ]}),
         200,
     );
@@ -1622,4 +1622,69 @@ fn tubes_that_fold_are_reported() {
     let hidden = json!({ "op": "union", "children": [tube(0.2),
         { "op": "box", "size": [0.4, 0.9, 0.5], "at": [0.5, 0.5, 0] }] });
     assert_eq!(folds(hidden), 0);
+}
+
+#[test]
+fn needles_and_foils_are_whole() {
+    for turn in [0, 13, 31, 45, 60, 77, 90] {
+        let needle = build_at(
+            json!({ "op": "extrude", "points": [[-0.01, 0], [0.01, 0], [0, 0.2]],
+                    "height": 0.004, "rotate": [0, 0, turn] }),
+            100,
+        );
+        let (sin, cos) = f64::from(turn).to_radians().sin_cos();
+        let along = |p: &[f32; 3]| f64::from(p[1]) * cos - f64::from(p[0]) * sin;
+        let tip = needle.mesh.positions.iter().map(along).fold(0.0, f64::max);
+        close(tip, 0.2, 1e-5);
+        assert_eq!(needle.report.mesh.shells, 1, "{turn}");
+        close(needle.report.mesh.volume, 8e-6, 1e-3);
+    }
+    // Less than half as thick as a cell.
+    for tilt in [0, 1, 7, 30, 45] {
+        let foil = build_at(
+            json!({ "op": "box", "size": [0.1, 0.0004, 0.1], "rotate": [tilt, 0, tilt] }),
+            100,
+        );
+        assert_eq!(foil.report.mesh.shells, 1, "{tilt}");
+        close(foil.report.mesh.volume, 4e-6, 0.015);
+    }
+}
+
+#[test]
+fn what_is_too_thin_is_named() {
+    let hair = |width: f64| {
+        build_at(
+            json!({ "op": "union", "children": [
+                { "op": "box", "size": [0.1, 0.1, 0.1] },
+                { "op": "box", "size": [width, 0.1, width], "at": [0.02, 0.09, 0] }] }),
+            100,
+        )
+    };
+    let warned =
+        |built: &Built| (built.report.warnings.iter()).any(|w| w.contains("missing around"));
+    let (fine, lost) = (hair(0.0003), hair(0.00001));
+    assert!(
+        !warned(&fine) && warned(&lost),
+        "{:?}",
+        lost.report.warnings
+    );
+    close(fine.report.mesh.max[1], 0.14, 0.01);
+}
+
+#[test]
+fn colors_end_at_edges_and_are_measured() {
+    let built = build_at(
+        json!({ "op": "difference", "children": [
+            { "op": "cylinder", "radius": 0.02, "height": 0.05, "round": 0.002 },
+            { "op": "cylinder", "radius": 0.015, "height": 0.05, "at": [0, 0.01, 0] },
+            { "op": "box", "size": [0.1, 0.1, 0.1], "at": [0, 0, 0.05], "color": [1, 0, 0] }] }),
+        90,
+    );
+    let [cut] = &built.report.colors[..] else {
+        panic!("{:?}", built.report.colors);
+    };
+    assert_eq!((cut.shape.as_str(), cut.pieces), ("shape.children[2]", 1));
+    assert!(cut.min[2] > -0.015 * built.report.cell_size, "{cut:?}");
+    assert!(cut.max[2] < 1e-7, "{cut:?}");
+    close(cut.area, 0.04 * 0.05 - 0.03 * 0.04, 0.005);
 }

@@ -4,7 +4,7 @@
 //! cell), placed by minimizing the distance to the tangent planes at the cell's
 //! edge crossings so that sharp edges and corners land where they belong.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use c3d_core::math::Length;
@@ -15,6 +15,8 @@ use crate::{Indexed, Shape, Vec3};
 
 pub struct Polygonized {
     pub mesh: Indexed,
+    /// Places in parts of the shape that are too thin to be meshed.
+    pub lost: Vec<Vec3>,
     pub cell_size: f64,
 }
 
@@ -39,6 +41,16 @@ const BLOCK: usize = 4;
 const NO_SHEET: u8 = u8::MAX;
 /// How far from the surface, in cells, the tip of a curved edge may be estimated.
 const TIP: f64 = 0.05;
+/// How far nodes may move to get into something thin, in cells. They must not meet.
+const MOVE: f64 = 0.49;
+/// Things thinner than this, in cells, are left out.
+pub const THINNEST: f64 = 0.02;
+/// Nodes are sure to be in things thicker than this, the diagonal of a cell.
+const WIDEST: f64 = 1.75;
+/// Cosine of the angle up to which the sides of something thin count as parallel.
+const PARALLEL: f64 = 0.9;
+/// How much normals have to vary to tell where the tip of a needle is.
+const NEEDLE: f64 = 2e-4;
 
 struct Grid<'a> {
     shape: &'a Shape,
@@ -47,6 +59,20 @@ struct Grid<'a> {
     /// Nodes per axis.
     dims: [usize; 3],
     inside: Vec<bool>,
+    /// Where nodes are that moved into something thin between the regular ones.
+    moved: HashMap<usize, Vec3>,
+}
+
+/// Node, whether the sides are nearly parallel, and where to move.
+type Thin = ([usize; 3], bool, Vec3);
+
+/// What an outside node finds within its reach.
+#[derive(Clone)]
+enum Nearby {
+    Nothing,
+    /// Whether both sides are nearly parallel, not a wedge, and where to go.
+    Thin(bool, Vec3),
+    TooThin(Vec3),
 }
 
 #[derive(Clone, Copy)]
@@ -60,9 +86,13 @@ const EMPTY: &str = "nothing was meshed: the shape is empty (pieces do not overl
 
 /// Find out quickly whether `polygonize` will find anything.
 pub fn check(shape: &Shape, resolution: u32) -> Result<(), String> {
-    let grid = Grid::new(shape, resolution)?;
-    let found = grid.visit(&Local::whole(shape), [0; 3], grid.dims, &mut |_, _| true);
-    if found {
+    let mut grid = Grid::new(shape, resolution)?;
+    let whole = Local::whole(shape);
+    let found = grid.visit(&whole, 0.0, [0; 3], grid.dims, &mut |_, _, inside| inside);
+    if found || {
+        grid.classify();
+        !grid.moved.is_empty()
+    } {
         Ok(())
     } else {
         Err(EMPTY.into())
@@ -71,7 +101,7 @@ pub fn check(shape: &Shape, resolution: u32) -> Result<(), String> {
 
 pub fn polygonize(shape: &Shape, resolution: u32) -> Result<Polygonized, String> {
     let mut grid = Grid::new(shape, resolution)?;
-    grid.classify();
+    let lost = grid.classify();
     if grid.touches_border() {
         return Err("the shape extends past its computed bounds; reduce `offset` distances".into());
     }
@@ -81,6 +111,7 @@ pub fn polygonize(shape: &Shape, resolution: u32) -> Result<Polygonized, String>
     }
     Ok(Polygonized {
         mesh,
+        lost,
         cell_size: grid.cell,
     })
 }
@@ -173,6 +204,7 @@ impl<'a> Grid<'a> {
             cell,
             dims,
             inside: Vec::new(),
+            moved: HashMap::new(),
         })
     }
 
@@ -181,11 +213,22 @@ impl<'a> Grid<'a> {
     }
 
     fn point(&self, n: [usize; 3]) -> Vec3 {
+        if !self.moved.is_empty() {
+            if let Some(moved) = self.moved.get(&self.index(n)) {
+                return *moved;
+            }
+        }
+        self.regular(n)
+    }
+
+    fn regular(&self, n: [usize; 3]) -> Vec3 {
         self.origin + Vec3::new(n[0] as f64, n[1] as f64, n[2] as f64) * self.cell
     }
 
-    /// Mark inside nodes, skipping blocks proven to be uniform by the distance bound.
-    fn classify(&mut self) {
+    /// Mark inside nodes, skipping blocks proven to be uniform by the distance bound. Where
+    /// something thin runs between the nodes, the closest ones move into it. Returns places
+    /// in what is too thin even for that.
+    fn classify(&mut self) -> Vec<Vec3> {
         let mut inside = vec![false; self.dims[0] * self.dims[1] * self.dims[2]];
         let depth = 8;
         let slab = self.dims[0] * self.dims[1] * depth;
@@ -193,7 +236,9 @@ impl<'a> Grid<'a> {
         let slabs: Vec<_> = slabs.iter().enumerate().collect();
         let grid = &*self;
         let whole = Local::whole(grid.shape);
-        parallel_map(&slabs, |(i, chunk)| {
+        let margin = self.cell * MOVE * 3f64.sqrt();
+        let close = parallel_map(&slabs, |(i, chunk)| {
+            let mut close = Vec::new();
             let mut chunk = chunk.lock().expect("each slab is used once");
             let z0 = i * depth;
             let layers = chunk.len() / (grid.dims[0] * grid.dims[1]);
@@ -204,28 +249,258 @@ impl<'a> Grid<'a> {
                         (y + depth).min(grid.dims[1]),
                         z0 + layers,
                     ];
-                    grid.visit(&whole, [x, y, z0], high, &mut |low, high| {
-                        for z in low[2]..high[2] {
-                            for y in low[1]..high[1] {
-                                let row = grid.dims[0] * (y + grid.dims[1] * (z - z0));
-                                chunk[row + low[0]..row + high[0]].fill(true);
+                    grid.visit(
+                        &whole,
+                        margin,
+                        [x, y, z0],
+                        high,
+                        &mut |low, high, inside| {
+                            if !inside {
+                                close.push(low);
+                                return false;
                             }
-                        }
-                        false
-                    });
+                            for z in low[2]..high[2] {
+                                for y in low[1]..high[1] {
+                                    let row = grid.dims[0] * (y + grid.dims[1] * (z - z0));
+                                    chunk[row + low[0]..row + high[0]].fill(true);
+                                }
+                            }
+                            false
+                        },
+                    );
                 }
             }
+            close
         });
         self.inside = inside;
+        let close: Vec<_> = close.into_iter().flatten().collect();
+        let nearby = self.near(&close, |n| *n, |shape, n| self.nearby(shape, *n));
+        let (mut thin, mut lost) = (Vec::new(), Vec::new());
+        for (n, nearby) in close.into_iter().zip(nearby) {
+            match nearby {
+                Nearby::Nothing => {}
+                Nearby::Thin(flat, place) => thin.push((n, flat, place)),
+                Nearby::TooThin(place) => lost.push(place),
+            }
+        }
+        let mut joints = Vec::new();
+        for (n, _, place) in self.needed(thin) {
+            let index = self.index(n);
+            self.moved.insert(index, place);
+            self.inside[index] = true;
+            joints.push(n);
+        }
+        self.bridge(joints);
+        lost
     }
 
-    /// Call `found` with every block of inside nodes, until it returns true.
+    /// Join inside nodes that are only next to each other across a corner, where something
+    /// thin goes through that corner. Cells would keep them apart.
+    fn bridge(&mut self, mut open: Vec<[usize; 3]>) {
+        // Regular nodes next to those that moved can be apart as well.
+        let mut known: HashSet<usize> = open.iter().map(|n| self.index(*n)).collect();
+        for i in 0..open.len() {
+            for step in around() {
+                let next = self.step(open[i], step);
+                if let Some(m) = next.filter(|m| self.inside[self.index(*m)]) {
+                    if known.insert(self.index(m)) {
+                        open.push(m);
+                    }
+                }
+            }
+        }
+        while let Some(n) = open.pop() {
+            for step in around() {
+                let Some(m) = self.step(n, step).filter(|m| self.inside[self.index(*m)]) else {
+                    continue;
+                };
+                let axes = (0..3).filter(|axis| step[*axis] != 0);
+                let between: Vec<[usize; 3]> = axes
+                    .map(|axis| {
+                        let mut corner = n;
+                        corner[axis] = m[axis];
+                        corner
+                    })
+                    .collect();
+                if between.len() < 2 || between.iter().any(|n| self.inside[self.index(*n)]) {
+                    continue;
+                }
+                let middle = (self.point(n) + self.point(m)) * 0.5;
+                let slack = Vec3::splat(self.cell * 0.1);
+                let whole = Local::whole(self.shape);
+                let middle = self.enter(&whole, middle, middle - slack, middle + slack);
+                let Some(middle) = middle else {
+                    continue;
+                };
+                let off = |n: &[usize; 3]| self.regular(*n).distance(middle);
+                let nearest = between.into_iter().min_by(|a, b| off(a).total_cmp(&off(b)));
+                if let Some(corner) = nearest {
+                    let index = self.index(corner);
+                    self.moved.insert(index, middle);
+                    self.inside[index] = true;
+                    open.extend([n, corner]);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn step(&self, n: [usize; 3], step: [isize; 3]) -> Option<[usize; 3]> {
+        let mut to = n;
+        for axis in 0..3 {
+            to[axis] = n[axis].checked_add_signed(step[axis])?;
+            if to[axis] >= self.dims[axis] {
+                return None;
+            }
+        }
+        Some(to)
+    }
+
+    /// Choose the nodes that have to move so that nothing thin is missing. Regular nodes
+    /// make better sharp edges, and vertices reach the last bit of those by themselves.
+    fn needed(&self, thin: Vec<Thin>) -> Vec<Thin> {
+        if thin.is_empty() {
+            return thin;
+        }
+        let beside = |n, step: [isize; 3]| self.step(n, step).map(|n| self.index(n));
+        let steps: Vec<_> = around().collect();
+        let inside = |n, step: &[isize; 3]| beside(n, *step).is_some_and(|i| self.inside[i]);
+        // Those that are more than a cell away from everything that is there, the ones next
+        // to them, and those in gaps.
+        let far: HashSet<usize> = (thin.iter())
+            .filter(|(n, ..)| !steps.iter().any(|step| inside(*n, step)))
+            .map(|(n, ..)| self.index(*n))
+            .collect();
+        let mut kept = thin;
+        kept.retain(|(n, flat, _)| {
+            let near = |step: &[isize; 3]| beside(*n, *step).is_some_and(|i| far.contains(&i));
+            *flat
+                || far.contains(&self.index(*n))
+                || steps.iter().any(near)
+                || steps
+                    .iter()
+                    .any(|step| inside(*n, step) && inside(*n, &step.map(|s| -s)))
+        });
+        // Crumbs that nothing joins to the rest would only be in the way.
+        let places: HashMap<usize, usize> = (kept.iter().enumerate())
+            .map(|(i, (n, ..))| (self.index(*n), i))
+            .collect();
+        let mut crumb = vec![false; kept.len()];
+        let mut seen = vec![false; kept.len()];
+        for start in 0..kept.len() {
+            if std::mem::replace(&mut seen[start], true) {
+                continue;
+            }
+            let mut group = vec![start];
+            let (mut joined, mut touches) = (false, false);
+            let mut next = 0;
+            while next < group.len() {
+                let n = kept[group[next]].0;
+                next += 1;
+                for step in &steps {
+                    let direct = step.iter().map(|s| s.abs()).sum::<isize>() == 1;
+                    let Some(index) = beside(n, *step) else {
+                        continue;
+                    };
+                    joined |= direct && self.inside[index];
+                    touches |= self.inside[index];
+                    match places.get(&index) {
+                        Some(i) if direct => {
+                            if !std::mem::replace(&mut seen[*i], true) {
+                                group.push(*i);
+                            }
+                        }
+                        Some(i) => touches |= !group.contains(i) && group.len() < 9,
+                        None => {}
+                    }
+                }
+            }
+            if touches && !joined && group.len() <= 3 {
+                group.iter().for_each(|i| crumb[*i] = true);
+            }
+        }
+        let mut crumb = crumb.into_iter();
+        kept.retain(|_| !crumb.next().unwrap_or(false));
+        kept
+    }
+
+    /// A place just inside the shape, in a box around an outside one.
+    fn enter(&self, shape: &Local<'_>, from: Vec3, low: Vec3, high: Vec3) -> Option<Vec3> {
+        let mut p = from;
+        let mut distance = shape.distance(p);
+        for _ in 0..12 {
+            if distance < 0.0 {
+                return Some(p);
+            }
+            let into = -shape.normal(p, self.cell * 1e-4);
+            p = (p + into * (distance + self.cell * THINNEST * 0.25)).clamp(low, high);
+            distance = shape.distance(p);
+        }
+        (distance < 0.0).then_some(p)
+    }
+
+    /// Look for something thinner than a cell around an outside node.
+    fn nearby(&self, shape: &Local<'_>, n: [usize; 3]) -> Nearby {
+        let node = self.regular(n);
+        let reach = Vec3::splat(self.cell * MOVE);
+        let into = |p: Vec3| -shape.normal(p, self.cell * 1e-4);
+        let distance = shape.distance(node);
+        // Most surfaces have a lot below them. The nodes around tell roughly where that is.
+        let deep = |p: Vec3| shape.distance(p) < self.cell * WIDEST * -0.49;
+        let below = around().filter(|step| {
+            let beside = self.step(n, *step).map(|n| self.index(n));
+            beside.is_some_and(|i| self.inside[i])
+        });
+        let below = below.map(|step| Vec3::from_array(step.map(|s| s as f64)));
+        let below = below.sum::<Vec3>().unit_or(Vec3::ZERO);
+        if deep(node + below * (distance + self.cell * (WIDEST * 0.5 + 0.2))) {
+            return Nearby::Nothing;
+        }
+        let deep_down = into(node) * (distance + self.cell * WIDEST * 0.5);
+        if deep(node + deep_down) {
+            return Nearby::Nothing;
+        }
+        let Some(entry) = self.enter(shape, node, node - reach, node + reach) else {
+            return Nearby::Nothing;
+        };
+        let into = into(entry);
+        let outside = |t: f64| shape.distance(entry + into * (self.cell * t)) >= 0.0;
+        let steps = (1..).map(|i| f64::from(i) * 0.05);
+        let mut steps = steps.take_while(|t| *t <= WIDEST);
+        let Some(mut high) = steps.find(|t| outside(*t)) else {
+            return Nearby::Nothing;
+        };
+        let mut low = high - 0.05;
+        for _ in 0..10 {
+            let middle = (low + high) * 0.5;
+            if outside(middle) {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        if low < THINNEST {
+            return Nearby::TooThin(entry);
+        }
+        let middle = entry + into * (self.cell * low * 0.5);
+        let middle = middle.clamp(node - reach, node + reach);
+        let deeper = shape.distance(middle) < shape.distance(entry);
+        let exit = shape.normal(entry + into * (self.cell * low), self.cell * 1e-4);
+        Nearby::Thin(
+            exit.dot(into) > PARALLEL,
+            if deeper { middle } else { entry },
+        )
+    }
+
+    /// Call `found` with every block of inside nodes, and with outside nodes no farther than
+    /// `margin` from the shape one by one, until it returns true.
     fn visit(
         &self,
         shape: &Local<'_>,
+        margin: f64,
         low: [usize; 3],
         high: [usize; 3],
-        found: &mut dyn FnMut([usize; 3], [usize; 3]) -> bool,
+        found: &mut dyn FnMut([usize; 3], [usize; 3], bool) -> bool,
     ) -> bool {
         let last = [high[0] - 1, high[1] - 1, high[2] - 1];
         let (a, b) = (self.point(low), self.point(last));
@@ -239,9 +514,12 @@ impl<'a> Grid<'a> {
             let (local, range) = shape.within(center, radius);
             (Some(local), range)
         };
-        if least > radius || most < -radius || single {
-            let inside = most < -radius || single && shape.distance(center) < 0.0;
-            return inside && found(low, high);
+        if single {
+            let distance = shape.distance(center);
+            return distance < margin.max(f64::MIN_POSITIVE) && found(low, high, distance < 0.0);
+        }
+        if least > radius + margin || most < -radius {
+            return most < -radius && found(low, high, true);
         }
         let local = local.as_ref().unwrap_or(shape);
         let ranges = |axis: usize| {
@@ -254,7 +532,7 @@ impl<'a> Grid<'a> {
                     if x < x1
                         && y < y1
                         && z < z1
-                        && self.visit(local, [x, y, z], [x1, y1, z1], found)
+                        && self.visit(local, margin, [x, y, z], [x1, y1, z1], found)
                     {
                         return true;
                     }
@@ -332,9 +610,14 @@ impl<'a> Grid<'a> {
         let blocks: Vec<_> = blocks.into_iter().collect();
         let whole = Local::whole(self.shape);
         // Vertices may lie up to a cell outside of theirs.
-        let radius = (BLOCK as f64 * 0.5 + 1.1) * 3f64.sqrt() * self.cell;
+        let beyond = if self.moved.is_empty() {
+            1.1
+        } else {
+            1.1 + MOVE
+        };
+        let radius = (BLOCK as f64 * 0.5 + beyond) * 3f64.sqrt() * self.cell;
         let done = parallel_map(&blocks, |(block, indices)| {
-            let center = self.point(block.map(|n| n * BLOCK)) + self.cell * BLOCK as f64 * 0.5;
+            let center = self.regular(block.map(|n| n * BLOCK)) + self.cell * BLOCK as f64 * 0.5;
             let local = whole.within(center, radius).0;
             let results = indices.iter().map(|index| run(&local, &items[*index]));
             results.collect::<Vec<_>>()
@@ -399,7 +682,7 @@ impl<'a> Grid<'a> {
                 }
             }
         }
-        let placed = self.near(
+        let mut placed = self.near(
             &cells,
             |(cell, _)| *cell,
             |shape, (cell, config)| {
@@ -419,8 +702,27 @@ impl<'a> Grid<'a> {
                     .collect::<Vec<_>>()
             },
         );
+        // Only one vertex can be the tip of a needle, or it would touch itself there.
+        let mut tips: HashMap<usize, Vec<Vec3>> = HashMap::new();
+        for ((cell, _), vertices) in cells.iter().zip(&mut placed) {
+            for (vertex, other) in vertices {
+                let Some(other) = other else {
+                    continue;
+                };
+                let near = around().chain([[0; 3]]);
+                let near = near.filter_map(|step| tips.get(&self.index(self.step(*cell, step)?)));
+                let mut near = near.flatten();
+                if near.any(|tip| tip.distance(*vertex) < self.cell * 0.1) {
+                    *vertex = *other;
+                } else {
+                    let tips = tips.entry(self.index(*cell)).or_default();
+                    tips.push(*vertex);
+                }
+            }
+        }
+        let placed = placed.into_iter().flatten().map(|(vertex, _)| vertex);
         let mut mesh = Indexed {
-            positions: placed.into_iter().flatten().collect(),
+            positions: placed.collect(),
             triangles: Vec::with_capacity(edges.len() * 2),
             labels: Vec::new(),
         };
@@ -512,7 +814,13 @@ impl<'a> Grid<'a> {
         same(low, 1) && same(high, 0)
     }
 
-    fn place_vertex(&self, shape: &Local<'_>, cell: [usize; 3], samples: &[Crossing]) -> Vec3 {
+    /// Returns the vertex and, for one at the tip of a needle, where it could be instead.
+    fn place_vertex(
+        &self,
+        shape: &Local<'_>,
+        cell: [usize; 3],
+        samples: &[Crossing],
+    ) -> (Vec3, Option<Vec3>) {
         let count = samples.len() as f64;
         let mean = samples.iter().map(|s| s.point).sum::<Vec3>() / count;
         let mut matrix = [[0.0; 3]; 3];
@@ -528,16 +836,38 @@ impl<'a> Grid<'a> {
         }
         let (values, vectors) = eigen(matrix);
         let largest = values.iter().copied().fold(0.0, f64::max);
-        let mut vertex = mean;
-        for (value, vector) in values.iter().zip(vectors) {
-            // Directions with little normal variation are flat; stay centered there.
-            if *value > largest * 0.05 {
-                vertex += vector * (vector.dot(target) / value);
+        let solve = |least: f64| {
+            let mut vertex = mean;
+            for (value, vector) in values.iter().zip(vectors) {
+                if *value > largest * least {
+                    vertex += vector * (vector.dot(target) / value);
+                }
             }
+            vertex
+        };
+        // The sides of a needle are nearly parallel, and still meet somewhere.
+        let mut needle = None;
+        let mut pairs = samples
+            .iter()
+            .flat_map(|a| samples.iter().map(move |b| (a, b)));
+        if pairs.any(|(a, b)| a.normal.dot(b.normal) < -PARALLEL * 0.5) {
+            let tip = solve(NEEDLE);
+            needle = self.tip_beyond(shape, cell, tip).then_some(tip);
         }
+        // Directions with little normal variation are flat; stay centered there.
+        let vertex = self.keep_in(shape, cell, solve(0.05));
+        match needle {
+            Some(tip) => (tip, Some(vertex)),
+            None => (vertex, None),
+        }
+    }
+
+    /// Pull a vertex back into its cell, along the surface.
+    fn keep_in(&self, shape: &Local<'_>, cell: [usize; 3], vertex: Vec3) -> Vec3 {
         // The inset keeps vertices of neighboring cells distinct.
-        let low = self.point(cell) + Vec3::splat(self.cell * 1e-3);
-        let high = low + Vec3::splat(self.cell * 0.998);
+        let (low, high) = self.room(cell);
+        let inset = Vec3::splat(self.cell * 1e-3);
+        let (low, high) = (low + inset, high - inset);
         let clamped = vertex.clamp(low, high);
         if clamped == vertex {
             return vertex;
@@ -555,13 +885,32 @@ impl<'a> Grid<'a> {
 }
 
 impl Grid<'_> {
+    /// Box around a cell.
+    fn room(&self, cell: [usize; 3]) -> (Vec3, Vec3) {
+        let low = self.regular(cell);
+        let high = low + Vec3::splat(self.cell);
+        if self.moved.is_empty() {
+            return (low, high);
+        }
+        let corners = (0..8).map(|corner| self.point(offset(cell, corner)));
+        corners.fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), p| {
+            (low.min(p), high.max(p))
+        })
+    }
+
     /// Whether a vertex outside its cell is the tip of an edge or corner of the shape that
     /// pokes into the next cell between its nodes, where pulling it back would cut it off.
     fn tip_beyond(&self, shape: &Local<'_>, cell: [usize; 3], vertex: Vec3) -> bool {
-        let low = self.point(cell);
-        let beyond = (vertex - vertex.clamp(low, low + Vec3::splat(self.cell))).abs();
+        let (low, high) = self.room(cell);
+        let beyond = (vertex - vertex.clamp(low, high)).abs();
         beyond.max_element() < self.cell && shape.distance(vertex).abs() < self.cell * TIP
     }
+}
+
+/// Steps to the 26 nodes around one.
+fn around() -> impl Iterator<Item = [isize; 3]> {
+    let steps = (0..27).map(|i| [i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1]);
+    steps.filter(|step| *step != [0; 3])
 }
 
 fn offset(cell: [usize; 3], corner: usize) -> [usize; 3] {
