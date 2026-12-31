@@ -268,6 +268,9 @@ fn round_corners(
     })
 }
 
+/// Share of a side, or of the whole outline, that is only rounding.
+const TOUCHING: f64 = 1e-9;
+
 fn corners(
     points: &[(OutlinePoint, usize)],
     mut sides: Vec<Vec<Traced>>,
@@ -349,7 +352,9 @@ fn corners(
     for (i, side) in sides.iter_mut().enumerate() {
         let (start, end) = cuts[i];
         if let (Some(start), Some(end)) = (start, end) {
-            if (start.0, start.1) > (end.0, end.1) {
+            // Two that meet in the middle fit, also when rounding has them overlap.
+            let place = |cut: (usize, f64, usize)| cut.0 as f64 + cut.1;
+            if place(start) > place(end) + TOUCHING {
                 return Err(Misfit::Both(start.2, end.2));
             }
         }
@@ -359,8 +364,10 @@ fn corners(
         // Arcs include the points where they touch the sides, and the next side its corner.
         outline.extend_from_slice(&side[first..stop.max(first)]);
     }
-    outline.dedup_by_key(|(p, _)| *p);
-    if outline.len() > 1 && outline[0].0 == outline[outline.len() - 1].0 {
+    let largest = outline.iter().map(|(p, _)| p.abs().max_element());
+    let near = largest.fold(0.0, f64::max) * TOUCHING;
+    outline.dedup_by(|(p, _), (q, _)| p.distance(*q) <= near);
+    if outline.len() > 1 && outline[0].0.distance(outline[outline.len() - 1].0) <= near {
         outline.pop();
     }
     Ok(outline)
@@ -593,6 +600,20 @@ mod tests {
         let dent = outline("[[0,0],[1,0],[1,1],[0,0.5,0.1]]", true).unwrap();
         assert!(dent.distance(DVec2::new(0.0, 0.501), true) < 0.0);
         assert!(dent.distance(DVec2::new(0.0, 0.52), true) > 0.0);
+    }
+
+    #[test]
+    fn full_rounds_fit_wherever_they_are() {
+        for (x, y) in [(-0.075, 0.12), (0.0, 0.0), (0.1, -0.7), (3.3, 0.0061)] {
+            for wide in [0.006, 0.005, 0.0042, 0.013] {
+                let (r, right, top) = (wide / 2.0, x + wide, y + 0.03);
+                let text = format!("[[{x},{y}],[{x},{top},{r}],[{right},{top},{r}],[{right},{y}]]");
+                let round = outline(&text, false).unwrap_or_else(|err| panic!("{text}: {err}"));
+                let from = |away: f64| round.distance(DVec2::new(x + r, top + away), false);
+                assert!((from(0.001) - 0.001).abs() < 1e-5, "{text}");
+                assert!((from(-r) + r).abs() < 1e-5, "{text}");
+            }
+        }
     }
 
     #[test]

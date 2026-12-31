@@ -17,9 +17,9 @@ const PORTION = 120_000;
 const LIVE_VIEW = {
   name: "live_view",
   title: "Show the model",
-  description: "Show the project to the user, in the chat where that is possible, and on a page on their own " +
-    "computer that follows every change. There they can turn the model, play its animation, change parameters and " +
-    "the recipe, and save files. Each call adds a view to the chat, so do not call it after every build.",
+  description: "Show the project to the user, in the chat where possible, and on a page on their own computer that " +
+    "follows every change. There they can turn the model, play its animation, change the recipe, and save files. " +
+    "Each call adds a view to the chat, so do not call it after every build.",
   inputSchema: {
     type: "object", required: ["project"],
     properties: { project: { type: "string" } },
@@ -110,9 +110,9 @@ export class Server {
         this.#apps = message.params?.capabilities?.extensions?.[APPS] !== undefined;
         reply.result.capabilities.resources = {};
         reply.result.instructions += ` Here, projects are folders in ${this.#folder}: give a short name such as ` +
-          "`desk-lamp` as `project`. Files to import must be in that folder, and exports go there; give their names " +
-          "as `path`. Call `live_view` after the first build and when the work is done. The user can change the model " +
-          "there, so get it with `model_get` before you build on it again.";
+          "`desk-lamp` as `project`. Files that you import or export are in that folder too, beside the projects: give their " +
+          "names as `path`. Call `live_view` after the first build and when " +
+          "the work is done. The user can change the model there, so get it with `model_get` before you build on it again.";
       }
       if (message?.method === "tools/list") {
         reply.result.tools.push(LIVE_VIEW, ...(this.#apps ? VIEW_TOOLS : []));

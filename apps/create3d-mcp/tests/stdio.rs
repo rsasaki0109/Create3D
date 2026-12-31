@@ -559,7 +559,9 @@ fn the_reference_comes_in_parts() {
         let answer = client.call("recipe_reference", arguments)?;
         Ok::<_, String>(answer[0]["text"].as_str().expect("text").to_string())
     };
-    let topics = ["motion", "reach", "linkages", "gears", "held", "meshes"];
+    let topics = [
+        "motion", "reach", "linkages", "gears", "held", "vessels", "textures", "meshes",
+    ];
     let basics = read(json!({})).expect("basics");
     for topic in topics {
         assert!(basics.contains(&format!("\n- `{topic}`: ")), "{topic}");

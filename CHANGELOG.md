@@ -28,6 +28,8 @@ AI agents can model without Blender.
 - **Exact contact** — `check_motion` tells at which angle or distance a joint first makes parts touch each way, which parts, and where
 - **Smooth small roundings** — roundings about as small as a grid cell no longer have wavy edges, and no longer leave streaks on the faces next to them. Meshes follow curves more closely where they bend a lot
 - **Faster coloring** — parts with several colors build in about half the time at high resolutions
+- **Less to read for agents** — the recipe reference is about a fifth shorter where it is read for most models, with spouts, vessels, and textures as topics of their own, and the descriptions of the tools are a tenth shorter
+- **Full rounds** — two rounded corners that meet exactly in the middle of a side are no longer refused at some places
 - **Every mark is reported** — a build tells where the marks of a scale or dial are, as a rule with first, step, and count where they are evenly spaced, and else one by one, with length and width also of those that are turned
 - **Files tell their sizes** — `export` lists the nodes that get larger through the nodes in them, such as a tray with its pins
 - **Breakdowns name the part** — should the modeler break down, the answer tells the part that it was building and the cause
