@@ -15,6 +15,8 @@ const ROOT = 3; // The only folder open from the start.
 
 export class Wasi {
   #folder; #memory = null;
+  /** The end of what the program printed. */
+  said = "";
   /** Folders have a path only; files also the number that the system gave them. */
   #open = new Map();
 
@@ -158,7 +160,10 @@ export class Wasi {
       let total = 0;
       for (const part of parts) {
         // What the program prints must not get between the messages on stdout.
-        if (fd < ROOT) fs.writeSync(2, part);
+        if (fd < ROOT) {
+          fs.writeSync(2, part);
+          this.said = (this.said + new TextDecoder().decode(part.slice())).slice(-4000);
+        }
         else for (let done = 0; done < part.length;) {
           const size = fs.writeSync(open.file, part, done, part.length - done, open.append ? null : open.at);
           done += size;

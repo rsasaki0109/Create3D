@@ -31,7 +31,7 @@ use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;
 use c3d_core::math::DVec3;
 use c3d_core::math::Length;
-use c3d_core::parallel::parallel_map;
+use c3d_core::parallel::{named, parallel_map};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -179,7 +179,8 @@ fn build_part(part: &Part, key: &str, known: Option<&PartReport>) -> Result<Buil
     let solid = part.shape.as_ref().map(|shape| {
         let (mesh, report) = match known {
             Some(report) => (None, report.clone()),
-            None => build_solid(part, shape).map(|(mesh, report)| (Some(mesh), report))?,
+            None => named(&part.name, || build_solid(part, shape))
+                .map(|(mesh, report)| (Some(mesh), report))?,
         };
         let key = key.to_string();
         Ok(BuiltSolid { key, mesh, report })

@@ -617,5 +617,10 @@ fn export_tells_what_is_nested() {
         note.contains("`lid` is inside that of `case`") && note.contains("`separate: true`"),
         "{note}"
     );
+    let size = nested[2]["text"].as_str().expect("size");
+    assert!(
+        size.contains("`case` [1.0,1.1,1.0], alone [1.0,1.0,1.0]") && !size.contains("`lid`"),
+        "{size}"
+    );
     assert_eq!(export(true).as_array().expect("content").len(), 1);
 }

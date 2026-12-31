@@ -33,6 +33,7 @@ pub use c3d_export_usd::UsdExportReport;
 pub use c3d_render_cpu::{Film, Focus, Look, Stage, View};
 pub use c3d_solid::{MeshReport, Recipe, DEFAULT_RESOLUTION, MAX_RESOLUTION, MIN_RESOLUTION};
 pub use error::{ProjectError, ProjectResult};
+pub use export::NodeBox;
 pub use gsplat::GaussianSplatImportReport;
 pub use import::ImportReport;
 pub use interference::{

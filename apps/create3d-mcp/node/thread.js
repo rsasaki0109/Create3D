@@ -22,6 +22,18 @@ function spawn(state, argument) {
   return task;
 }
 
+/** Runs the program. If it breaks down, the error tells what it said about that. */
+export function explained(wasi, run) {
+  try {
+    return run();
+  } catch (error) {
+    const lines = wasi.said.split("\n");
+    const told = lines.findLast((line) => line.startsWith("create3d broke down"));
+    const memory = lines.findLast((line) => line.startsWith("memory allocation of"));
+    throw new Error(told?.slice("create3d broke down".length).replace(/^: /, "").trim() ?? memory ?? error.message);
+  }
+}
+
 function help(state, run) {
   for (;;) {
     const task = Atomics.add(state, ASKED, 1) + 1;
@@ -41,7 +53,7 @@ if (workerData?.module) {
   const { exports } = await WebAssembly.instantiate(module, {
     env: { memory }, wasi_snapshot_preview1: wasi.imports, wasi: { "thread-spawn": (argument) => spawn(state, argument) },
   });
-  if (number > 0) help(state, exports.wasi_thread_start);
+  if (number > 0) help(state, (task, argument) => explained(wasi, () => exports.wasi_thread_start(task, argument)));
   exports._initialize();
   Atomics.store(state, STARTED, 1);
   Atomics.notify(state, STARTED);
@@ -51,7 +63,7 @@ if (workerData?.module) {
     const at = exports.c3d_message(bytes.length);
     // Memory may grow whenever the program runs, so look it up again each time.
     new Uint8Array(memory.buffer, at, bytes.length).set(bytes);
-    const length = exports.c3d_reply();
+    const length = explained(wasi, () => exports.c3d_reply());
     parentPort.postMessage(new TextDecoder().decode(new Uint8Array(memory.buffer, exports.c3d_answer(), length).slice()));
   });
 }

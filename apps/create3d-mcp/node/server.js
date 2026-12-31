@@ -317,7 +317,9 @@ export class Server {
       const { result, error } = JSON.parse(await this.#engine.ask(JSON.stringify(call)));
       return result ?? error;
     } catch (error) {
-      return failed(`The modeler broke down and was started again: ${error.message}`);
+      return failed(`The modeler broke down and was started again. The cause: ${error.message}\n`
+        + "This is a fault of Create3D. If a part is named, change its shape a little, such as a "
+        + "`smooth`, `ends`, or a size, and try again.");
     }
   }
 }

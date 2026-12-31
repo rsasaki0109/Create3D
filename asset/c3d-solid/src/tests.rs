@@ -1800,8 +1800,68 @@ fn colors_of_the_same_size_are_reported_together() {
     assert_eq!((long.shape.as_str(), long.each), ("paint[2]", None));
     let each = short.each.expect("size");
     close(each[2], 0.01, 0.01);
+    let places: Vec<f64> = short.centers.iter().map(|p| p[0]).collect();
+    for (place, wanted) in places.iter().zip([-0.02, -0.01, 0.01, 0.02]) {
+        assert!((place - wanted).abs() < 5e-5, "{places:?}");
+    }
+    assert_eq!((places.len(), short.flat, short.ends.len()), (4, None, 0));
     close(short.max[0] - short.min[0], 0.042, 0.01);
     close(short.area, 4.0 * 0.002 * 0.01, 0.02);
+}
+
+#[test]
+fn turned_marks_are_reported_with_their_ends() {
+    // The dial of a clock.
+    let ring = |count: usize, wide: f64, long: f64, skip: bool| {
+        (0..count).filter(move |i| !skip || i % 5 != 0).map(move |i| {
+            json!({ "op": "box", "size": [wide, long, 0.004], "at": [0, 0.042 - long * 0.5, 0.005],
+                "color": [0, 0, 0], "about": i })
+        })
+    };
+    let turned = |(mut mark, count): (Value, usize)| {
+        let about = mark["about"].take().as_f64().expect("number") * 360.0 / count as f64;
+        mark.as_object_mut().expect("object").remove("about");
+        json!({ "op": "union", "rotate": [0, 0, about], "color": [0, 0, 0], "children": [mark] })
+    };
+    let hours = ring(12, 0.003, 0.008, false).map(|mark| turned((mark, 12)));
+    let minutes = ring(60, 0.001, 0.003, true).map(|mark| turned((mark, 60)));
+    // Also when one shape draws all of them.
+    let single =
+        |marks: Vec<Value>| json!([{ "op": "union", "color": [0, 0, 0], "children": marks }]);
+    let (hours, minutes): (Vec<_>, Vec<_>) = (hours.collect(), minutes.collect());
+    let both = [hours.clone(), minutes.clone()].concat();
+    for paint in [json!(both), single(hours), single(minutes)] {
+        let recipe = Recipe::from_value(json!({ "name": "test", "resolution": 60, "parts": [{
+            "name": "part",
+            "shape": { "op": "cylinder", "radius": 0.045, "height": 0.01, "rotate": [90, 0, 0] },
+            "paint": paint
+        }] }))
+        .expect("recipe");
+        let built = build_recipe(&recipe, &no_meshes).expect("build");
+        let solid = built.parts[0].solid.as_ref().expect("solid");
+        let off = solid.report.cell_size * 0.1;
+        assert!(solid.report.colors.len() <= 2, "{:?}", solid.report.colors);
+        for marks in &solid.report.colors {
+            let (long, wide) = if marks.ends.len() == 12 {
+                (0.008, 0.003)
+            } else {
+                (0.003, 0.001)
+            };
+            let flat = marks.flat.expect("flat");
+            assert!(
+                (flat[0] - long).abs() < off && (flat[1] - wide).abs() < off,
+                "{flat:?}"
+            );
+            assert!([12, 48].contains(&marks.ends.len()) && marks.each.is_none());
+            for ends in &marks.ends {
+                let mut away = ends.map(|end| end[0].hypot(end[1]));
+                away.sort_by(f64::total_cmp);
+                assert!((away[0] - (0.042 - long)).abs() < off, "{away:?}");
+                assert!((away[1] - 0.042).abs() < off, "{away:?}");
+                assert!(ends.iter().all(|end| (end[2] - 0.005).abs() < off));
+            }
+        }
+    }
 }
 
 #[test]

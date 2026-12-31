@@ -21,6 +21,10 @@ const MOST_ROUNDS: usize = 8;
 const ALIKE: f64 = 0.05;
 /// So many areas of the same size are reported one by one.
 const FEW: usize = 2;
+/// Of more areas than this, the places are left out.
+const MOST_LISTED: usize = 100;
+/// How far from a plane a flat area may be, as a share of its extent.
+const FLAT: f64 = 1e-5;
 /// Width of what may only be a strip along an edge where an area ends, in grid cells.
 const STRIP: f64 = 0.06;
 
@@ -67,9 +71,19 @@ pub struct ColorReport {
     /// Shape in the part's recipe that has the color. Those that cover areas of the same size
     /// are together, as in `paint[0-3], paint[5]`.
     pub shape: String,
-    /// Size of the box around each of them, if there are several.
+    /// Size of the box around each of them, if there are several. For a single shape it is
+    /// that of each of its areas, if those are alike, and so are the places below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub each: Option<[f64; 3]>,
+    /// Center of each of those boxes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub centers: Vec<[f64; 3]>,
+    /// Length and width of each, for flat areas that do not lie along the axes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat: Option<[f64; 2]>,
+    /// Middle of the two short sides of each of those.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ends: Vec<[[f64; 3]; 2]>,
     /// Separate areas of each, left out if there is one.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub pieces: usize,
@@ -122,7 +136,7 @@ pub(crate) fn apply(
         work.cover(label as u32 + 1);
     }
     let (seen, unseen) = reports(mesh, &paints, &marks);
-    let seen = together(seen, cell * ALIKE);
+    let seen = together(seen, cell);
     let mut looks: Vec<Look> = Vec::new();
     let mut labels = vec![0];
     for paint in paints {
@@ -143,7 +157,7 @@ pub(crate) fn apply(
 
 /// Measure what each paint covers, if it is one of the `marks`, and find those that cover
 /// nothing.
-fn reports(mesh: &Indexed, paints: &[&Paint], marks: &[bool]) -> (Vec<ColorReport>, Vec<String>) {
+fn reports(mesh: &Indexed, paints: &[&Paint], marks: &[bool]) -> (Vec<Seen>, Vec<String>) {
     let mut groups: Vec<Indexed> = vec![Indexed::default(); paints.len()];
     let mut ids: HashMap<(u32, u32), u32> = HashMap::new();
     for (t, label) in mesh.triangles.iter().zip(&mesh.labels) {
@@ -168,51 +182,264 @@ fn reports(mesh: &Indexed, paints: &[&Paint], marks: &[bool]) -> (Vec<ColorRepor
             continue;
         }
         let measured = analyze_indexed(group);
-        seen.push(ColorReport {
+        let report = ColorReport {
             shape: match paint.path.split_once("].") {
                 Some((_, inside)) => inside.into(),
                 None => paint.path.clone(),
             },
             each: None,
+            centers: Vec::new(),
+            flat: None,
+            ends: Vec::new(),
             pieces: measured.shells,
             min: measured.min,
             max: measured.max,
             area: measured.area,
+        };
+        let pieces = if measured.shells == 1 {
+            Vec::new()
+        } else {
+            let boxed = |piece: Indexed| {
+                let measured = analyze_indexed(&piece);
+                let report = ColorReport {
+                    pieces: 1,
+                    min: measured.min,
+                    max: measured.max,
+                    area: measured.area,
+                    ..report.clone()
+                };
+                let flat = flat(&piece);
+                Seen {
+                    report,
+                    flat,
+                    pieces: Vec::new(),
+                }
+            };
+            split(group).into_iter().map(boxed).collect()
+        };
+        let flat = flat(group).filter(|_| pieces.is_empty());
+        seen.push(Seen {
+            report,
+            flat,
+            pieces,
         });
     }
     (seen, unseen)
 }
 
-/// Report marks of the same size as one, such as the many of a scale.
-fn together(reports: Vec<ColorReport>, tolerance: f64) -> Vec<ColorReport> {
-    let size = |r: &ColorReport| Vec3::from(r.max) - Vec3::from(r.min);
-    let mut groups: Vec<Vec<ColorReport>> = Vec::new();
-    for report in reports {
-        let alike = groups.iter_mut().find(|group| {
-            let off = (size(&group[0]) - size(&report)).abs().max_element();
-            group[0].pieces == report.pieces && off < tolerance
-        });
-        match alike {
-            Some(group) => group.push(report),
-            None => groups.push(vec![report]),
+/// What is seen of one paint.
+struct Seen {
+    report: ColorReport,
+    /// If it is one flat area.
+    flat: Option<Flat>,
+    /// Its separate areas, if there are several.
+    pieces: Vec<Seen>,
+}
+
+/// Take a mesh apart into pieces that share no vertex, in the order of their triangles.
+fn split(mesh: &Indexed) -> Vec<Indexed> {
+    let mut roots: Vec<usize> = (0..mesh.positions.len()).collect();
+    fn root(roots: &mut [usize], mut v: usize) -> usize {
+        while roots[v] != v {
+            roots[v] = roots[roots[v]];
+            v = roots[v];
+        }
+        v
+    }
+    for [a, b, c] in &mesh.triangles {
+        for other in [b, c] {
+            let (a, b) = (
+                root(&mut roots, *a as usize),
+                root(&mut roots, *other as usize),
+            );
+            roots[b] = a;
         }
     }
-    let join = |group: Vec<ColorReport>| {
+    let mut pieces: Vec<Indexed> = Vec::new();
+    let mut known: HashMap<usize, usize> = HashMap::new();
+    let mut ids: HashMap<u32, u32> = HashMap::new();
+    for t in &mesh.triangles {
+        let piece = *known
+            .entry(root(&mut roots, t[0] as usize))
+            .or_insert_with(|| {
+                pieces.push(Indexed::default());
+                pieces.len() - 1
+            });
+        let piece = &mut pieces[piece];
+        let t = t.map(|v| {
+            *ids.entry(v).or_insert_with(|| {
+                piece.positions.push(mesh.positions[v as usize]);
+                piece.positions.len() as u32 - 1
+            })
+        });
+        piece.triangles.push(t);
+    }
+    pieces
+}
+
+impl Seen {
+    fn size(&self) -> Vec3 {
+        Vec3::from(self.report.max) - Vec3::from(self.report.min)
+    }
+}
+
+/// The smallest rectangle around a flat area.
+struct Flat {
+    /// Length and width.
+    size: [f64; 2],
+    /// Middle of the short sides.
+    ends: [Vec3; 2],
+}
+
+/// The rectangle around a mesh, if that is flat.
+fn flat(mesh: &Indexed) -> Option<Flat> {
+    let across = |t: &[u32; 3]| {
+        let [a, b, c] = t.map(|v| mesh.positions[v as usize]);
+        (b - a).cross(c - a)
+    };
+    let sum: Vec3 = mesh.triangles.iter().map(across).sum();
+    let normal = sum.unit();
+    let start = *mesh.positions.first()?;
+    let extent = mesh.positions.iter().map(|p| p.distance(start));
+    let extent = extent.fold(0.0, f64::max);
+    let mut heights = mesh.positions.iter().map(|p| (*p - start).dot(normal));
+    if !normal.is_finite() || heights.any(|height| height.abs() > extent * FLAT) {
+        return None;
+    }
+    let u = normal.any_orthonormal_vector();
+    let v = normal.cross(u);
+    let points = mesh.positions.iter().map(|p| *p - start);
+    let hull = hull(points.map(|p| [p.dot(u), p.dot(v)]).collect());
+    let sides = (0..hull.len()).map(|i| (hull[i], hull[(i + 1) % hull.len()]));
+    let around = sides.filter_map(|([ax, ay], [bx, by])| {
+        let length = (bx - ax).hypot(by - ay);
+        if length <= extent * 1e-6 {
+            return None;
+        }
+        let along = [(bx - ax) / length, (by - ay) / length];
+        let range = |[x, y]: [f64; 2]| {
+            let start = (f64::INFINITY, f64::NEG_INFINITY);
+            let at = hull.iter().map(|p| p[0] * x + p[1] * y);
+            at.fold(start, |(low, high), at| (low.min(at), high.max(at)))
+        };
+        let side = [-along[1], along[0]];
+        Some((along, range(along), side, range(side)))
+    });
+    let surface = |r: &(f64, f64), s: &(f64, f64)| (r.1 - r.0) * (s.1 - s.0);
+    let (along, reach, side, width) =
+        around.min_by(|a, b| surface(&a.1, &a.3).total_cmp(&surface(&b.1, &b.3)))?;
+    let (long, short) = if reach.1 - reach.0 >= width.1 - width.0 {
+        ((along, reach), (side, width))
+    } else {
+        ((side, width), (along, reach))
+    };
+    let middle = (short.1 .0 + short.1 .1) * 0.5;
+    let place = |at: f64| {
+        let of = |axis: usize| long.0[axis] * at + short.0[axis] * middle;
+        start + u * of(0) + v * of(1)
+    };
+    Some(Flat {
+        size: [long, short].map(|(_, (low, high))| high - low),
+        ends: [place(long.1 .0), place(long.1 .1)],
+    })
+}
+
+/// Corners around points in a plane, in order.
+fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let half = |points: &mut dyn Iterator<Item = &[f64; 2]>| {
+        let mut out: Vec<[f64; 2]> = Vec::new();
+        for p in points {
+            while let [.., a, b] = out[..] {
+                if (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0.0 {
+                    break;
+                }
+                out.pop();
+            }
+            out.push(*p);
+        }
+        out.pop();
+        out
+    };
+    let mut out = half(&mut points.iter());
+    out.extend(half(&mut points.iter().rev()));
+    out
+}
+
+/// Report marks of the same size as one, such as the many of a scale.
+fn together(seen: Vec<Seen>, cell: f64) -> Vec<ColorReport> {
+    let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < cell * ALIKE;
+    let alike = |a: &Seen, b: &Seen| {
+        let turned = a.flat.as_ref().zip(b.flat.as_ref()).is_some_and(|(a, b)| {
+            let off = [0, 1].map(|i| (a.size[i] - b.size[i]).abs());
+            off[0].max(off[1]) < cell * ALIKE
+        });
+        a.report.pieces == b.report.pieces && (turned || near(a.size(), b.size()))
+    };
+    let mut groups: Vec<Vec<Seen>> = Vec::new();
+    for one in seen {
+        match groups.iter_mut().find(|group| alike(&group[0], &one)) {
+            Some(group) => group.push(one),
+            None => groups.push(vec![one]),
+        }
+    }
+    // Digits beyond what the grid can tell only cost the reader time.
+    let unit = 10f64.powf((cell * ALIKE).log10().floor());
+    let short = |p: Vec3| p.to_array().map(|v| (v / unit).round() * unit);
+    // The box does not tell the size of what does not lie along the axes.
+    let describe = |group: &[Seen], report: &mut ColorReport| {
+        let listed = group.len() <= MOST_LISTED;
+        let straight = |one: &Seen| {
+            one.flat.as_ref().is_none_or(|flat| {
+                let mut size = one.size().to_array();
+                size.sort_by(f64::total_cmp);
+                let off = [size[2] - flat.size[0], size[1] - flat.size[1]];
+                off[0].abs().max(off[1].abs()) < cell * ALIKE
+            })
+        };
+        let same = group.iter().all(|one| near(one.size(), group[0].size()));
+        if same && group.iter().all(straight) {
+            if group.len() > 1 {
+                report.each = Some(group[0].size().to_array());
+                let center = |one: &Seen| {
+                    short((Vec3::from(one.report.min) + Vec3::from(one.report.max)) * 0.5)
+                };
+                report.centers = group.iter().filter(|_| listed).map(center).collect();
+            }
+            return;
+        }
+        report.flat = group[0].flat.as_ref().map(|flat| flat.size);
+        let flats = group.iter().filter_map(|one| one.flat.as_ref());
+        let ends = flats.map(|flat| flat.ends.map(short));
+        report.ends = ends.filter(|_| listed).collect();
+    };
+    let join = |group: Vec<Seen>| {
         if group.len() <= FEW {
-            return group;
+            let alone = |one: Seen| {
+                let mut report = one.report.clone();
+                let pieces = &one.pieces;
+                if !pieces.is_empty() && pieces.iter().all(|piece| alike(&pieces[0], piece)) {
+                    describe(pieces, &mut report);
+                } else {
+                    describe(&[one], &mut report);
+                }
+                report
+            };
+            return group.into_iter().map(alone).collect();
         }
         let corners = |corner: fn(&ColorReport) -> [f64; 3], pick: fn(Vec3, Vec3) -> Vec3| {
-            let corners = group.iter().map(|r| Vec3::from(corner(r)));
+            let corners = group.iter().map(|one| Vec3::from(corner(&one.report)));
             corners.reduce(pick).unwrap_or_default().to_array()
         };
-        vec![ColorReport {
-            shape: names(group.iter().map(|r| r.shape.as_str())),
-            each: Some(size(&group[0]).to_array()),
-            pieces: group[0].pieces,
+        let mut report = ColorReport {
+            shape: names(group.iter().map(|one| one.report.shape.as_str())),
             min: corners(|r| r.min, Vec3::min),
             max: corners(|r| r.max, Vec3::max),
-            area: group.iter().map(|r| r.area).sum(),
-        }]
+            area: group.iter().map(|one| one.report.area).sum(),
+            ..group[0].report.clone()
+        };
+        describe(&group, &mut report);
+        vec![report]
     };
     groups.into_iter().flat_map(join).collect()
 }

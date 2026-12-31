@@ -133,7 +133,9 @@ only color. Whatever surface of the part lies in or on such a shape takes its co
   surfaces; more than expected means floating pieces or sealed cavities. `max_deviation`: distance
   between mesh and exact shape, with the place if it is not tiny.
 - `colors`: what each `paint` and each colored cut covers. From three areas of the same size on, they
-  are together, with the size of `each` and the box and `area` of all.
+  are together, with the size and `centers` of `each` and the box and `area` of all. Flat ones that do not
+  lie along the axes, also those of one `polar_array`, have their length and width in `flat`, and in `ends` the middles of their short sides.
+  These are measured on the finished surface, so there is no need to probe the edges again.
 - Compare `size`, `min`, `max`, `volume` with what you intended. Coordinates are those of the model
   with every joint at 0.
 - `measure` finds gaps between parts, boxes, the thinnest wall, material and colors along a line, paths of

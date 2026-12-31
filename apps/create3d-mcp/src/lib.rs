@@ -20,6 +20,33 @@ use std::cell::RefCell;
 
 use serde_json::{json, Value};
 
+/// Start of the line that tells about a breakdown. `node/thread.js` looks for it.
+const BREAKDOWN: &str = "create3d broke down";
+
+/// Tell in one line on stderr what broke down, and while doing what.
+pub fn explain_breakdowns() {
+    std::panic::set_hook(Box::new(|info| {
+        let message = info.payload().downcast_ref::<&str>().copied();
+        let message = message.or_else(|| info.payload().downcast_ref::<String>().map(|s| &**s));
+        eprintln!(
+            "{}",
+            breakdown(
+                c3d_core::parallel::doing().as_deref(),
+                message.unwrap_or("unknown"),
+                info.location().map(ToString::to_string).as_deref(),
+            )
+        );
+    }));
+}
+
+fn breakdown(part: Option<&str>, message: &str, place: Option<&str>) -> String {
+    let part = part.map_or(String::new(), |part| {
+        format!(" while building part `{part}`")
+    });
+    let place = place.map_or(String::new(), |place| format!(" ({place})"));
+    format!("{BREAKDOWN}{part}: {}{place}", message.replace('\n', " "))
+}
+
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Answer one line of input, if it needs an answer.
@@ -86,6 +113,7 @@ thread_local! {
 /// Use this many threads besides this one, which waits for them. JavaScript must have them ready.
 #[no_mangle]
 pub extern "C" fn c3d_threads(count: usize) {
+    explain_breakdowns();
     c3d_core::parallel::set_threads(count);
 }
 
@@ -112,4 +140,19 @@ pub extern "C" fn c3d_reply() -> usize {
 #[no_mangle]
 pub extern "C" fn c3d_answer() -> *const u8 {
     BUFFER.with_borrow(|buffer| buffer.as_ptr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breakdowns_are_told_in_one_line() {
+        assert_eq!(
+            breakdown(Some("leg"), "one of\nthem: 1", Some("local.rs:55:36")),
+            "create3d broke down while building part `leg`: one of them: 1 (local.rs:55:36)"
+        );
+        assert_eq!(breakdown(None, "no", None), "create3d broke down: no");
+        assert!(include_str!("../node/thread.js").contains(BREAKDOWN));
+    }
 }
