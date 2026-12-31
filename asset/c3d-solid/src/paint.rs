@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyze::analyze_indexed;
 use crate::local::Local;
+use crate::pattern::{self, Pattern};
 use crate::shape::normal;
 use crate::{Indexed, Shape, Vec3};
 
@@ -23,6 +24,8 @@ const ALIKE: f64 = 0.05;
 const FEW: usize = 2;
 /// Of more areas than this, the places are left out.
 const MOST_LISTED: usize = 100;
+/// How far areas may be from where even steps would put them, in grid cells.
+const PLACED: f64 = 0.1;
 /// How far from a plane a flat area may be, as a share of its extent.
 const FLAT: f64 = 1e-5;
 /// Width of what may only be a strip along an edge where an area ends, in grid cells.
@@ -84,6 +87,9 @@ pub struct ColorReport {
     /// Middle of the two short sides of each of those.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ends: Vec<[[f64; 3]; 2]>,
+    /// Where they are, instead of `centers` or `ends`, if they are in even steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<Pattern>,
     /// Separate areas of each, left out if there is one.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub pieces: usize,
@@ -191,6 +197,7 @@ fn reports(mesh: &Indexed, paints: &[&Paint], marks: &[bool]) -> (Vec<Seen>, Vec
             centers: Vec::new(),
             flat: None,
             ends: Vec::new(),
+            pattern: None,
             pieces: measured.shells,
             min: measured.min,
             max: measured.max,
@@ -386,6 +393,13 @@ fn together(seen: Vec<Seen>, cell: f64) -> Vec<ColorReport> {
     // Digits beyond what the grid can tell only cost the reader time.
     let unit = 10f64.powf((cell * ALIKE).log10().floor());
     let short = |p: Vec3| p.to_array().map(|v| (v / unit).round() * unit);
+    let tidy = |mut pattern: Pattern| {
+        let turn = pattern.turn.iter_mut().map(|turn| &mut turn.center);
+        for p in pattern.first.iter_mut().chain(turn) {
+            *p = short((*p).into());
+        }
+        pattern
+    };
     // The box does not tell the size of what does not lie along the axes.
     let describe = |group: &[Seen], report: &mut ColorReport| {
         let listed = group.len() <= MOST_LISTED;
@@ -402,16 +416,23 @@ fn together(seen: Vec<Seen>, cell: f64) -> Vec<ColorReport> {
             if group.len() > 1 {
                 report.each = Some(group[0].size().to_array());
                 let center = |one: &Seen| {
-                    short((Vec3::from(one.report.min) + Vec3::from(one.report.max)) * 0.5)
+                    vec![(Vec3::from(one.report.min) + Vec3::from(one.report.max)) * 0.5]
                 };
-                report.centers = group.iter().filter(|_| listed).map(center).collect();
+                let centers: Vec<_> = group.iter().map(center).collect();
+                report.pattern = pattern::find(&centers, cell * PLACED).map(tidy);
+                if report.pattern.is_none() && listed {
+                    report.centers = centers.iter().map(|center| short(center[0])).collect();
+                }
             }
             return;
         }
         report.flat = group[0].flat.as_ref().map(|flat| flat.size);
         let flats = group.iter().filter_map(|one| one.flat.as_ref());
-        let ends = flats.map(|flat| flat.ends.map(short));
-        report.ends = ends.filter(|_| listed).collect();
+        let ends: Vec<_> = flats.map(|flat| flat.ends.to_vec()).collect();
+        report.pattern = pattern::find(&ends, cell * PLACED).map(tidy);
+        if report.pattern.is_none() && listed {
+            report.ends = ends.iter().map(|e| [short(e[0]), short(e[1])]).collect();
+        }
     };
     let join = |group: Vec<Seen>| {
         if group.len() <= FEW {

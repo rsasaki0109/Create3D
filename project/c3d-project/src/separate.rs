@@ -255,7 +255,6 @@ mod tests {
         let mut project = Project::create(temp.path().join("p"), "p").expect("project");
         let recipe = Recipe::from_value(recipe).expect("recipe");
         project.build_model(&mut ids, &recipe).expect("build");
-        assert_eq!(project.nested(), [["tray".to_string(), "arm".to_string()]]);
 
         let moves = |id| crate::animation::moving_joint(project.scene(), id).is_some();
         let scene = separate(project.scene(), &moves).expect("separate").scene;

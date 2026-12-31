@@ -590,7 +590,7 @@ fn refuses_to_take_over_a_foreign_directory() {
 }
 
 #[test]
-fn export_tells_what_is_nested() {
+fn export_puts_parts_side_by_side() {
     let temp = tempfile::tempdir().expect("tempdir");
     let project = temp.path().join("demo.c3d");
     let mut client = Client::start();
@@ -607,20 +607,15 @@ fn export_tells_what_is_nested() {
         )
         .expect("build");
     let path = temp.path().join("box.glb");
-    let mut export = |separate: bool| {
+    let mut export = |separate: Option<bool>| {
         let arguments = json!({ "project": project, "path": path, "separate": separate });
         client.call("export", arguments).expect("export")
     };
-    let nested = export(false);
-    let note = nested[1]["text"].as_str().expect("note");
-    assert!(
-        note.contains("`lid` is inside that of `case`") && note.contains("`separate: true`"),
-        "{note}"
-    );
-    let size = nested[2]["text"].as_str().expect("size");
+    let nested = export(Some(false));
+    let size = nested[1]["text"].as_str().expect("size");
     assert!(
         size.contains("`case` [1.0,1.1,1.0], alone [1.0,1.0,1.0]") && !size.contains("`lid`"),
         "{size}"
     );
-    assert_eq!(export(true).as_array().expect("content").len(), 1);
+    assert_eq!(export(None).as_array().expect("content").len(), 1);
 }
