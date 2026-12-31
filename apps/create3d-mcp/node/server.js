@@ -110,7 +110,8 @@ export class Server {
         this.#apps = message.params?.capabilities?.extensions?.[APPS] !== undefined;
         reply.result.capabilities.resources = {};
         reply.result.instructions += ` Here, projects are folders in ${this.#folder}: give a short name such as ` +
-          "`desk-lamp` as `project`, and names of files in it as `path`. Call `live_view` after the first build and when " +
+          "`desk-lamp` as `project`. Files that you import or export are in that folder too, beside the projects: give their " +
+          "names as `path`. Call `live_view` after the first build and when " +
           "the work is done. The user can change the model there, so get it with `model_get` before you build on it again.";
       }
       if (message?.method === "tools/list") {

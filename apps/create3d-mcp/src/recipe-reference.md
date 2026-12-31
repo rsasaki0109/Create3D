@@ -289,7 +289,7 @@ Hollow things with even walls, and what opens into them.
 
 ## Topic `textures`: patterns and images
 
-Wood, bricks, fabric, printed labels.
+Wood, bricks, fabric, image files. Not for marks, labels, and fields of one color: `paint` draws them.
 
 `"texture": { "pattern": "wood", "size": 0.3, "colors": [[r,g,b],[r,g,b]] }`, or `{ "image": "label" }`
 from `image_import`. The `color` of the part multiplies it.
