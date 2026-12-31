@@ -35,6 +35,7 @@ use thiserror::Error;
 
 pub use analyze::{analyze_mesh, MeshReport};
 pub use field::MeshField;
+pub use paint::ColorReport;
 pub use recipe::{
     Joint, JointKind, Part, PartGearing, PartPin, Recipe, Surface, Texture, TextureSource,
     DEFAULT_RESOLUTION, MAX_RESOLUTION, MIN_RESOLUTION,
@@ -106,6 +107,9 @@ pub struct PartReport {
     /// Farthest sampled vertex of an imported mesh from the built surface, in meters.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_detail_loss: Option<f64>,
+    /// What each `paint` and each colored cut covers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colors: Vec<ColorReport>,
     /// Problems worth fixing, such as features too small for the resolution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -195,25 +199,41 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
     let mut warnings = Vec::new();
     let mut fine = solid.mesh;
     let areas: Vec<_> = part.areas().collect();
-    let mut looks = Vec::new();
+    let (mut looks, mut colors) = (Vec::new(), Vec::new());
     if !areas.is_empty() {
-        let (found, unseen) = paint::apply(&mut fine, shape, &areas, cell_size);
-        looks = found;
+        let (found, seen, unseen) = paint::apply(&mut fine, shape, &areas, cell_size);
+        (looks, colors) = (found, seen);
         warnings.extend(unseen.into_iter().map(|path| {
             format!("the color of `{path}` is not seen: it is on no surface of the part")
         }));
     }
-    let indexed = decimate::decimate(fine, cell_size * 0.2);
+    let deviation = |mesh: &Indexed| {
+        let centers = mesh.triangles.iter().map(|t| {
+            let corners = t.iter().map(|&i| mesh.positions[i as usize]);
+            corners.sum::<Vec3>() / 3.0
+        });
+        let points: Vec<Vec3> = centers.chain(mesh.positions.iter().copied()).collect();
+        parallel_map(&points, |p| shape.distance(*p).abs())
+            .into_iter()
+            .fold(0.0, f64::max)
+    };
+    let mut indexed = decimate::decimate(fine.clone(), cell_size * 0.2);
+    let mut max_deviation = deviation(&indexed);
+    if max_deviation > cell_size * 0.75 {
+        // Where thin things cross, the other side is as close as what may be off.
+        let careful = decimate::decimate(fine, cell_size * 0.02);
+        let better = deviation(&careful);
+        if better < max_deviation * 0.8 {
+            (indexed, max_deviation) = (careful, better);
+        }
+    }
+    if max_deviation > cell_size * 1.5 {
+        warnings.push(format!(
+            "the mesh is up to {max_deviation:.6} m off somewhere, as with thin things that \
+             cross. Raise `resolution` (max {MAX_RESOLUTION}) or make them thicker."
+        ));
+    }
     let report = analyze::analyze_indexed(&indexed);
-
-    let centers = indexed.triangles.iter().map(|t| {
-        let corners = t.iter().map(|&i| indexed.positions[i as usize]);
-        corners.sum::<Vec3>() / 3.0
-    });
-    let points: Vec<Vec3> = centers.chain(indexed.positions.iter().copied()).collect();
-    let max_deviation = parallel_map(&points, |p| shape.distance(*p).abs())
-        .into_iter()
-        .fold(0.0, f64::max);
 
     let whole = local::Local::whole(shape);
     warnings.extend(shape.folds(&|p, size| whole.distance(p).abs() < size));
@@ -241,6 +261,15 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         .collect();
     let mut mesh = shading::render_mesh(&indexed, shape, cell_size, part.surface.texture.as_ref());
     mesh.areas = shading::areas(&indexed, &looks, &part.surface);
+    if let Some((place, off)) = missing(&solid.lost, &mesh, cell_size) {
+        let [x, y, z] = place.to_array();
+        warnings.push(format!(
+            "something too thin for the grid is missing around [{x:.4}, {y:.4}, {z:.4}], up to \
+             {off:.6} m from what was built. Make it thicker than {:.6} m, raise `resolution` \
+             (max {MAX_RESOLUTION}), or split it into its own part.",
+            cell_size * mesher::THINNEST
+        ));
+    }
     if report.watertight && !analyze_mesh(&mesh).watertight {
         warnings.push(
             "the solid touches itself along an edge or at a point, which slicers and physics \
@@ -265,9 +294,21 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         cell_size,
         max_deviation,
         max_detail_loss,
+        colors,
         warnings,
     };
     Ok((mesh, report))
+}
+
+/// The place farthest from the mesh, if it is far enough to be missed, and how far.
+fn missing(lost: &[Vec3], mesh: &MeshAssetData, cell: f64) -> Option<(Vec3, f64)> {
+    if lost.is_empty() {
+        return None;
+    }
+    let field = MeshField::new(mesh).ok()?;
+    let off = parallel_map(lost, |p| (*p, field.unsigned(*p)));
+    let farthest = off.into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
+    farthest.filter(|(_, off)| *off > cell)
 }
 
 pub(crate) use c3d_core::math::DVec3 as Vec3;

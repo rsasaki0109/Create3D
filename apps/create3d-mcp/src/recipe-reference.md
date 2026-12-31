@@ -24,6 +24,7 @@ Units are meters. +Y is up, +Z faces the viewer in the `front` view. Angles are 
 - `resolution`: grid cells along the part's longest side, 8..320, default 96. Flat faces and sharp
   edges are exact at any resolution; raise it for small holes, thin walls, and fine curves. A
   feature, also a rounding, needs at least 2 cells. A small part of its own needs fewer cells.
+  Points of needles and blades come out in full, and sheets thinner than a cell stay whole.
 - `"repeat": 4` builds a part four times, named `leg_0` to `leg_3`, with `i` = 0..3 in expressions.
 - Any number may be an expression starting with `=`: parameters, `+ - * / ( )`, `pi`, `sin cos tan
   asin acos atan atan2(y, x)` (degrees), `sqrt abs floor ceil round min max`.
@@ -123,7 +124,8 @@ only color. Whatever surface of the part lies in or on such a shape takes its co
 - A shape that cuts colors the faces it cuts, as for a cutaway. Rounding by `smooth` belongs to the part
   or to a `color` on the `union` itself.
 - `paint` is for marks, bands, and labels; make its shapes reach through the surface. They need no higher
-  `resolution`. Later ones cover earlier ones.
+  `resolution`. Later ones cover earlier ones. One that ends level with an edge also colors the face
+  around it as deep as it reaches in, so let it reach in only 0.00001.
 - `metallic`, `roughness`, `emissive` may go with the `color`; the first two default to those of the
   part. The texture of the part does not go on these areas.
 
@@ -131,6 +133,8 @@ only color. Whatever surface of the part lies in or on such a shape takes its co
 
 - `watertight`, `bad_edges`: closed surface. `shells`: connected surfaces; more than expected means
   floating pieces or sealed cavities. `max_deviation`: distance between mesh and exact shape.
+- `colors`: the box and surface that each `paint` and each colored cut covers, to compare with the
+  sizes you want, and in how many `pieces` if not one.
 - Compare `size`, `min`, `max`, `volume` with what you intended. Coordinates are those of the model
   with every joint at 0.
 - `measure` finds gaps between parts, boxes, the thinnest wall, material along a line, and what a
@@ -193,6 +197,8 @@ Joints, tracks, loops, checking for collisions. The other topics on moving parts
   beyond the keys), `linear` (constant speed, for spinning), `step` (jumps).
 - `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
   as `center + swing * sin(...)`, with whole `cycles` per clip. It always loops cleanly.
+- Exports follow the exact motion within 0.005 degrees or 0.02% of the way, also between keys, so
+  waves need no keys of your own.
 - Do not compute keys that follow from others: `reach` moves a point and works out the joints,
   `pin` makes linkages follow, `geared` gears, belts, and screws; each is a topic.
 - To loop with `keys`, end in the pose you start in, or on whole turns.

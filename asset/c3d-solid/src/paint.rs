@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
+use serde::{Deserialize, Serialize};
 
+use crate::analyze::analyze_indexed;
 use crate::local::Local;
 use crate::shape::normal;
 use crate::{Indexed, Shape, Vec3};
@@ -15,6 +17,8 @@ const BORDER: f64 = 0.01;
 /// cell, go through it.
 const CLOSE: f64 = 0.02;
 const MOST_ROUNDS: usize = 8;
+/// Width of what may only be a strip along an edge where an area ends, in grid cells.
+const STRIP: f64 = 0.06;
 
 /// Look of the surface that a shape covers, as far as it differs from that of the part.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,23 +57,50 @@ impl Area {
     }
 }
 
+/// What a color covers in the finished part.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorReport {
+    /// Shape in the part's recipe that has the color.
+    pub shape: String,
+    /// Separate areas, left out if there is one.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub pieces: usize,
+    /// Lowest corner of the box around them.
+    pub min: [f64; 3],
+    /// Highest corner of the box around them.
+    pub max: [f64; 3],
+    /// Their surface in square meters.
+    pub area: f64,
+}
+
+fn one() -> usize {
+    1
+}
+
+fn is_one(count: &usize) -> bool {
+    *count == 1
+}
+
 /// Divide triangles along the borders of areas and label them. Later areas cover earlier
-/// ones. Returns the looks, label 1 being the first, and where areas cover nothing.
+/// ones. Returns the looks, label 1 being the first, what is seen of the areas, and where
+/// there are areas that cover nothing.
 pub(crate) fn apply(
     mesh: &mut Indexed,
     solid: &Shape,
     areas: &[Area],
     cell: f64,
-) -> (Vec<Look>, Vec<String>) {
-    let mut looks: Vec<Look> = Vec::new();
+) -> (Vec<Look>, Vec<ColorReport>, Vec<String>) {
     // Copies of one shape share a path, and only one of them has to be seen.
-    let mut seen: Vec<(&str, bool)> = Vec::new();
+    let mut paints: Vec<&Paint> = Vec::new();
+    // Pieces of the solid with a color of their own are where they were put.
+    let mut marks: Vec<bool> = Vec::new();
     mesh.labels = vec![0; mesh.triangles.len()];
     for area in areas {
-        let known = looks.iter().position(|look| *look == area.paint.look);
+        let known = paints.iter().position(|paint| **paint == area.paint);
         let label = known.unwrap_or_else(|| {
-            looks.push(area.paint.look.clone());
-            looks.len() - 1
+            paints.push(&area.paint);
+            marks.push(area.skin || area.free);
+            paints.len() - 1
         });
         let mut work = Work {
             mesh,
@@ -78,14 +109,66 @@ pub(crate) fn apply(
             cell,
             values: Vec::new(),
         };
-        let found = work.cover(label as u32 + 1);
-        match seen.iter_mut().find(|(path, _)| *path == area.paint.path) {
-            Some((_, any)) => *any |= found,
-            None => seen.push((&area.paint.path, found)),
-        }
+        work.cover(label as u32 + 1);
     }
-    let unseen = seen.into_iter().filter(|(_, any)| !any);
-    (looks, unseen.map(|(path, _)| path.to_string()).collect())
+    let (seen, unseen) = reports(mesh, &paints, &marks);
+    let mut looks: Vec<Look> = Vec::new();
+    let mut labels = vec![0];
+    for paint in paints {
+        let known = looks.iter().position(|look| *look == paint.look);
+        labels.push(
+            known.unwrap_or_else(|| {
+                looks.push(paint.look.clone());
+                looks.len() - 1
+            }) as u32
+                + 1,
+        );
+    }
+    for label in &mut mesh.labels {
+        *label = labels[*label as usize];
+    }
+    (looks, seen, unseen)
+}
+
+/// Measure what each paint covers, if it is one of the `marks`, and find those that cover
+/// nothing.
+fn reports(mesh: &Indexed, paints: &[&Paint], marks: &[bool]) -> (Vec<ColorReport>, Vec<String>) {
+    let mut groups: Vec<Indexed> = vec![Indexed::default(); paints.len()];
+    let mut ids: HashMap<(u32, u32), u32> = HashMap::new();
+    for (t, label) in mesh.triangles.iter().zip(&mesh.labels) {
+        let Some(group) = label.checked_sub(1).map(|i| &mut groups[i as usize]) else {
+            continue;
+        };
+        let t = t.map(|v| {
+            *ids.entry((*label, v)).or_insert_with(|| {
+                group.positions.push(mesh.positions[v as usize]);
+                group.positions.len() as u32 - 1
+            })
+        });
+        group.triangles.push(t);
+    }
+    let (mut seen, mut unseen) = (Vec::new(), Vec::new());
+    for ((group, paint), mark) in groups.iter().zip(paints).zip(marks) {
+        if group.triangles.is_empty() {
+            unseen.push(paint.path.clone());
+            continue;
+        }
+        if !mark {
+            continue;
+        }
+        let measured = analyze_indexed(group);
+        seen.push(ColorReport {
+            shape: match paint.path.split_once("].") {
+                Some((_, inside)) => inside.into(),
+                None => paint.path.clone(),
+            },
+            pieces: measured.shells,
+            min: measured.min,
+            max: measured.max,
+            area: measured.area,
+        });
+    }
+    (seen, unseen)
 }
 
 struct Work<'a> {
@@ -128,8 +211,7 @@ impl Work<'_> {
         self.mesh.positions[v as usize]
     }
 
-    /// Returns whether anything is in the area.
-    fn cover(&mut self, label: u32) -> bool {
+    fn cover(&mut self, label: u32) {
         self.values = parallel_map(&self.mesh.positions, |p| self.value(*p));
         // Small marks need smaller triangles than the solid does.
         let mut target = self.cell * 0.4;
@@ -142,7 +224,40 @@ impl Work<'_> {
                 break;
             }
         }
-        self.cut(label)
+        self.cut(label);
+    }
+
+    /// Whether a triangle in the area is only a strip around an edge of the solid, where the
+    /// area ends.
+    fn is_strip(&self, t: [u32; 3]) -> bool {
+        let corners = t.map(|v| self.at(v));
+        let distance = |p: Vec3| self.area.shape.distance(p);
+        let width = self.cell * STRIP;
+        if corners.iter().any(|p| distance(*p).abs() > width) {
+            return false;
+        }
+        let center = corners.into_iter().sum::<Vec3>() / 3.0;
+        let face = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+        let face = face.unit_or(Vec3::ZERO);
+        // Toward the middle of the area: that is the surface of the shape for a skin.
+        let toward = |from: Vec3| {
+            let out = normal(distance, from, self.cell * 1e-3);
+            let side = if self.area.skin {
+                distance(from).signum()
+            } else {
+                1.0
+            };
+            out * -side
+        };
+        let way = toward(center);
+        let along = way - face * way.dot(face);
+        if along.size() < 0.7 {
+            // The area lies on the surface here.
+            return false;
+        }
+        // The surface goes on that way under a mark, but not beyond an edge.
+        let ahead = center + along.unit_or(Vec3::ZERO) * (width * 3.0);
+        self.solid.distance(ahead).abs() > width
     }
 
     /// Edges of triangles that `wanted` picks, each once.
@@ -258,7 +373,7 @@ impl Work<'_> {
     }
 
     /// Divide triangles along the border and label those inside.
-    fn cut(&mut self, label: u32) -> bool {
+    fn cut(&mut self, label: u32) {
         let outside = |work: &Self, v: u32| work.values[v as usize] > 0.0;
         let (crossing, places) = loop {
             let crossing = self.edges(|(a, b)| outside(self, a) != outside(self, b));
@@ -282,15 +397,17 @@ impl Work<'_> {
                 self.mesh.positions.push(place);
             }
         }
-        let mut found = false;
         let old = std::mem::take(&mut self.mesh.triangles);
         let labels = std::mem::take(&mut self.mesh.labels);
+        // What was there before, for each of the new triangles.
+        let (mut below, mut last) = (Vec::new(), 0);
         for (t, before) in old.into_iter().zip(labels) {
+            below.resize(self.mesh.labels.len(), last);
+            last = before;
             let out = t.map(|v| outside(self, v));
             let count = out.iter().filter(|out| **out).count();
             if count == 0 || count == 3 {
                 let inside = count == 0 && self.is_inside(t);
-                found |= inside;
                 self.add(t, if inside { label } else { before });
                 continue;
             }
@@ -306,7 +423,6 @@ impl Work<'_> {
             };
             match (on_ab, on_ca) {
                 (Some(p), Some(q)) => {
-                    found = true;
                     if let Some(tip) = self.tip([a, b, c], p, q, lone_is_in) {
                         let x = self.mesh.positions.len() as u32;
                         self.mesh.positions.push(tip);
@@ -328,19 +444,25 @@ impl Work<'_> {
                 }
                 // The border runs through a corner that is inside.
                 (Some(p), None) => {
-                    found |= !lone_is_in;
                     self.add([a, p, c], before);
                     self.add([p, b, c], if lone_is_in { before } else { label });
                 }
                 (None, Some(q)) => {
-                    found |= !lone_is_in;
                     self.add([a, b, q], before);
                     self.add([b, c, q], if lone_is_in { before } else { label });
                 }
                 (None, None) => self.add(t, before),
             }
         }
-        found
+        below.resize(self.mesh.labels.len(), last);
+        let new = self.mesh.triangles.iter().zip(&self.mesh.labels);
+        let new: Vec<([u32; 3], bool)> = new.map(|(t, now)| (*t, *now == label)).collect();
+        let strips = parallel_map(&new, |(t, new)| *new && self.is_strip(*t));
+        for (i, strip) in strips.into_iter().enumerate() {
+            if strip {
+                self.mesh.labels[i] = below[i];
+            }
+        }
     }
 
     /// Whether a triangle with all corners in or on the area is inside. It could be the

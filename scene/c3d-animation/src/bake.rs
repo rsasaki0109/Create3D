@@ -7,8 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Clip, Interpolation, Track};
 
-/// Samples per second where a curve has to be approximated.
-const RATE: f64 = 30.0;
+/// Accepted error between samples, in radians.
+const TURN_ERROR: f64 = 5e-5;
+/// The same for slides, as a share of the way.
+const SLIDE_ERROR: f64 = 1e-4;
+/// Samples are never much closer than this, in seconds.
+const SHORTEST: f64 = 2e-3;
 
 /// A clip as transforms over time, which is what file formats store.
 #[derive(Debug, Clone, PartialEq)]
@@ -121,13 +125,34 @@ pub fn bake<'a>(clip: &Clip, joint: impl Fn(EntityId) -> Option<&'a RobotJoint>)
 }
 
 fn times(track: &Track, duration: f64, rotates: bool) -> Vec<f64> {
+    let values = || track.keys.iter().map(|key| key[1]);
+    let travel = values().fold(f64::MIN, f64::max) - values().fold(f64::MAX, f64::min);
+    let accepted = if rotates {
+        TURN_ERROR
+    } else {
+        (travel * SLIDE_ERROR).max(1e-9)
+    };
+    // Players move in straight lines between samples, so bends need several.
+    let bent = |t0: f64, t1: f64, pieces: f64| {
+        let step = (t1 - t0) / pieces;
+        (0..pieces as usize).any(|i| {
+            let start = t0 + step * i as f64;
+            let [a, b] = [start, start + step].map(|t| track.sample(t, duration));
+            [0.25, 0.5, 0.75].iter().any(|share| {
+                let there = track.sample(start + step * share, duration);
+                (there - (a + (b - a) * share)).abs() > accepted
+            })
+        })
+    };
     let mut times = Vec::new();
     for pair in track.keys.windows(2) {
         let ([t0, v0], [t1, v1]) = (pair[0], pair[1]);
-        let mut pieces = match track.interpolation {
-            Interpolation::Smooth if v0 != v1 => ((t1 - t0) * RATE).ceil(),
-            _ => 1.0,
-        };
+        let mut pieces = 1.0;
+        if track.interpolation == Interpolation::Smooth && v0 != v1 {
+            while (t1 - t0) / pieces > SHORTEST && bent(t0, t1, pieces) {
+                pieces = f64::ceil(pieces * 1.3);
+            }
+        }
         if rotates && track.interpolation != Interpolation::Step {
             // Rotations are only unambiguous below half a turn. Smooth curves run
             // up to three times their mean speed.
@@ -187,6 +212,27 @@ mod tests {
                 })
                 .sum();
             assert!((f64::from(total) - turns).abs() < 0.05, "{total}");
+        }
+    }
+
+    #[test]
+    fn curves_are_followed_closely() {
+        let keys = [[0.0, 0.0], [0.5, 1.2], [2.0, -0.4]];
+        let track = Track {
+            target: (),
+            interpolation: Interpolation::Smooth,
+            keys: keys.to_vec(),
+        };
+        let channel = baked(RobotJointType::Revolute, Interpolation::Smooth, &keys);
+        assert!(channel.times.len() < 400, "{}", channel.times.len());
+        for i in 0..=1000 {
+            let time = f64::from(i) * 0.002;
+            let mut transform = Transform::IDENTITY;
+            channel.apply(time, &mut transform);
+            let q = transform.rotation;
+            let angle = 2.0 * f64::from(q.z).atan2(q.w.into());
+            let off = (angle - track.sample(time, 2.0)).abs();
+            assert!(off < 6e-5, "{off} at {time} s");
         }
     }
 

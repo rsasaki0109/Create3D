@@ -92,8 +92,9 @@ impl<T> Track<T> {
         }
     }
 
-    /// Slope at a key, chosen so that the curve never overshoots its keys
-    /// (Fritsch-Butland). Clips that end where they start loop without a hitch.
+    /// Slope at a key: that of the parabola through it and its neighbors, limited so that
+    /// the curve never overshoots its keys (Steffen). Clips that end where they start loop
+    /// without a hitch.
     fn slope(&self, index: usize, duration: f64) -> f64 {
         let last = self.keys.len() - 1;
         let secant = |a: usize| {
@@ -114,8 +115,8 @@ impl<T> Track<T> {
         if d0 * d1 <= 0.0 {
             return 0.0;
         }
-        let (w0, w1) = (2.0 * h1 + h0, h1 + 2.0 * h0);
-        (w0 + w1) / (w0 / d0 + w1 / d1)
+        let slope = (d0 * h1 + d1 * h0) / (h0 + h1);
+        slope.abs().min(2.0 * d0.abs().min(d1.abs())).copysign(d0)
     }
 }
 
