@@ -29,6 +29,7 @@ AI agents can model without Blender.
 - **Smooth small roundings** — roundings about as small as a grid cell no longer have wavy edges, and no longer leave streaks on the faces next to them. Meshes follow curves more closely where they bend a lot
 - **Faster coloring** — parts with several colors build in about half the time at high resolutions
 - **Export says what is nested** — when a moving part goes into the node of another one, `export` says so, and how to have them side by side
+- **No crash with flat tube ends** — a tube with flat ends that is blended with something else could stop the modeler ("The modeler broke down")
 - **Reports say where** — the largest deviation, pieces on their own, closed cavities, and the smallest feature come with their place
 - **Pictures are filled** — `render` and the picture after a build show the scene as large as it fits, instead of with room for turning it. Views along an axis keep a common scale
 - **Check what was exported** — `measure` gives the colors where a line enters and leaves a part, and `paths` of points with the turn of the part during an animation, also for an imported .glb
