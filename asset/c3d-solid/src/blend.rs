@@ -62,6 +62,10 @@ impl Blend {
         let mut side = Side::Of(usize::MAX);
         for child in children {
             let other = distance(child, p);
+            if !least.is_finite() {
+                (least, side) = (other, Side::Of(child));
+                continue;
+            }
             let seam = child.checked_sub(1).and_then(|i| self.seams[i].as_ref());
             let left = if (least - other).abs() >= width {
                 Share::default()

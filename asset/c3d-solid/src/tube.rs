@@ -202,7 +202,9 @@ impl Tube {
         for index in start..(start + GROUP).min(self.line.len() - 1) {
             let t = along(index);
             let ((a, ra), (b, rb)) = (self.line[index], self.line[index + 1]);
-            if (0.0..=1.0).contains(&t) {
+            // Rounding must not leave a gap at the ends, where a place would be on no segment.
+            if (-1e-9..=1.0 + 1e-9).contains(&t) {
+                let t = t.clamp(0.0, 1.0);
                 *best = best.min(p.gap(a.lerp(b, t)) - (ra + (rb - ra) * t));
             } else if t < 0.0 && before.is_some_and(|before| before > 1.0) {
                 *best = best.min(p.gap(a) - ra);

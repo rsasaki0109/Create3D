@@ -1452,6 +1452,35 @@ fn rounded_rims_leave_common_faces_flat() {
 }
 
 #[test]
+fn tubes_end_without_a_gap() {
+    // Places exactly on the flat ends, up to rounding, are on no segment or beyond the end.
+    let (a, b) = (
+        Vec3::new(0.024, 0.034, 0.009),
+        Vec3::new(0.037, 0.0045, 0.015),
+    );
+    let tube = json!({ "op": "tube", "points": [a.to_array(), b.to_array()], "curved": false,
+                       "radius": [0.0062, 0.0032] });
+    let shape = Shape::parse(tube.clone(), "shape", &no_meshes).expect("valid");
+    let axis = (b - a).normalize();
+    let u = axis.any_orthonormal_vector();
+    for i in 0..2000 {
+        let turn = c3d_core::math::DQuat::from_axis_angle(axis, f64::from(i) * 0.7);
+        let away = turn * u * (0.003 * f64::from(i) / 2000.0);
+        for end in [a, b] {
+            let d = shape.distance(end + away);
+            assert!(d.abs() < 1e-9, "{d} at {i}");
+        }
+    }
+    // Blended with something else, that broke the modeler.
+    let ball = json!({ "op": "sphere", "radius": 0.0055, "at": b.to_array() });
+    let leg = json!({ "op": "difference", "children": [
+        { "op": "mirror", "axis": "x", "child": { "op": "mirror", "axis": "z", "child":
+            { "op": "union", "smooth": 0.002, "children": [tube, ball] } } },
+        { "op": "box", "size": [0.2, 0.02, 0.2], "at": [0, -0.01, 0] }] });
+    assert!(build_at(leg, 200).report.mesh.watertight);
+}
+
+#[test]
 fn reports_say_where() {
     // A thin wire and a small ball away from a block, everything turned and moved.
     let shape = json!({ "op": "union", "at": [1, 0, 0], "rotate": [0, 0, 90], "children": [
