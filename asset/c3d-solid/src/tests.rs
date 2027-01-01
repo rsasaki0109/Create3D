@@ -2606,7 +2606,13 @@ fn led(model: &BuiltModel, part: &str, point: DVec3, time: f64) -> DVec3 {
     let paths: Vec<_> = paths.filter(|path| path.entity == part).collect();
     assert_eq!(paths.len(), 2, "{part}");
     paths.iter().for_each(|p| p.apply(time, &mut transform));
-    transform.rotation.as_dquat() * point + transform.translation.as_dvec3()
+    let pivot = model
+        .parts
+        .iter()
+        .find(|p| p.name == part)
+        .expect("part")
+        .pivot;
+    transform.rotation.as_dquat() * (point - pivot) + transform.translation.as_dvec3()
 }
 
 #[test]

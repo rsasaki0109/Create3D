@@ -78,9 +78,11 @@ pub struct Part {
     geared: Vec<RawGeared>,
     /// Joints that turn and go along their axis at once.
     screws: Vec<Screw>,
-    /// Point that the part moves around: that of its own joint, or else of the closest part
-    /// that carries it and has one.
+    /// Point that the part moves around: that of its own joint or `move`, or else of the closest
+    /// part that carries it and has one.
     pub pivot: Vec3,
+    /// The point that a `move` leads.
+    led: Option<Vec3>,
     /// The evaluated shape, as text.
     source: String,
     /// Name before `repeat` numbered it, and the number.
@@ -451,6 +453,7 @@ impl Recipe {
                     geared: Vec::new(),
                     screws: Vec::new(),
                     pivot: Vec3::ZERO,
+                    led: None,
                     source,
                     copy: copy.map(|i| (base, i)),
                     joints: Vec::new(),
@@ -497,12 +500,40 @@ impl Recipe {
                 "at least one part needs a `shape`",
             ));
         }
+        self.lead(&mut parts, &parameters);
         resolve_parents(&mut parts)?;
         resolve_pins(&mut parts)?;
         mesh_threads(&mut parts)?;
         resolve_screws(&mut parts)?;
         mesh_gears(&mut parts)?;
         Ok(parts)
+    }
+
+    /// Find the points that are led by a `move`. Parts turn about them, so that those stay on
+    /// their way between the samples in files. Faults are told by [`Self::animations`].
+    fn lead(&self, parts: &mut [Part], parameters: &BTreeMap<String, f64>) {
+        let tracks = self
+            .animations
+            .iter()
+            .filter_map(|clip| clip["tracks"].as_array());
+        for track in tracks.flatten() {
+            let (name, point) = (&track["part"], &track["move"]["point"]);
+            for part in parts
+                .iter_mut()
+                .filter(|p| p.joint.is_none() && p.led.is_none())
+            {
+                let base = part.copy.as_ref().map(|copy| &copy.0);
+                if *name != part.name && base.is_none_or(|base| name != base) {
+                    continue;
+                }
+                let mut point = point.clone();
+                let copy = part.copy.as_ref().map(|copy| copy.1);
+                if substitute_copy(&mut point, parameters, copy, "").is_ok() {
+                    let point: Option<[f64; 3]> = serde_json::from_value(point).ok();
+                    part.led = point.map(Vec3::from);
+                }
+            }
+        }
     }
 
     /// Evaluate the animations against the parts returned by [`Recipe::parts`].
@@ -634,7 +665,10 @@ impl Recipe {
                         let path = format!("{path}.move");
                         let led = Led::new(led.clone(), &clock, copy, &path)?;
                         let point = led.point - pivot(parts, part);
-                        let origin = pivot(parts, part);
+                        let carrier = part.parent.as_ref();
+                        let carrier =
+                            carrier.and_then(|name| parts.iter().find(|p| p.name == *name));
+                        let origin = carrier.map_or(Vec3::ZERO, |part| pivot(parts, part));
                         let mut wrong = None;
                         let mut place = |time: f64| {
                             let (at, turn) = led.at(time, &clock, copy, &path).map_err(|err| {
@@ -1627,6 +1661,9 @@ fn pivot(parts: &[Part], part: &Part) -> Vec3 {
     while let Some(part) = next {
         if let Some(joint) = &part.joint {
             return joint.at;
+        }
+        if let Some(led) = part.led {
+            return led;
         }
         let parent = part.parent.as_ref();
         next = parent.and_then(|name| parts.iter().find(|p| p.name == *name));
