@@ -486,9 +486,9 @@ fn measures_a_cup() {
     near(&found["smoothness"][0]["turn"], 5.73, 0.1);
     near(&found["smoothness"][1]["turn"], 5.73, 0.05);
     assert!(found["smoothness"][2]["error"].is_string(), "{found}");
-    assert!(found["lines"][0][0].get("colors").is_none(), "{found}");
-    near(&found["lines"][0][0]["length"], 0.004, 0.05);
-    near(&found["lines"][1][0]["length"], 0.02, 1e-4);
+    assert!(found["lines"][0][0].get(4).is_none(), "{found}");
+    near(&found["lines"][0][0][3], 0.004, 0.05);
+    near(&found["lines"][1][0][3], 0.02, 1e-4);
     near(&found["capacity"][0]["volume"], 0.0003868, 0.02);
     near(&found["boxes"][0]["size"][0], 0.15, 0.01);
     near(&found["boxes"][1]["size"][1], 0.02, 0.01);
@@ -545,10 +545,10 @@ fn exports_can_be_checked() {
         }
     };
     let solid = &found["lines"][0][0];
-    near(&solid["colors"][0], [0.9, 0.1, 0.1]);
-    near(&solid["colors"][1], [0.1, 0.2, 0.8]);
+    near(&solid[4]["colors"][0], [0.9, 0.1, 0.1]);
+    near(&solid[4]["colors"][1], [0.1, 0.2, 0.8]);
     // This one ends inside.
-    assert!(found["lines"][1][0]["colors"][1].is_null(), "{found}");
+    assert!(found["lines"][1][0][4]["colors"][1].is_null(), "{found}");
     let half = std::f64::consts::FRAC_1_SQRT_2;
     let path = &found["paths"][0];
     near(&path["at"][1], [half, 0.0, half]);

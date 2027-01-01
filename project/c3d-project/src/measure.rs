@@ -68,6 +68,19 @@ pub struct BoxReport {
     pub size: [f64; 3],
 }
 
+/// Distances from the surface of a part to another part that it faces.
+#[derive(Clone, Debug, Serialize)]
+pub struct FacingReport {
+    /// The longest way from a place on the surface to the closest one of the other part.
+    pub farthest: f64,
+    /// Both places.
+    pub at: [[f64; 3]; 2],
+    /// Half of the surface that faces the other part is closer than this.
+    pub median: f64,
+    /// Size of the surface that faces the other part.
+    pub area: f64,
+}
+
 /// Thickness of the walls of a part.
 #[derive(Debug, Clone, Serialize)]
 pub struct ThicknessReport {
@@ -192,6 +205,9 @@ fn find<'a>(bodies: &'a [Body], skipped: &[String], name: &str) -> ProjectResult
             fail(format!("no part `{name}`; there are {}", names.join(", ")))
         })
 }
+
+/// Two parts, and the solids that belong to each.
+type Sides<'a> = ([EntityId; 2], Vec<&'a Body>, Vec<&'a Body>);
 
 /// Solid parts of the scene with every joint at 0, ready to be measured.
 pub struct Measure<'a> {
@@ -361,10 +377,8 @@ impl Measure<'_> {
         })
     }
 
-    /// Smallest distance between two parts, with every joint at 0 or during a clip.
-    ///
-    /// What is attached to a part belongs to it, unless it belongs to the other one.
-    pub fn gap(&self, parts: [&str; 2], clip: Option<&Clip>) -> ProjectResult<GapReport> {
+    /// Two parts, each with what is attached to it, unless that belongs to the other one.
+    fn sides(&self, parts: [&str; 2], clip: Option<&Clip>) -> ProjectResult<Sides<'_>> {
         let (one, a) = self.whole(parts[0], clip)?;
         let (two, b) = self.whole(parts[1], clip)?;
         if one == two {
@@ -388,17 +402,19 @@ impl Measure<'_> {
             )));
         }
         let pick = |side: &[usize]| side.iter().map(|&i| &self.bodies[i]).collect::<Vec<_>>();
-        let sides = [pick(&sides[0]), pick(&sides[1])];
+        Ok(([one, two], pick(&sides[0]), pick(&sides[1])))
+    }
+
+    /// Smallest distance between two parts, with every joint at 0 or during a clip.
+    ///
+    /// What is attached to a part belongs to it, unless it belongs to the other one.
+    pub fn gap(&self, parts: [&str; 2], clip: Option<&Clip>) -> ProjectResult<GapReport> {
+        let ([one, two], a, b) = self.sides(parts, clip)?;
+        let sides = [a, b];
         let full = sides
             .each_ref()
             .map(|side| side.iter().map(|body| &body.points).collect::<Vec<_>>());
-        let (low, high) = self
-            .bodies
-            .iter()
-            .map(|body| body.field.bounds())
-            .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |a, b| {
-                (a.0.min(b.0), a.1.max(b.1))
-            });
+        let (low, high) = self.bounds();
         let reach = (high - low).length() * 0.5;
         let at =
             |times: &[f64], clip: &Clip, clouds: &[Vec<&Cloud>; 2]| -> ProjectResult<Vec<Found>> {
@@ -466,6 +482,112 @@ impl Measure<'_> {
             at: found.at.map(|p| p.to_array()),
             time,
             largest_gap: largest,
+        })
+    }
+
+    /// How far the surface of a part is from another part, wherever the closest place of that
+    /// one is in front of it, with every joint at 0 or at a moment of a clip, optionally only inside a box.
+    ///
+    /// What is attached to a part belongs to it, unless it belongs to the other one.
+    pub fn facing(
+        &self,
+        parts: [&str; 2],
+        within: Option<[DVec3; 2]>,
+        pose: Option<(&Clip, f64)>,
+    ) -> ProjectResult<FacingReport> {
+        let clip = pose.map(|(clip, _)| clip);
+        let (_, a, b) = self.sides(parts, clip)?;
+        // Everything on a side moves alike, so the other one is what moves.
+        let [to_world, to_other] = match pose {
+            Some((clip, time)) => {
+                if !(0.0..=clip.duration).contains(&time) {
+                    return Err(fail(format!("`time` must be 0 to {}", clip.duration)));
+                }
+                let scene = self.project.posed_scene(clip, time)?;
+                let motion = |body| motions(std::slice::from_ref(body), &scene)[0];
+                [motion(a[0]), motion(b[0]).inverse() * motion(a[0])]
+            }
+            None => [DMat4::IDENTITY; 2],
+        };
+        let inside = |p: DVec3| {
+            within.is_none_or(|[one, other]| {
+                let p = to_world.transform_point3(p);
+                p.cmpge(one.min(other)).all() && p.cmple(one.max(other)).all()
+            })
+        };
+        let back = to_other.inverse();
+        let skip = self.size() * 1e-6;
+        // Distance of a place, if nothing of the part itself is between it and the other one.
+        let faces = |p: DVec3, normal: DVec3| -> Option<(f64, DVec3)> {
+            let q = to_other.transform_point3(p);
+            if b.iter().any(|body| body.field.contains(q)) {
+                return Some((0.0, p));
+            }
+            let nearest = b.iter().map(|body| body.field.closest_point(q, 0).0);
+            let nearest = nearest.min_by(|a, b| a.distance(q).total_cmp(&b.distance(q)))?;
+            let distance = nearest.distance(q);
+            let nearest = back.transform_point3(nearest);
+            let along = (nearest - p).normalize_or_zero();
+            if distance > skip && along.dot(normal) < AHEAD {
+                return None;
+            }
+            let hidden = a.iter().any(|body| {
+                let mut crossings = body.field.crossings_along(p, along).into_iter();
+                crossings.any(|c| c.0 > skip && c.0 < distance - skip)
+            });
+            (!hidden).then_some((distance, nearest))
+        };
+        let mut places: Vec<(f64, DVec3, DVec3, f64)> = Vec::new();
+        for body in &a {
+            let mut samples = body.field.surface_samples(SAMPLES);
+            let share = samples.iter().filter(|s| inside(s.0)).map(|s| s.2);
+            let share = share.sum::<f64>() / samples.iter().map(|s| s.2).sum::<f64>();
+            if share < 0.5 {
+                let count = SAMPLES as f64 / share.max(0.02);
+                samples = body.field.surface_samples(count as usize);
+            }
+            samples.retain(|s| inside(s.0));
+            let chunks: Vec<_> = samples.chunks(256).collect();
+            let found = parallel_map(&chunks, |chunk| {
+                let found = chunk.iter().filter_map(|(p, normal, area)| {
+                    let (distance, nearest) = faces(*p, *normal)?;
+                    Some((distance, *p, nearest, *area))
+                });
+                found.collect::<Vec<_>>()
+            });
+            places.extend(found.into_iter().flatten());
+        }
+        places.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let Some(last) = places.last() else {
+            return Err(fail(format!(
+                "no surface of `{}` faces `{}` there",
+                parts[0], parts[1]
+            )));
+        };
+        let half = places.iter().map(|place| place.3).sum::<f64>() * 0.5;
+        let mut sum = 0.0;
+        let median = places.iter().find(|place| {
+            sum += place.3;
+            sum >= half
+        });
+        Ok(FacingReport {
+            farthest: last.0,
+            at: [last.1, last.2].map(|p| to_world.transform_point3(p).to_array()),
+            median: median.unwrap_or(last).0,
+            area: half * 2.0,
+        })
+    }
+
+    /// Diagonal of the box around everything.
+    fn size(&self) -> f64 {
+        let (low, high) = self.bounds();
+        low.distance(high)
+    }
+
+    fn bounds(&self) -> (DVec3, DVec3) {
+        let bounds = self.bodies.iter().map(|body| body.field.bounds());
+        bounds.fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |a, b| {
+            (a.0.min(b.0), a.1.max(b.1))
         })
     }
 
@@ -714,6 +836,9 @@ impl Measure<'_> {
         Ok(fill(&fields, level.unwrap_or(f64::INFINITY)))
     }
 }
+
+/// Cosine of the angle from the normal of a surface up to which something is in front of it.
+const AHEAD: f64 = 0.7;
 
 /// Points from which walls are measured.
 const SAMPLES: usize = 20_000;
@@ -1255,6 +1380,46 @@ mod tests {
         assert!(moving.overlap.is_none());
         let message = measure.gap(["a", "c"], None).expect_err("name").to_string();
         assert!(message.contains("no part `c`"), "{message}");
+    }
+
+    #[test]
+    fn surfaces_that_face_each_other() {
+        // A pin in a hole, out of the middle.
+        let parts = json!([
+            { "name": "block", "resolution": 128, "shape": { "op": "difference", "children": [
+                { "op": "box", "size": [0.04, 0.02, 0.04] },
+                { "op": "cylinder", "radius": 0.01, "height": 0.03 }] } },
+            { "name": "pin", "resolution": 128, "joint": { "type": "prismatic", "axis": "x" },
+              "shape": { "op": "cylinder", "radius": 0.009, "height": 0.06, "at": [0.0005, 0, 0] } }
+        ]);
+        let animations = json!([{ "name": "go", "duration": 1, "tracks": [
+            { "part": "pin", "keys": [[0, 0], [1, -0.0005]] }] }]);
+        let (_temp, project) = build(parts, animations);
+        let measure = project.measure().expect("measure");
+        let found = measure
+            .facing(["block", "pin"], None, None)
+            .expect("facing");
+        near(found.farthest, 0.0015, 2e-5);
+        near(found.at[0][0], -0.01, 2e-4);
+        near(found.area, std::f64::consts::TAU * 0.01 * 0.02, 1e-5);
+        let clip = project.animations().expect("clips").pop().expect("clip");
+        let pose = Some((&clip, 1.0));
+        let middle = measure
+            .facing(["block", "pin"], None, pose)
+            .expect("facing");
+        near(middle.farthest, 0.001, 4e-5);
+        near(middle.median, 0.001, 4e-5);
+        let half = [DVec3::new(0.0, -1.0, -1.0), DVec3::ONE];
+        let half = measure.facing(["block", "pin"], Some(half), None);
+        let half = half.expect("facing");
+        near(half.farthest, 0.0010125, 3e-5);
+        near(half.area, std::f64::consts::PI * 0.01 * 0.02, 2e-5);
+        let nowhere = [DVec3::ONE, DVec3::splat(2.0)];
+        let error = measure.facing(["block", "pin"], Some(nowhere), None);
+        assert!(error
+            .expect_err("fails")
+            .to_string()
+            .contains("faces `pin`"));
     }
 
     #[test]

@@ -21,8 +21,12 @@ pub const MIN_RESOLUTION: u32 = 8;
 /// Finest accepted resolution.
 pub const MAX_RESOLUTION: u32 = 320;
 const MAX_PARTS: usize = 256;
-/// So many make all of a thread clean.
+/// Threads need so many to have their shape.
 const CELLS_PER_PITCH: f64 = 8.0;
+/// So many make the ends of holes clean, too.
+const BEST_PER_PITCH: f64 = 14.0;
+/// How many cells the surface of a part may be in for that.
+const SURFACE_CELLS: f64 = 3e5;
 
 /// A parametric model as written by its author, expressions included.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -753,21 +757,29 @@ impl Part {
     }
 }
 
-/// Raise the resolution of a part to what its threads need, as far as the grid does not get
-/// larger than it can be without them.
+/// Raise the resolution of a part to what its threads need, as far as that does not take much
+/// longer than it can without them.
 fn for_threads(shape: &Shape, resolution: u32) -> u32 {
-    let pitches = shape.threads().into_iter().map(|thread| thread.pitch());
-    let finest = pitches.fold(f64::INFINITY, f64::min);
-    let (low, high) = shape.bounds();
-    let size = (high - low).max_element();
-    let wanted = (size / finest * CELLS_PER_PITCH).ceil();
-    if wanted <= f64::from(resolution) || finest.is_infinite() {
+    let threads = shape.threads();
+    let finest = |threads: &mut dyn Iterator<Item = &PlacedThread>| {
+        let pitches = threads.map(PlacedThread::pitch);
+        pitches.fold(f64::INFINITY, f64::min)
+    };
+    // Ridges of holes run out on the face around them, in a sharp edge.
+    let holes = finest(&mut threads.iter().filter(|thread| thread.is_hole()));
+    let finest = finest(&mut threads.iter());
+    if finest.is_infinite() {
         return resolution;
     }
+    let (low, high) = shape.bounds();
+    let size = (high - low).max_element();
     let share = (high - low) / size;
-    let most = f64::from(MAX_RESOLUTION) / (share.x * share.y * share.z).cbrt();
-    let most = most.min(f64::from(MAX_RESOLUTION * 4)).floor();
-    resolution.max(wanted.min(most) as u32)
+    let nodes = f64::from(MAX_RESOLUTION) / (share.x * share.y * share.z).cbrt();
+    let sides = (share.x * share.y + share.y * share.z + share.z * share.x) * 2.0;
+    let good = (size / finest * CELLS_PER_PITCH).min(nodes);
+    let best = (size / holes * BEST_PER_PITCH).min(nodes * 1.26);
+    let wanted = good.max(best.min((SURFACE_CELLS / sides).sqrt()));
+    resolution.max(wanted.min(f64::from(MAX_RESOLUTION * 4)).ceil() as u32)
 }
 
 /// Give a part its joints, and return the invisible parts that carry it by all but the last.

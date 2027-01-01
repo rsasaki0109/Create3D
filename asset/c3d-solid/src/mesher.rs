@@ -86,6 +86,49 @@ enum Nearby {
     TooThin(Vec3),
 }
 
+/// Finds the place of a node, and one of its edges, in a list of them in scan order.
+struct Sorted {
+    row: usize,
+    /// Where each row of nodes starts in `keys`.
+    rows: Vec<u32>,
+    keys: Vec<(usize, u8)>,
+}
+
+impl Sorted {
+    fn new(row: usize, keys: impl Iterator<Item = (usize, usize)>) -> Self {
+        let keys: Vec<(usize, u8)> = keys.map(|(node, axis)| (node, axis as u8)).collect();
+        let mut rows = vec![0];
+        for (i, (node, _)) in keys.iter().enumerate() {
+            while rows.len() <= node / row {
+                rows.push(i as u32);
+            }
+        }
+        rows.push(keys.len() as u32);
+        Self { row, rows, keys }
+    }
+
+    /// The node must be in the list.
+    fn find(&self, node: usize, axis: usize) -> usize {
+        let row = node / self.row;
+        let first = self.rows[row] as usize;
+        let row = &self.keys[first..self.rows[row + 1] as usize];
+        let place = row.binary_search(&(node, axis as u8));
+        first + place.expect("it is in the list")
+    }
+}
+
+/// Which corners of a cell are inside, and its first vertex.
+struct Cells {
+    places: Sorted,
+    info: Vec<(u8, u32)>,
+}
+
+impl Cells {
+    fn at(&self, cell: usize) -> (u8, u32) {
+        self.info[self.places.find(cell, 0)]
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Crossing {
     point: Vec3,
@@ -116,6 +159,7 @@ pub fn polygonize(shape: &Shape, resolution: u32) -> Result<Polygonized, String>
     if grid.touches_border() {
         return Err("the shape extends past its computed bounds; reduce `offset` distances".into());
     }
+
     let mesh = grid.contour();
     if mesh.triangles.is_empty() {
         return Err(EMPTY.into());
@@ -650,24 +694,26 @@ impl<'a> Grid<'a> {
         let table: Vec<_> = (0..=255u8).map(sheets).collect();
 
         // Surface edges in scan order, which fixes the output order.
-        let mut edges = Vec::new();
-        let mut lookup = HashMap::new();
-        for z in 0..nz {
+        let layers: Vec<usize> = (0..nz).collect();
+        let edges = parallel_map(&layers, |z| {
+            let mut edges = Vec::new();
             for y in 0..ny {
                 for x in 0..nx {
-                    let n = [x, y, z];
-                    let here = self.inside[self.index(n)];
-                    for axis in 0..3 {
-                        let mut m = n;
-                        m[axis] += 1;
-                        if m[axis] < self.dims[axis] && self.inside[self.index(m)] != here {
-                            lookup.insert((self.index(n), axis), edges.len());
+                    let n = [x, y, *z];
+                    let index = self.index(n);
+                    let here = self.inside[index];
+                    for (axis, step) in [1, nx, nx * ny].into_iter().enumerate() {
+                        if n[axis] + 1 < self.dims[axis] && self.inside[index + step] != here {
                             edges.push((n, axis));
                         }
                     }
                 }
             }
-        }
+            edges
+        })
+        .concat();
+        let lookup = Sorted::new(nx, edges.iter().map(|(n, axis)| (self.index(*n), *axis)));
+
         let crossings = self.near(
             &edges,
             |(n, _)| *n,
@@ -675,24 +721,33 @@ impl<'a> Grid<'a> {
         );
 
         // Cells touching the surface, each with a run of vertices.
-        let mut cells = Vec::new();
-        let mut cell_info = HashMap::new();
-        let mut vertex_count = 0u32;
-        for z in 0..nz - 1 {
+        let corners: [usize; 8] =
+            std::array::from_fn(|c| (c & 1) + nx * ((c >> 1 & 1) + ny * (c >> 2 & 1)));
+        let cells = parallel_map(&layers[..nz - 1], |z| {
+            let mut cells = Vec::new();
             for y in 0..ny - 1 {
                 for x in 0..nx - 1 {
-                    let config = (0..8).fold(0u8, |bits, c| {
-                        let n = [x + (c & 1), y + (c >> 1 & 1), z + (c >> 2 & 1)];
-                        bits | u8::from(self.inside[self.index(n)]) << c
-                    });
+                    let index = self.index([x, y, *z]);
+                    let bit = |c: usize| u8::from(self.inside[index + corners[c]]) << c;
+                    let config = (0..8).fold(0u8, |bits, c| bits | bit(c));
                     if config != 0 && config != 255 {
-                        cell_info.insert(self.index([x, y, z]), (config, vertex_count));
-                        cells.push(([x, y, z], config));
-                        vertex_count += u32::from(table[config as usize].1);
+                        cells.push(([x, y, *z], config));
                     }
                 }
             }
-        }
+            cells
+        })
+        .concat();
+        let mut vertex_count = 0u32;
+        let info = cells.iter().map(|(_, config)| {
+            let first = vertex_count;
+            vertex_count += u32::from(table[*config as usize].1);
+            (*config, first)
+        });
+        let info = info.collect();
+        let places = Sorted::new(nx, cells.iter().map(|(cell, _)| (self.index(*cell), 0)));
+        let cell_info = Cells { places, info };
+
         let mut placed = self.near(
             &cells,
             |(cell, _)| *cell,
@@ -705,7 +760,7 @@ impl<'a> Grid<'a> {
                             .map(|e| {
                                 let (corner, axis) = EDGES[e];
                                 let n = offset(*cell, corner);
-                                crossings[lookup[&(self.index(n), axis)]]
+                                crossings[lookup.find(self.index(n), axis)]
                             })
                             .collect();
                         self.place_vertex(shape, *cell, &samples)
@@ -713,6 +768,7 @@ impl<'a> Grid<'a> {
                     .collect::<Vec<_>>()
             },
         );
+
         // Only one vertex can be the tip of a needle, or it would touch itself there.
         let mut tips: HashMap<usize, Vec<Vec3>> = HashMap::new();
         for ((cell, _), vertices) in cells.iter().zip(&mut placed) {
@@ -764,7 +820,7 @@ impl<'a> Grid<'a> {
                     (cell, (1 - du) << u | (1 - dw) << w)
                 });
             let corner = around.map(|(cell, corner)| {
-                let (config, first) = cell_info[&self.index(cell)];
+                let (config, first) = cell_info.at(self.index(cell));
                 let edge = EDGES
                     .iter()
                     .position(|e| *e == (corner, axis))
@@ -793,8 +849,8 @@ impl<'a> Grid<'a> {
                     None => {
                         let mut start = inner;
                         start[other] = high[other];
-                        let twin = crossings[lookup[&(self.index(start), other)]];
-                        let own = crossings[lookup[&(self.index(n), axis)]];
+                        let twin = crossings[lookup.find(self.index(start), other)];
+                        let own = crossings[lookup.find(self.index(n), axis)];
                         mesh.positions.push((own.point + twin.point) * 0.5);
                         let id = mesh.positions.len() as u32 - 1;
                         splits.insert(key, id);
@@ -806,9 +862,11 @@ impl<'a> Grid<'a> {
             if !starts_inside {
                 ring.reverse();
             }
-            rings.push((ring, crossings[lookup[&(self.index(n), axis)]].normal));
+            rings.push((ring, crossings[lookup.find(self.index(n), axis)].normal));
         }
+
         untangle(&mut mesh.positions, &rings, &beyond);
+
         for (ring, normal) in &rings {
             fan(&mut mesh, ring, *normal);
         }
@@ -823,11 +881,11 @@ impl<'a> Grid<'a> {
         high: [usize; 3],
         across: usize,
         table: &[([u8; 12], u8)],
-        cell_info: &HashMap<usize, (u8, u32)>,
+        cell_info: &Cells,
     ) -> bool {
         let (u, w) = ((across + 1) % 3, (across + 2) % 3);
         let same = |cell: [usize; 3], side: usize| {
-            let (config, _) = cell_info[&self.index(cell)];
+            let (config, _) = cell_info.at(self.index(cell));
             let labels = &table[config as usize].0;
             let base = side << across;
             let face = [(base, u), (base | 1 << w, u), (base, w), (base | 1 << u, w)]
