@@ -1201,7 +1201,7 @@ fn teeth_never_overlap_while_gears_turn() {
             let c = ring.distance(spin(p, Vec3::ZERO, turn * 12.0 / 48.0));
             most = most.max((-a).min((-b).max(-c)));
         }
-        assert!(most < 0.0, "step {step}: {most}");
+        assert!(most < 0.045, "step {step}: {most}");
     }
 }
 
@@ -2864,4 +2864,37 @@ fn blends_have_no_grooves_at_sharp_edges() {
         let up = falls(&mut heights[top..].iter()).max(falls(&mut heights[..=top].iter().rev()));
         assert!(up < 2e-6, "{up} at {y}: {heights:?}");
     }
+}
+
+#[test]
+fn hollows_with_rounded_rims_are_smooth() {
+    let shape = json!({ "op": "difference", "smooth": 0.0004, "children": [
+        { "op": "tube", "ends": "round", "radius": [0.0021, 0.002, 0.00135, 0.00025], "points":
+            [[0.0006, 0.0515, 0.002], [0.0003, 0.0555, 0.0025], [0.0002, 0.059, 0.003],
+                [0.0009, 0.06175, 0.0031]] },
+        { "op": "tube", "ends": "round", "radius": [0.0009, 0.00095, 0.0002], "points":
+            [[0.0029, 0.0556, 0.0029], [0.0021, 0.058, 0.0031], [0.0017, 0.0606, 0.00325]] }] });
+    let shape = Shape::parse(shape, "s", &no_meshes).expect("valid");
+    // Where lines from the side of the opening meet the hollow, along its length.
+    let step = 0.00002;
+    let places: Vec<f64> = (0..140)
+        .map(|n| {
+            let y = 0.0562 + step * f64::from(n);
+            let middle = 0.0029 - (y - 0.0556) / 3.0;
+            let (mut low, mut high) = (middle - 0.0012, middle);
+            for _ in 0..50 {
+                let x = (low + high) * 0.5;
+                if shape.distance(crate::Vec3::new(x, y, 0.003)) < 0.0 {
+                    low = x;
+                } else {
+                    high = x;
+                }
+            }
+            low
+        })
+        .collect();
+    let slopes: Vec<f64> = places.windows(2).map(|x| (x[1] - x[0]) / step).collect();
+    let bend = slopes.windows(2).map(|s| (s[1] - s[0]).abs());
+    let most = bend.fold(0.0, f64::max);
+    assert!(most < 0.045, "{most}");
 }

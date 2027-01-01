@@ -11,6 +11,9 @@ const GROUP: usize = 16;
 const MOST: usize = 8192;
 /// Part of the width of a blend at which it is seen how surfaces meet.
 const RING: f64 = 0.25;
+/// How far points of a curve count for what is left of a blend, in widths of it. Nothing is left
+/// from 2 widths.
+const FAR: f64 = 2.2;
 
 /// The curves in which two surfaces cross, as points close together.
 #[derive(Debug, Clone)]
@@ -22,6 +25,8 @@ pub(crate) struct Seam {
     ends: Vec<Vec<Face>>,
     /// How far the curves may be from the points.
     reach: f64,
+    /// How far from a place points count there.
+    far: f64,
 }
 
 /// A surface that a face lies on.
@@ -125,6 +130,8 @@ struct Point {
     /// How much of a corner there is to fill: 1 where surfaces meet at a right angle or
     /// closer, 0 where they run on in one another.
     weight: f64,
+    /// What it adds on itself. Together with its neighbors that comes to its weight.
+    part: f64,
     /// Which ends of the curve are close by, if any.
     ends: Option<u32>,
 }
@@ -248,22 +255,42 @@ impl Seam {
         sets.retain(|set| !set.is_empty());
         let points = points.into_iter().zip(near).map(|((at, weight), near)| {
             let ends = sets.binary_search(&near).ok().map(|i| i as u32);
-            Point { at, weight, ends }
+            Point {
+                at,
+                weight,
+                part: weight,
+                ends,
+            }
         });
-        let points = points.collect();
+        let points: Vec<Point> = points.collect();
         let faces = |set: Vec<u32>| set.into_iter().map(|i| ends[i as usize]).collect();
         let ends = sets.into_iter().map(faces).collect();
         // One box has at least one point no farther away than its own size.
         let reach = if radius > width * 0.125 { radius } else { 0.0 };
-        Some(Self::new(points, ends, reach))
+        let mut seam = Self::new(points, ends, reach, width * FAR + reach * 2.0);
+        // Along a curve, points are not evenly apart. Those without a corner do not count.
+        let parts = parallel_map(&seam.points, |point| {
+            let mut sum = 0.0;
+            seam.near(point.at, |other, share| sum += other.weight * share);
+            if sum > 0.0 {
+                point.weight.powi(2) / sum
+            } else {
+                0.0
+            }
+        });
+        for (point, part) in seam.points.iter_mut().zip(parts) {
+            point.part = part;
+        }
+        Some(seam)
     }
 
-    fn new(points: Vec<Point>, ends: Vec<Vec<Face>>, reach: f64) -> Self {
+    fn new(points: Vec<Point>, ends: Vec<Vec<Face>>, reach: f64, far: f64) -> Self {
         Self {
             boxes: boxes(&points),
             points,
             ends,
             reach,
+            far,
         }
     }
 
@@ -279,37 +306,78 @@ impl Seam {
                 .collect()
         };
         let ends = self.ends.iter().map(faces);
-        Self::new(points.collect(), ends.collect(), self.reach)
+        Self::new(points.collect(), ends.collect(), self.reach, self.far)
     }
 
-    /// Share of a blend of this width that is left at `p`: up to `width` from where the
-    /// surfaces cross as much as the corner there needs, nothing from twice that.
-    pub(crate) fn share(&self, p: Vec3, width: f64) -> Share {
-        let far = (width * 2.0 + self.reach).powi(2);
-        let mut share = Share::default();
+    /// Visit the points that count at a place, with how much: 1 there, 0 at `far`.
+    fn near(&self, p: Vec3, mut visit: impl FnMut(&Point, f64)) {
+        let far = self.far.powi(2);
         for (group, (low, high)) in self.points.chunks(GROUP).zip(&self.boxes) {
             if p.distance_squared(p.clamp(*low, *high)) >= far {
                 continue;
             }
             for point in group {
-                let squared = p.distance_squared(point.at);
-                if squared >= far || point.weight <= share.free {
-                    continue;
-                }
-                let t = (2.0 - (squared.sqrt() - self.reach) / width).clamp(0.0, 1.0);
-                let part = point.weight * smoothstep(t);
-                if let Some(set) = point.ends {
-                    share.cap(set, part, || {
-                        let heights = self.ends[set as usize].iter().map(|face| face.over(p).0);
-                        heights.fold(f64::NEG_INFINITY, f64::max)
-                    });
-                } else {
-                    share.free = part.max(share.free);
-                    if part >= 1.0 {
-                        break;
-                    }
+                let left = 1.0 - p.distance_squared(point.at) / far;
+                if left > 0.0 {
+                    visit(point, left.powi(4));
                 }
             }
+        }
+    }
+
+    /// Share of a blend of this width that is left at `p`: up to `width` from where the
+    /// surfaces cross as much as the corner there needs, nothing from twice that.
+    ///
+    /// Points count together, so that neither a single one nor the change from one to the next
+    /// is seen in the blend.
+    pub(crate) fn share(&self, p: Vec3, width: f64) -> Share {
+        // Sums of parts, and of these times weights, for the free points and each set of ends.
+        let mut free = (0.0, 0.0);
+        let mut sets: [(u32, f64, f64); SETS] = [(0, 0.0, 0.0); SETS];
+        let mut count = 0;
+        self.near(p, |point, near| {
+            let part = point.part * near;
+            let sum = match point.ends {
+                None => &mut free,
+                Some(set) => {
+                    let known = sets[..count].iter().position(|s| s.0 == set);
+                    let i = known.unwrap_or_else(|| {
+                        // Rather too much at one than none at another.
+                        let i = count.min(SETS - 1);
+                        if count < SETS {
+                            sets[i].0 = set;
+                            count += 1;
+                        }
+                        i
+                    });
+                    sets[i].1 += part;
+                    sets[i].2 += part * point.weight;
+                    return;
+                }
+            };
+            sum.0 += part;
+            sum.1 += part * point.weight;
+        });
+        let left = |(sum, weighted): (f64, f64)| {
+            if sum <= 0.0 {
+                return 0.0;
+            }
+            let weight = weighted / sum;
+            // All along a line, `left.powi(4)` adds up to this power of what is left at its
+            // distance.
+            let near = (sum / weight).powf(1.0 / 4.5).min(1.0);
+            let distance = self.far * (1.0 - near).sqrt();
+            weight * smoothstep((2.0 - (distance - self.reach) / width).clamp(0.0, 1.0))
+        };
+        let mut share = Share {
+            free: left(free),
+            ..Share::default()
+        };
+        for (set, sum, weighted) in &sets[..count] {
+            share.cap(*set, left((*sum, *weighted)), || {
+                let heights = self.ends[*set as usize].iter().map(|face| face.over(p).0);
+                heights.fold(f64::NEG_INFINITY, f64::max)
+            });
         }
         share
     }

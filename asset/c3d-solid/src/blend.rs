@@ -98,7 +98,7 @@ impl Blend {
                 1.0
             };
             // Both tell how much of a corner there is, one at its seam and one here.
-            let k = width * share.min(needed);
+            let k = width * both(share, needed);
             // How much the closer one counts.
             let near = if k > 0.0 {
                 (0.5 + 0.5 * (least - other).abs() / k).min(1.0)
@@ -108,7 +108,7 @@ impl Blend {
             let toward = if least <= other { near } else { 1.0 - near };
             side = Side::Facing((a * toward + b * (1.0 - toward)).unit_or(a));
             let sharp = least.min(other);
-            let filled = |share: f64| smooth_min(least, other, width * share.min(needed));
+            let filled = |share: f64| smooth_min(least, other, width * both(share, needed));
             // Fill up to the flat faces at which a corner ends, but not beyond.
             let capped = left.capped().iter();
             let capped = capped.map(|(share, height)| filled(*share).max(*height));
@@ -125,6 +125,12 @@ enum Side {
     /// As that of one child, not looked up so far.
     Of(usize),
     Facing(Vec3),
+}
+
+/// The smaller of two shares of a width. They change places without a bend, as that would be
+/// seen along a whole blend, and both are all of it if they are close to that.
+fn both(a: f64, b: f64) -> f64 {
+    smooth_min(a, b, (a + b) * 0.12 * (1.0 - a * b).max(0.0))
 }
 
 /// Mean slope of a field in a ball, from its values on the surface.

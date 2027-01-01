@@ -20,6 +20,7 @@ mod pieces;
 mod pointcloud;
 mod project;
 mod recovery;
+mod relief;
 mod robot;
 mod separate;
 mod smoothness;
@@ -44,7 +45,7 @@ pub use interference::{
 };
 pub use manifest::ProjectManifest;
 pub use measure::{
-    BoxReport, CapacityReport, Except, FacingReport, GapReport, LineReport, LineSolid, Measure,
+    BoxReport, CapacityReport, Except, FacingReport, GapReport, LineReport, LineSolid, Measure, Of,
     PathReport, Pool, Smoothness, ThicknessReport,
 };
 pub use model::{ModelBuildReport, ModelPartReport};
@@ -53,6 +54,7 @@ pub use pieces::{Piece, Plan};
 pub use pointcloud::PointCloudImportReport;
 pub use project::Project;
 pub use recovery::RecoverySnapshot;
+pub use relief::{OutlineReport, ReliefReport};
 pub use robot::UrdfImportReport;
 pub use smoothness::{EdgeReport, SmoothnessReport, Spot};
 pub use template::ProjectTemplate;
