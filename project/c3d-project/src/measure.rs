@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::f64::consts::TAU;
 use std::rc::Rc;
 
 use c3d_animation::Clip;
@@ -79,6 +80,10 @@ pub struct FacingReport {
     pub median: f64,
     /// Size of the surface that faces the other part.
     pub area: f64,
+    /// The same for the flat faces that the other part goes through, such as the ends of
+    /// a nut, which the rest leaves out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ends: Option<Box<FacingReport>>,
 }
 
 /// Thickness of the walls of a part.
@@ -126,7 +131,7 @@ pub struct PathReport {
     /// The point in the world at these times.
     pub at: Vec<[f64; 3]>,
     /// Turn of the part since the pose with every joint at 0: degrees, times the direction
-    /// of the axis.
+    /// of the axis, whole turns since the start included.
     pub turned: Vec<[f64; 3]>,
 }
 
@@ -518,16 +523,15 @@ impl Measure<'_> {
         let back = to_other.inverse();
         let skip = self.size() * 1e-6;
         // Distance of a place, if nothing of the part itself is between it and the other one.
-        let faces = |p: DVec3, normal: DVec3| -> Option<(f64, DVec3)> {
+        let faces = |p: DVec3, normal: DVec3| -> Option<f64> {
             let q = to_other.transform_point3(p);
             if b.iter().any(|body| body.field.contains(q)) {
-                return Some((0.0, p));
+                return Some(0.0);
             }
             let nearest = b.iter().map(|body| body.field.closest_point(q, 0).0);
             let nearest = nearest.min_by(|a, b| a.distance(q).total_cmp(&b.distance(q)))?;
             let distance = nearest.distance(q);
-            let nearest = back.transform_point3(nearest);
-            let along = (nearest - p).normalize_or_zero();
+            let along = (back.transform_point3(nearest) - p).normalize_or_zero();
             if distance > skip && along.dot(normal) < AHEAD {
                 return None;
             }
@@ -535,9 +539,20 @@ impl Measure<'_> {
                 let mut crossings = body.field.crossings_along(p, along).into_iter();
                 crossings.any(|c| c.0 > skip && c.0 < distance - skip)
             });
-            (!hidden).then_some((distance, nearest))
+            (!hidden).then_some(distance)
         };
-        let mut places: Vec<(f64, DVec3, DVec3, f64)> = Vec::new();
+        let moved = |samples: Vec<(DVec3, DVec3, f64)>| {
+            let points = samples.into_iter().map(|s| back.transform_point3(s.0));
+            points.collect::<Vec<_>>()
+        };
+        let others = b
+            .iter()
+            .flat_map(|body| moved(body.field.surface_samples(SAMPLES)));
+        let whole = a
+            .iter()
+            .flat_map(|body| body.field.surface_samples(SAMPLES));
+        let ends = pierced(&whole.collect::<Vec<_>>(), &others.collect::<Vec<_>>());
+        let (mut places, mut at_ends) = (Vec::new(), Vec::new());
         for body in &a {
             let mut samples = body.field.surface_samples(SAMPLES);
             let share = samples.iter().filter(|s| inside(s.0)).map(|s| s.2);
@@ -550,32 +565,45 @@ impl Measure<'_> {
             let chunks: Vec<_> = samples.chunks(256).collect();
             let found = parallel_map(&chunks, |chunk| {
                 let found = chunk.iter().filter_map(|(p, normal, area)| {
-                    let (distance, nearest) = faces(*p, *normal)?;
-                    Some((distance, *p, nearest, *area))
+                    let end = ends.iter().any(|end| end.holds(*p, *normal));
+                    Some((end, (faces(*p, *normal)?, *p, *area)))
                 });
                 found.collect::<Vec<_>>()
             });
-            places.extend(found.into_iter().flatten());
+            for (end, place) in found.into_iter().flatten() {
+                if end { &mut at_ends } else { &mut places }.push(place);
+            }
         }
-        places.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let Some(last) = places.last() else {
-            return Err(fail(format!(
-                "no surface of `{}` faces `{}` there",
-                parts[0], parts[1]
-            )));
+        let report = |mut places: Vec<(f64, DVec3, f64)>| {
+            places.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let last = places.last()?;
+            let half = places.iter().map(|place| place.2).sum::<f64>() * 0.5;
+            let mut sum = 0.0;
+            let median = places.iter().find(|place| {
+                sum += place.2;
+                sum >= half
+            });
+            Some(FacingReport {
+                farthest: last.0,
+                at: to_world.transform_point3(last.1).to_array(),
+                median: median.unwrap_or(last).0,
+                area: half * 2.0,
+                ends: None,
+            })
         };
-        let half = places.iter().map(|place| place.3).sum::<f64>() * 0.5;
-        let mut sum = 0.0;
-        let median = places.iter().find(|place| {
-            sum += place.3;
-            sum >= half
-        });
-        Ok(FacingReport {
-            farthest: last.0,
-            at: to_world.transform_point3(last.1).to_array(),
-            median: median.unwrap_or(last).0,
-            area: half * 2.0,
-        })
+        let ends = report(at_ends);
+        match report(places) {
+            Some(found) => Ok(FacingReport {
+                ends: ends.map(Box::new),
+                ..found
+            }),
+            None => ends.ok_or_else(|| {
+                fail(format!(
+                    "no surface of `{}` faces `{}` there",
+                    parts[0], parts[1]
+                ))
+            }),
+        }
     }
 
     /// Diagonal of the box around everything.
@@ -804,17 +832,30 @@ impl Measure<'_> {
             Err(err) => self.project.link_entity(part).map_err(|_| err)?,
         };
         let still = world_matrix(&self.rest, entity).as_dmat4().inverse();
-        let (mut at, mut turned) = (Vec::new(), Vec::new());
-        for time in times {
-            if !(0.0..=clip.duration).contains(time) {
-                return Err(fail(format!("times must be 0 to {}", clip.duration)));
+        if !times.iter().all(|t| (0.0..=clip.duration).contains(t)) {
+            return Err(fail(format!("times must be 0 to {}", clip.duration)));
+        }
+        let motion = |time: f64| -> ProjectResult<DMat4> {
+            let scene = self.project.posed_scene(clip, time)?;
+            Ok(world_matrix(&scene, entity).as_dmat4() * still)
+        };
+        // Whole turns only show on the way.
+        let (count, _) = steps(&self.rest, clip);
+        let step = clip.duration / count as f64;
+        let mut order: Vec<usize> = (0..times.len()).collect();
+        order.sort_by(|a, b| times[*a].total_cmp(&times[*b]));
+        let mut at = vec![[0.0; 3]; times.len()];
+        let mut turned = at.clone();
+        let (mut last, mut passed) = (DVec3::ZERO, 0);
+        for i in order {
+            while passed < count && step * (passed as f64) < times[i] {
+                last = wind(motion(step * passed as f64)?, last);
+                passed += 1;
             }
-            let scene = self.project.posed_scene(clip, *time)?;
-            let motion = world_matrix(&scene, entity).as_dmat4() * still;
-            at.push(motion.transform_point3(point).to_array());
-            let (_, turn, _) = motion.to_scale_rotation_translation();
-            let turn = if turn.w < 0.0 { -turn } else { turn };
-            turned.push(turn.to_scaled_axis().map(f64::to_degrees).to_array());
+            let motion = motion(times[i])?;
+            last = wind(motion, last);
+            at[i] = motion.transform_point3(point).to_array();
+            turned[i] = last.map(f64::to_degrees).to_array();
         }
         Ok(PathReport {
             part: part.into(),
@@ -835,6 +876,122 @@ impl Measure<'_> {
         }
         Ok(fill(&fields, level.unwrap_or(f64::INFINITY)))
     }
+}
+
+/// Rotation of a motion as axis times radians, with the whole turns that bring it closest to
+/// where it was `last`.
+fn wind(motion: DMat4, last: DVec3) -> DVec3 {
+    let (_, turn, _) = motion.to_scale_rotation_translation();
+    let (axis, angle) = turn.to_axis_angle();
+    // After whole turns, every axis is right.
+    let axis = if (angle * 0.5).sin().abs() < 1e-5 {
+        last.try_normalize().unwrap_or(axis)
+    } else {
+        axis
+    };
+    let turns = ((last.dot(axis) - angle) / TAU).round();
+    axis * (angle + turns * TAU)
+}
+
+/// A plane with the normal that it faces.
+struct Plane {
+    normal: DVec3,
+    at: f64,
+    tolerance: f64,
+}
+
+impl Plane {
+    /// Meshes are a little uneven along thin edges, so this is not strict.
+    fn holds(&self, p: DVec3, normal: DVec3) -> bool {
+        normal.dot(self.normal) > 0.998 && (p.dot(self.normal) - self.at).abs() < self.tolerance
+    }
+}
+
+/// Flat faces that the other part goes through, as a screw does
+/// through the ends of a nut. Parts are given as points spread over their surfaces, with normals.
+fn pierced(part: &[(DVec3, DVec3, f64)], other: &[DVec3]) -> Vec<Plane> {
+    let least = part.len() / 1000;
+    let bounds = part
+        .iter()
+        .fold([DVec3::INFINITY, DVec3::NEG_INFINITY], |[a, b], s| {
+            [a.min(s.0), b.max(s.0)]
+        });
+    let size = bounds[0].distance(bounds[1]);
+    let tolerance = size * 5e-4;
+    let mut counts: HashMap<[i64; 4], (usize, usize)> = HashMap::new();
+    for (i, (p, normal, _)) in part.iter().enumerate() {
+        let [x, y, z] = (*normal * 1000.0).round().to_array().map(|v| v as i64);
+        let along = (p.dot(*normal) / tolerance * 5.0).round() as i64;
+        counts.entry([x, y, z, along]).or_insert((0, i)).0 += 1;
+    }
+    let mut planes: Vec<Plane> = Vec::new();
+    let mut large: Vec<_> = counts.into_values().filter(|c| c.0 > least).collect();
+    large.sort_unstable();
+    for (_, i) in large {
+        let (p, normal, _) = part[i];
+        if planes.iter().any(|plane| plane.holds(p, normal)) {
+            continue;
+        }
+        let plane = Plane {
+            normal,
+            at: p.dot(normal),
+            tolerance,
+        };
+        let (u, v) = normal.any_orthonormal_pair();
+        let flat = |p: DVec3| [p.dot(u), p.dot(v)];
+        let face = part.iter().filter(|s| plane.holds(s.0, s.1));
+        let outline = hull(face.map(|s| flat(s.0)).collect());
+        // On both sides of it, close by, within its outline.
+        let [mut front, mut behind] = [false; 2];
+        for q in other {
+            let height = q.dot(normal) - plane.at;
+            if height.abs() > tolerance && height.abs() < size * 0.05 && within(&outline, flat(*q))
+            {
+                front |= height > 0.0;
+                behind |= height < 0.0;
+            }
+        }
+        if front && behind {
+            planes.push(plane);
+        }
+    }
+    planes
+}
+
+/// Twice the area of a triangle, positive if it turns left.
+fn turn([a, b, c]: [[f64; 2]; 3]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// The outline around points, turning left.
+fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let half = |points: &mut dyn Iterator<Item = &[f64; 2]>| {
+        let mut chain: Vec<[f64; 2]> = Vec::new();
+        for p in points {
+            while let [.., a, b] = chain[..] {
+                if turn([a, b, *p]) > 0.0 {
+                    break;
+                }
+                chain.pop();
+            }
+            chain.push(*p);
+        }
+        chain.pop();
+        chain
+    };
+    let mut outline = half(&mut points.iter());
+    outline.extend(half(&mut points.iter().rev()));
+    outline
+}
+
+fn within(outline: &[[f64; 2]], p: [f64; 2]) -> bool {
+    let next = outline.iter().cycle().skip(1);
+    outline.len() > 2
+        && outline
+            .iter()
+            .zip(next)
+            .all(|(a, b)| turn([*a, *b, p]) >= 0.0)
 }
 
 /// Cosine of the angle from the normal of a surface up to which something is in front of it.
@@ -1420,6 +1577,65 @@ mod tests {
             .expect_err("fails")
             .to_string()
             .contains("faces `pin`"));
+    }
+
+    #[test]
+    fn only_what_goes_through_makes_ends() {
+        let cube = |size: [f64; 3], at: [f64; 3]| json!({ "op": "box", "size": size, "at": at });
+        let slot = json!([
+            cube([3.0, 1.0, 3.0], [0.0, 0.0, 0.0]),
+            cube([1.1, 2.0, 1.1], [0.0, 0.0, 0.0])
+        ]);
+        let parts = json!([
+            { "name": "table", "shape": cube([4.0, 1.0, 4.0], [0.0, -1.01, 0.0]) },
+            { "name": "frame", "shape": { "op": "difference", "children": slot } },
+            { "name": "peg", "shape": { "op": "union", "children": [
+                cube([1.0, 2.0, 1.0], [0.0, 0.6, 0.0]), cube([2.0, 0.5, 2.0], [0.0, 1.35, 0.0])] } }
+        ]);
+        let (_temp, project) = build(parts, json!([]));
+        let measure = project.measure().expect("measure");
+        let facing = |a, b| measure.facing([a, b], None, None).expect("facing");
+        // A plate on another one, and the sides of a peg, which the frame is around.
+        let plate = facing("frame", "table");
+        near(plate.farthest, 0.01, 1e-4);
+        assert!(plate.ends.is_none() && facing("peg", "frame").ends.is_none());
+        // The head of the peg sits on the upper end.
+        let frame = facing("frame", "peg");
+        near(frame.median, 0.05, 1e-3);
+        near(frame.ends.expect("ends").median, 0.6, 0.1);
+    }
+
+    #[test]
+    fn the_end_of_a_nut_is_no_loose_fit() {
+        let thread = |length: f64, hole: bool| {
+            json!({ "op": "thread", "form": "trapezoid", "diameter": 0.016, "pitch": 0.004,
+                "length": length, "hole": hole, "chamfer": "none" })
+        };
+        let parts = json!([
+            { "name": "nut", "shape": { "op": "difference", "children": [
+                { "op": "box", "size": [0.03, 0.012, 0.03] }, thread(0.014, true)] } },
+            { "name": "screw", "shape": thread(0.04, false), "joint": { "type": "screw", "axis": "y" } }
+        ]);
+        let animations = json!([{ "name": "go", "duration": 2, "tracks": [
+            { "part": "screw", "keys": [[0, 0], [1, 1800], [2, 0]], "ease": "sine" }] }]);
+        let (_temp, project) = build(parts, animations);
+        let measure = project.measure().expect("measure");
+        let found = measure
+            .facing(["nut", "screw"], None, None)
+            .expect("facing");
+        assert!(found.farthest < 0.00035, "{}", found.farthest);
+        let ends = found.ends.expect("ends");
+        assert!(ends.farthest > 0.001, "{}", ends.farthest);
+        near(found.median, 0.00016, 2e-5);
+        // And all its turns are counted.
+        let clip = project.animations().expect("clips").pop().expect("clip");
+        let times = [1.0, 0.5, 2.0, 0.0];
+        let path = measure.path("screw", DVec3::X, &clip, &times);
+        let turned = path.expect("path").turned;
+        for (turned, degrees) in turned.iter().zip([1800.0, 900.0, 0.0, 0.0]) {
+            near(turned[1].abs(), degrees, 0.01);
+            near(turned[0].hypot(turned[2]), 0.0, 0.01);
+        }
     }
 
     #[test]
