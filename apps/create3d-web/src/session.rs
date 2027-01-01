@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use c3d_core::UlidGenerator;
-use c3d_project::{Film, Look, Project, Recipe, Stage, View, Viewer};
+use c3d_project::{Film, Look, Piece, Plan, Project, Recipe, Stage, View, Viewer};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -9,6 +9,12 @@ use serde_json::{json, Value};
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    /// Find the parts of a recipe that are not known yet. Answers with their numbers.
+    Plan { recipe: Recipe },
+    /// Mesh one of those. Outputs it for `keep`.
+    Mesh { recipe: Recipe, part: usize },
+    /// Take a mesh for builds to come.
+    Keep,
     /// Build a recipe into an empty project. Answers with measurements. If it fails, the
     /// last model stays.
     Build { recipe: Recipe },
@@ -71,7 +77,14 @@ pub struct Session {
     folder: PathBuf,
     viewer: Option<Viewer>,
     picture: Option<Picture>,
+    /// The last one that was asked for.
+    plan: Option<Plan>,
+    /// Meshes from other workers and earlier builds, those used last at the end.
+    pieces: Vec<Piece>,
 }
+
+/// Bytes of meshes to keep for later.
+const KEPT: usize = 64 << 20;
 
 /// Collisions listed in full; the rest are only counted.
 const LISTED: usize = 12;
@@ -89,12 +102,30 @@ impl Session {
             folder: folder.as_ref().to_path_buf(),
             viewer: None,
             picture: None,
+            plan: None,
+            pieces: Vec::new(),
         }
     }
 
     /// Handle a JSON request with optional binary data.
     pub fn handle(&mut self, request: &[u8], input: &[u8]) -> Result<Answer, String> {
         match serde_json::from_slice(request).map_err(text)? {
+            Request::Plan { recipe } => {
+                self.plan(&recipe)?;
+                let pieces = &self.pieces;
+                let plan = self.plan.as_ref().expect("it was just made");
+                let missing = plan.missing(|key| pieces.iter().any(|piece| piece.key == key));
+                Ok((json!({ "missing": missing }), Vec::new()))
+            }
+            Request::Mesh { recipe, part } => {
+                let piece = self.plan(&recipe)?.build(part).map_err(text)?;
+                Ok((Value::Null, piece.to_bytes()))
+            }
+            Request::Keep => {
+                let piece = Piece::from_bytes(input).ok_or("this is no mesh")?;
+                self.keep(vec![piece]);
+                Ok((Value::Null, Vec::new()))
+            }
             Request::Build { recipe } => self.build(&recipe),
             Request::Open { animation } => {
                 let project = Project::open(&self.folder).map_err(text)?;
@@ -170,20 +201,50 @@ impl Session {
         self.picture.as_mut().ok_or("no picture is set up".into())
     }
 
+    fn plan(&mut self, recipe: &Recipe) -> Result<&Plan, String> {
+        if self
+            .plan
+            .as_ref()
+            .is_none_or(|plan| plan.recipe() != recipe)
+        {
+            self.plan = Some(Plan::new(recipe).map_err(text)?);
+        }
+        Ok(self.plan.as_ref().expect("it is there now"))
+    }
+
+    fn keep(&mut self, pieces: Vec<Piece>) {
+        let is_new = |known: &Piece| pieces.iter().all(|piece| piece.key != known.key);
+        self.pieces.retain(is_new);
+        self.pieces.extend(pieces);
+        let mut room = KEPT;
+        let newest = self.pieces.iter().rev();
+        let fits = newest.take_while(|piece| {
+            let left = room.checked_sub(piece.mesh.len());
+            room = left.unwrap_or(0);
+            left.is_some()
+        });
+        let first = self.pieces.len() - fits.count();
+        self.pieces.drain(..first);
+    }
+
     fn build(&mut self, recipe: &Recipe) -> Result<Answer, String> {
-        Project::check_first_recipe(recipe).map_err(text)?;
+        self.plan(recipe)?;
         let next = self.folder.with_extension("next");
         remove(&next)?;
         let mut project = Project::create(&next, &recipe.name).map_err(text)?;
         let report = project
-            .build_model(&mut UlidGenerator::new(), recipe)
+            .build_model_from(&mut UlidGenerator::new(), recipe, &|key| {
+                self.pieces.iter().find(|piece| piece.key == key)
+            })
             .map_err(text)?;
+        let pieces = project.pieces(&recipe.name).map_err(text)?;
         let clips = project.animations().map_err(text)?;
         let clips: Vec<_> = clips
             .iter()
             .map(|clip| json!({ "name": clip.name, "duration": clip.duration }))
             .collect();
         drop(project);
+        self.keep(pieces);
         (self.viewer, self.picture) = (None, None);
         remove(&self.folder)?;
         std::fs::rename(&next, &self.folder).map_err(text)?;
@@ -291,6 +352,51 @@ mod tests {
         let (_, usda) =
             call(&mut builder, json!({ "do": "export", "format": "usda" })).expect("usda");
         assert!(usda.starts_with(b"#usda"));
+    }
+
+    #[test]
+    fn workers_mesh_parts_for_each_other() {
+        let folder = tempfile::tempdir().expect("tempdir");
+        let new = |name: &str| Session::new(folder.path().join(name));
+        let (mut alone, mut lead, mut helper) = (new("a"), new("b"), new("c"));
+        let recipe = |size: f64| {
+            json!({ "name": "x", "parts": [
+                { "name": "axle", "shape": { "op": "sphere", "radius": 0.1 },
+                  "joint": [{ "name": "turn", "type": "revolute", "axis": "x", "at": [1, 2, 3] },
+                            { "name": "slide", "type": "prismatic", "axis": "y" }] },
+                { "name": "foot", "repeat": 2, "shape": { "op": "box", "size": [size, 1, 1] } }] })
+        };
+        let plan = |lead: &mut Session, size: f64| {
+            let request = json!({ "do": "plan", "recipe": recipe(size) });
+            let (answer, _) = call(lead, request).expect("plan");
+            serde_json::from_value::<Vec<usize>>(answer["missing"].clone()).expect("numbers")
+        };
+        let missing = plan(&mut lead, 1.0);
+        assert_eq!(missing.len(), 2, "both feet are the same");
+        for part in missing {
+            let request = json!({ "do": "mesh", "recipe": recipe(1.0), "part": part });
+            let (_, piece) = call(&mut helper, request).expect("mesh");
+            lead.handle(br#"{"do":"keep"}"#, &piece).expect("keep");
+        }
+        assert!(plan(&mut lead, 1.0).is_empty());
+        let build = json!({ "do": "build", "recipe": recipe(1.0) });
+        let sizes = |(answer, _): Answer| {
+            let parts = answer["parts"].as_array().expect("parts").clone();
+            let number = |part: &Value, key: &str| part[key].as_f64().expect("number") as f32;
+            let size = |part| (number(part, "triangles"), number(part, "volume"));
+            parts.iter().map(size).collect::<Vec<_>>()
+        };
+        let expected = sizes(call(&mut alone, build.clone()).expect("build"));
+        assert_eq!(sizes(call(&mut lead, build).expect("build")), expected);
+        let glb = |session: &mut Session| {
+            call(session, json!({ "do": "export", "format": "glb" }))
+                .expect("glb")
+                .1
+        };
+        assert_eq!(glb(&mut alone).len(), glb(&mut lead).len());
+        // Only what has changed is missing from then on.
+        assert_eq!(plan(&mut alone, 2.0).len(), 1);
+        assert!(lead.handle(br#"{"do":"keep"}"#, b"nothing").is_err());
     }
 
     #[test]

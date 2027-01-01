@@ -8,6 +8,9 @@ AI agents can model without Blender.
 - **Surfaces** — recipe parts take metallic, roughness, emissive, and textures: nine seamless patterns with real-world tile sizes, or imported images
 - **Several colors on one part** — shapes inside a part take a `color`, for cut faces, bands, and grips, and `paint` lists shapes that only color, for marks and labels. Borders are sharp at any resolution. GLB, USD, and GLB import keep them. GLB meshes made of several primitives are now imported as one mesh, unless a further one has a texture
 - **Transparent parts** — a fourth number in `color` is the opacity, for glass and clear plastic. Drafts, the studio look, the view in the chat, GLB, and USD show what is behind; shadows get lighter
+- **Shapes on surfaces** — `on` puts a shape where a line meets the surface of another one and turns it to face away from that, for eyes, pits, knobs, and labels on slanted or round bodies
+- **Smooth blends at sharp edges** — where an edge runs out in a blend there is no groove anymore
+- **Quicker web page** — all threads mesh parts, and parts that did not change are kept; samples chosen while the page starts stay chosen
 - **Joints and animation** — recipe parts take a `parent` and a `joint`, `repeat` builds copies that move on their own, and `animations` move them by keyframes or waves. GLB and USD exports play; URDF robots can be animated too
 - **Pick and place** — `held` in recipe animations and `animation_set` lets a part be taken, carried, handed over, and put down; `check_motion` measures whether it was really touched and set down on something
 - **Inverse kinematics** — `reach` in recipe animations and `animation_set` takes a point of a part along a path or through walking steps, can keep a tool pointing one way, respects joint limits, and explains what is in the way when it fails

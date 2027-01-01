@@ -7,7 +7,7 @@ use std::sync::Arc;
 use c3d_animation::{Channel, Clip, Hold, Track};
 use c3d_asset_db::{AssetKind, ContentHash};
 use c3d_asset_material::{MaterialAsset, MaterialAssetData, MaterialGraphData};
-use c3d_asset_mesh::MeshAsset;
+use c3d_asset_mesh::{MeshAsset, MeshAssetData};
 use c3d_core::math::{DVec3, Mat4, Vec3};
 use c3d_core::{AssetId, EntityId, UlidGenerator};
 use c3d_mesh_authoring::AuthoringMesh;
@@ -18,11 +18,13 @@ use c3d_scene_schema::{
     MaterialBinding, MeshRef, Name, RobotJoint, RobotJointLimits, RobotJointType, Transform,
 };
 use c3d_solid::{
-    rebuild_recipe, BuiltPart, BuiltSolid, Joint, JointKind, PartReport, Recipe, TextureSource,
+    rebuild_recipe, BuiltPart, BuiltSolid, Joint, JointKind, Part, PartReport, Recipe,
+    TextureSource,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{ProjectError, ProjectResult};
+use crate::pieces::Piece;
 use crate::solid_source::matrix as local_matrix;
 use crate::Project;
 
@@ -112,6 +114,16 @@ fn readable<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeMap<String, Store
         .collect())
 }
 
+/// A mesh as it is stored, relative to the pivot of its part.
+pub(crate) fn encode(mut mesh: MeshAssetData, pivot: Vec3) -> ProjectResult<Vec<u8>> {
+    for position in &mut mesh.positions {
+        *position = (Vec3::from(*position) - pivot).to_array();
+    }
+    AuthoringMesh::from_render_mesh(mesh.clone())
+        .map_err(|err| ProjectError::Mesh(err.to_string()))?;
+    MeshAsset::encode(&mesh).map_err(|err| ProjectError::Mesh(err.to_string()))
+}
+
 impl Project {
     /// Build a recipe into the scene and save its source under `models/`.
     ///
@@ -123,6 +135,17 @@ impl Project {
         ids: &mut UlidGenerator,
         recipe: &Recipe,
     ) -> ProjectResult<ModelBuildReport> {
+        self.build_model_from(ids, recipe, &|_| None)
+    }
+
+    /// Like [`Self::build_model`], with solids that were built elsewhere, which `ready` has by
+    /// their keys.
+    pub fn build_model_from<'a>(
+        &mut self,
+        ids: &mut UlidGenerator,
+        recipe: &Recipe,
+        ready: &dyn Fn(&str) -> Option<&'a Piece>,
+    ) -> ProjectResult<ModelBuildReport> {
         let path = self.model_path(&recipe.name)?;
         let previous = if path.is_file() {
             Some(self.model_document(&recipe.name)?)
@@ -133,6 +156,10 @@ impl Project {
         // The meshes that are used again, by key.
         let reused: RefCell<HashMap<String, Vec<u8>>> = RefCell::default();
         let known = |key: &str| {
+            if let Some(piece) = ready(key) {
+                reused.borrow_mut().insert(key.into(), piece.mesh.clone());
+                return Some(piece.report.clone());
+            }
             let stored = stored?.get(key)?;
             let bytes = self.stored_mesh(stored)?;
             reused.borrow_mut().insert(key.into(), bytes);
@@ -458,8 +485,24 @@ impl Project {
         Ok(gearings)
     }
 
+    /// The solids of a model as they were stored.
+    pub fn pieces(&self, model: &str) -> ProjectResult<Vec<Piece>> {
+        let meshes = self.model_document(model)?.meshes.into_iter();
+        let pieces = meshes.filter_map(|(key, stored)| {
+            let mesh = self.stored_mesh(&stored)?;
+            let report = stored.report;
+            Some(Piece { key, report, mesh })
+        });
+        Ok(pieces.collect())
+    }
+
     /// Check a recipe that is about to start a new project, before creating it.
     pub fn check_first_recipe(recipe: &Recipe) -> ProjectResult<()> {
+        Self::first_parts(recipe).map(drop)
+    }
+
+    /// Parts of a recipe that starts a new project.
+    pub(crate) fn first_parts(recipe: &Recipe) -> ProjectResult<Vec<Part>> {
         let parts = recipe
             .parts(&|name| {
                 Err(format!(
@@ -483,7 +526,8 @@ impl Project {
                     "no imported image named `{name}`; the project does not exist yet, \
                      so import the image first"
                 )))
-            })
+            })?;
+        Ok(parts)
     }
 
     /// Load the recipe a model was built from.
@@ -607,16 +651,7 @@ impl Project {
         let surface = &part.surface;
         let bytes = match &solid.mesh {
             None => reused[&solid.key].clone(),
-            Some(mesh) => {
-                let pivot = part.pivot.as_vec3();
-                let mut mesh = mesh.clone();
-                for position in &mut mesh.positions {
-                    *position = (Vec3::from(*position) - pivot).to_array();
-                }
-                AuthoringMesh::from_render_mesh(mesh.clone())
-                    .map_err(|err| ProjectError::Mesh(err.to_string()))?;
-                MeshAsset::encode(&mesh).map_err(|err| ProjectError::Mesh(err.to_string()))?
-            }
+            Some(mesh) => encode(mesh.clone(), part.pivot.as_vec3())?,
         };
         let material = MaterialAssetData {
             version: 1,

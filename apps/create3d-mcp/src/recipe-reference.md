@@ -30,6 +30,14 @@ Meters and degrees. +Y is up, +Z faces the viewer in the `front` view.
 Centered on the origin. All also take `scale: s`, `rotate: [x,y,z]` (about X, then Y, then Z, around the
 own origin), and `at: [x,y,z]`, applied in this order.
 
+`"on": { "shape": "body", "from": [x,y,z], "to": [x,y,z] }` puts any shape onto the surface of another
+one, where the line first meets it, for eyes, pits, knobs, and rivets on slanted or round bodies. Its
+origin is then that place and +Y points away from the surface, or back along the line with `"up":
+"line"`, and `at` and `rotate` count from there. An eye that stands out 0.9 mm as seen along the line:
+`{ "op": "sphere", "radius": 0.0015, "at": [0, -0.0006, 0], "on": { "shape": "head", "from":
+[0.008, 0.047, 0.02], "to": [0.008, 0.047, 0], "up": "line" } }`. On walls, -Z points up: text and
+`extrude` stand upright there with `"rotate": [-90, 0, 0]`. Wrap it in `mirror` for both sides.
+
 | op | fields |
 |---|---|
 | `box` | `size: [x,y,z]`, `round` |

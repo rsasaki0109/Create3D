@@ -14,7 +14,7 @@ use crate::gear::Contact;
 use crate::paint::Area;
 use crate::shape::Named;
 use crate::thread::PlacedThread;
-use crate::{expr, MeshSource, Shape, SolidError, Vec3};
+use crate::{expr, MeshAssetData, MeshSource, PartReport, Shape, SolidError, Vec3};
 
 /// Grid cells along the longest axis when a recipe does not say.
 pub const DEFAULT_RESOLUTION: u32 = 96;
@@ -93,6 +93,12 @@ pub struct Part {
 }
 
 impl Part {
+    /// Mesh it as [`crate::build_recipe`] does. None if it is invisible.
+    pub fn build(&self) -> Option<Result<(MeshAssetData, PartReport), SolidError>> {
+        let shape = self.shape.as_ref()?;
+        Some(crate::build_solid(self, shape))
+    }
+
     /// Areas of the surface with a look of their own.
     pub(crate) fn areas(&self) -> impl Iterator<Item = Area> + '_ {
         let of_shape = self.shape.iter().filter(|shape| shape.has_paint());

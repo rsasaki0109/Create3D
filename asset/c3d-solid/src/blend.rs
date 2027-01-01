@@ -9,9 +9,10 @@ use c3d_core::math::Length;
 use crate::seam::{Seam, Share};
 use crate::Vec3;
 
-/// Steps for directions, in widths. Curves are traced by short lines, and smaller steps see
-/// every bend between those.
-const STEP: f64 = 2e-2;
+/// How far around a place directions are averaged, in widths. Curves are traced by short lines,
+/// and next to a sharp edge directions turn at once from those of one side to those of the
+/// other; neither must be seen in a blend.
+const AROUND: f64 = 0.25;
 
 /// How neighbors in a list of children are joined.
 #[derive(Debug, Clone, Default)]
@@ -25,7 +26,7 @@ pub(crate) struct Blend {
 impl Blend {
     /// How far around a place distances matter there.
     pub(crate) fn reach(&self) -> f64 {
-        self.width * STEP * 2.0
+        self.width * AROUND
     }
 
     pub(crate) fn map(&self, change: impl Fn(Vec3) -> Vec3) -> Self {
@@ -55,10 +56,7 @@ impl Blend {
         if width <= 0.0 {
             return children.fold(f64::INFINITY, |least, i| least.min(distance(i, p)));
         }
-        let facing = |child: usize| {
-            let slope = slope(|p| distance(child, p), p, width * STEP);
-            slope.unit_or(Vec3::ZERO)
-        };
+        let facing = |child: usize| mean_slope(|p| distance(child, p), p, width * AROUND);
         let mut least = f64::INFINITY;
         let mut side = Side::Of(usize::MAX);
         for child in children {
@@ -74,7 +72,8 @@ impl Blend {
                 seam.map_or_else(Share::all, |seam| seam.share(p, width))
             };
             let share = left.most();
-            if share <= 0.0 {
+            // Too far apart for what is left of the width, there is nothing to fill.
+            if (least - other).abs() >= width * share {
                 if other < least {
                     (least, side) = (other, Side::Of(child));
                 }
@@ -128,16 +127,21 @@ enum Side {
     Facing(Vec3),
 }
 
-/// Slope of a field.
-fn slope(field: impl Fn(Vec3) -> f64, p: Vec3, step: f64) -> Vec3 {
-    let corners = [
-        Vec3::new(1.0, 1.0, 1.0),
-        Vec3::new(1.0, -1.0, -1.0),
-        Vec3::new(-1.0, 1.0, -1.0),
-        Vec3::new(-1.0, -1.0, 1.0),
+/// Mean slope of a field in a ball, from its values on the surface.
+fn mean_slope(field: impl Fn(Vec3) -> f64, p: Vec3, radius: f64) -> Vec3 {
+    // Corners of an icosahedron.
+    const A: f64 = 0.525_731_112_119_133_6;
+    const B: f64 = 0.850_650_808_352_039_9;
+    const HALF: [Vec3; 6] = [
+        Vec3::new(0.0, A, B),
+        Vec3::new(0.0, -A, B),
+        Vec3::new(A, B, 0.0),
+        Vec3::new(-A, B, 0.0),
+        Vec3::new(B, 0.0, A),
+        Vec3::new(B, 0.0, -A),
     ];
-    let slopes = corners.map(|corner| corner * field(p + corner * step));
-    slopes.into_iter().sum::<Vec3>() / (step * 4.0)
+    let slopes = HALF.map(|d| d * (field(p + d * radius) - field(p - d * radius)));
+    slopes.into_iter().sum::<Vec3>() / (radius * 4.0)
 }
 
 /// Quadratic polynomial smooth minimum; exact `min` when `k` is zero.

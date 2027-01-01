@@ -2822,3 +2822,46 @@ fn blends_with_curved_profiles_are_smooth() {
     let most = bend.fold(0.0, f64::max);
     assert!(most < 0.06, "{most}");
 }
+
+#[test]
+fn blends_have_no_grooves_at_sharp_edges() {
+    // The edge of a post that stands in a ball runs out in the blend between them.
+    let shape = crate::Shape::parse(
+        json!({ "op": "union", "smooth": 0.003, "children": [
+            { "op": "box", "size": [0.016, 0.03, 0.012], "at": [0, 0.025, 0] },
+            { "op": "sphere", "radius": 0.013, "at": [0, 0.008, 0] }] }),
+        "shape",
+        &no_meshes,
+    )
+    .expect("valid");
+    for y in [0.0178, 0.0172, 0.0168, 0.0164, 0.016] {
+        let edge = crate::Vec3::new(0.008, y, 0.006);
+        let out = crate::Vec3::new(1.0, 0.0, 1.0) / 2f64.sqrt();
+        let across = crate::Vec3::new(1.0, 0.0, -1.0) / 2f64.sqrt();
+        let heights: Vec<f64> = (-14..=14)
+            .map(|i| {
+                let (mut low, mut high) = (-0.003, 0.003);
+                for _ in 0..40 {
+                    let middle = (low + high) * 0.5;
+                    let p = edge + across * (f64::from(i) * 0.00005) + out * middle;
+                    if shape.distance(p) < 0.0 {
+                        low = middle;
+                    } else {
+                        high = middle;
+                    }
+                }
+                low
+            })
+            .collect();
+        let highest = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let top = heights.iter().position(|h| *h == highest).expect("one");
+        let falls = |way: &mut dyn Iterator<Item = &f64>| {
+            way.fold((0.0_f64, f64::INFINITY), |(up, least), h| {
+                (up.max(h - least), least.min(*h))
+            })
+            .0
+        };
+        let up = falls(&mut heights[top..].iter()).max(falls(&mut heights[..=top].iter().rev()));
+        assert!(up < 2e-6, "{up} at {y}: {heights:?}");
+    }
+}
