@@ -142,7 +142,8 @@ fn model_measure_adjust_export() {
         )
         .expect("build");
     let part = &body(&built)["parts"][0];
-    assert_eq!(part["watertight"], true);
+    // What is as it should be is not told.
+    assert!(part.get("watertight").is_none() && part.get("shells").is_none());
     assert_eq!(part["size"], json!([0.1, 0.02, 0.05]));
     let png = base64::engine::general_purpose::STANDARD
         .decode(built[2]["data"].as_str().expect("image"))
@@ -204,7 +205,7 @@ fn model_measure_adjust_export() {
             }}),
         )
         .expect("cut");
-    assert_eq!(body(&cut)["parts"][0]["watertight"], true);
+    assert!(body(&cut)["parts"][0].get("watertight").is_none());
     assert!(body(&cut)["parts"][0]["max"][0].as_f64().expect("x").abs() < 1e-4);
 
     // The exported file must survive a round trip through the importer.
@@ -485,8 +486,9 @@ fn measures_a_cup() {
     near(&found["smoothness"][0]["turn"], 5.73, 0.1);
     near(&found["smoothness"][1]["turn"], 5.73, 0.05);
     assert!(found["smoothness"][2]["error"].is_string(), "{found}");
-    near(&found["lines"][0]["solid"][0]["length"], 0.004, 0.05);
-    near(&found["lines"][1]["solid"][0]["length"], 0.02, 1e-4);
+    assert!(found["lines"][0][0].get("colors").is_none(), "{found}");
+    near(&found["lines"][0][0]["length"], 0.004, 0.05);
+    near(&found["lines"][1][0]["length"], 0.02, 1e-4);
     near(&found["capacity"][0]["volume"], 0.0003868, 0.02);
     near(&found["boxes"][0]["size"][0], 0.15, 0.01);
     near(&found["boxes"][1]["size"][1], 0.02, 0.01);
@@ -542,14 +544,11 @@ fn exports_can_be_checked() {
             );
         }
     };
-    let solid = &found["lines"][0]["solid"][0];
+    let solid = &found["lines"][0][0];
     near(&solid["colors"][0], [0.9, 0.1, 0.1]);
     near(&solid["colors"][1], [0.1, 0.2, 0.8]);
     // This one ends inside.
-    assert!(
-        found["lines"][1]["solid"][0]["colors"][1].is_null(),
-        "{found}"
-    );
+    assert!(found["lines"][1][0]["colors"][1].is_null(), "{found}");
     let half = std::f64::consts::FRAC_1_SQRT_2;
     let path = &found["paths"][0];
     near(&path["at"][1], [half, 0.0, half]);
@@ -617,6 +616,14 @@ fn export_puts_parts_side_by_side() {
             json!({ "project": project, "size": 64, "recipe": recipe }),
         )
         .expect("build");
+    // Without a joint, a part will be inside its parent, and the build says so.
+    let plate = json!({ "name": "plate", "resolution": 16, "parts": [
+        { "name": "plate", "shape": { "op": "box", "size": [1, 1, 1] } },
+        { "name": "foot", "parent": "plate", "shape": { "op": "box", "size": [1, 1, 1] } }] });
+    let other = json!({ "project": temp.path().join("plate.c3d"), "size": 64, "recipe": plate });
+    let built = client.call("model_build", other).expect("build");
+    let note = built[1]["text"].as_str().expect("note");
+    assert!(note.contains("will contain `foot`"), "{note}");
     let path = temp.path().join("box.glb");
     let mut export = |separate: Option<bool>| {
         let arguments = json!({ "project": project, "path": path, "separate": separate });

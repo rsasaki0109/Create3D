@@ -19,6 +19,8 @@ pub use hold::{check_holds, Held, Hold};
 pub use motion::{Motion, Wave};
 pub use reach::{drive, solve, Aim, Goal, Link, LinkJoint, Pin, Reach, Stride};
 
+use std::f64::consts::FRAC_PI_2;
+
 use c3d_core::EntityId;
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +34,8 @@ pub enum Interpolation {
     /// Ease in and out without passing beyond the keys.
     #[default]
     Smooth,
+    /// Half a cosine wave between keys, resting at each of them.
+    Sine,
     /// Constant speed.
     Linear,
     /// Jump at each key.
@@ -82,6 +86,7 @@ impl<T> Track<T> {
         match self.interpolation {
             Interpolation::Step => v0,
             Interpolation::Linear => v0 + (v1 - v0) * s,
+            Interpolation::Sine => v0 + (v1 - v0) * (s * FRAC_PI_2).sin().powi(2),
             Interpolation::Smooth => {
                 let (a, b) = (self.slope(next - 1, duration), self.slope(next, duration));
                 let (s2, s3) = (s * s, s * s * s);
@@ -137,6 +142,7 @@ mod tests {
         let keys = [[1.0, 2.0], [2.0, 6.0]];
         for mode in [
             Interpolation::Smooth,
+            Interpolation::Sine,
             Interpolation::Linear,
             Interpolation::Step,
         ] {
@@ -149,6 +155,13 @@ mod tests {
         assert_eq!(track(Interpolation::Step, &keys).sample(1.9, 3.0), 2.0);
         assert_eq!(track(Interpolation::Linear, &keys).sample(1.25, 3.0), 3.0);
         assert_eq!(track(Interpolation::Smooth, &keys).sample(1.5, 3.0), 4.0);
+        // There and back is the square of a sine.
+        let press = track(Interpolation::Sine, &[[0.0, 0.0], [0.5, 2.0], [1.0, 0.0]]);
+        for i in 0..=100 {
+            let time = f64::from(i) * 0.01;
+            let expected = 2.0 * (std::f64::consts::PI * time).sin().powi(2);
+            assert!((press.sample(time, 4.0) - expected).abs() < 1e-12, "{time}");
+        }
     }
 
     #[test]

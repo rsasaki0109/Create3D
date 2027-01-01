@@ -148,7 +148,8 @@ fn times(track: &Track, duration: f64, rotates: bool) -> Vec<f64> {
     for pair in track.keys.windows(2) {
         let ([t0, v0], [t1, v1]) = (pair[0], pair[1]);
         let mut pieces = 1.0;
-        if track.interpolation == Interpolation::Smooth && v0 != v1 {
+        let curved = [Interpolation::Smooth, Interpolation::Sine];
+        if curved.contains(&track.interpolation) && v0 != v1 {
             while (t1 - t0) / pieces > SHORTEST && bent(t0, t1, pieces) {
                 pieces = f64::ceil(pieces * 1.3);
             }
@@ -217,13 +218,19 @@ mod tests {
 
     #[test]
     fn curves_are_followed_closely() {
+        for mode in [Interpolation::Smooth, Interpolation::Sine] {
+            follows_closely(mode);
+        }
+    }
+
+    fn follows_closely(mode: Interpolation) {
         let keys = [[0.0, 0.0], [0.5, 1.2], [2.0, -0.4]];
         let track = Track {
             target: (),
-            interpolation: Interpolation::Smooth,
+            interpolation: mode,
             keys: keys.to_vec(),
         };
-        let channel = baked(RobotJointType::Revolute, Interpolation::Smooth, &keys);
+        let channel = baked(RobotJointType::Revolute, mode, &keys);
         assert!(channel.times.len() < 400, "{}", channel.times.len());
         for i in 0..=1000 {
             let time = f64::from(i) * 0.002;
