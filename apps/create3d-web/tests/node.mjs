@@ -20,6 +20,13 @@ let times;
 for (const file of readdirSync(recipes)) {
   times = [];
   const recipe = JSON.parse(readFileSync(`${recipes}/${file}`));
+  const { answer: { missing } } = builder.call({ do: "plan", recipe });
+  timed("mesh", () => {
+    for (const part of missing.slice(0, 2)) {
+      builder.call({ do: "keep" }, helper.call({ do: "mesh", recipe, part }).output);
+    }
+  });
+  assert.equal(builder.call({ do: "plan", recipe }).answer.missing.length, Math.max(0, missing.length - 2));
   const { answer } = timed("build", () => builder.call({ do: "build", recipe }));
   assert.ok(answer.parts.length > 0);
   helper.files = structuredClone(builder.files);

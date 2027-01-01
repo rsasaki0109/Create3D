@@ -46,7 +46,7 @@ class Helper {
 }
 
 const threads = Math.max(2, Math.min(8, navigator.hardwareConcurrency || 4));
-/** The first builds, draws drafts, and puts pictures together; the others trace light. */
+/** The first puts models together, draws drafts, and puts pictures together; the others trace light. */
 const helpers = Array.from({ length: threads }, () => new Helper());
 const [lead, ...tracers] = helpers;
 
@@ -197,10 +197,25 @@ async function buildOnce(text, rough) {
     throw new Error(`This is not valid JSON: ${error.message}`);
   }
   if (rough) recipe.resolution = Math.min(ROUGH, recipe.resolution ?? ROUGH);
+  await meshTogether(recipe);
   const { answer, files } = await lead.send({ request: { do: "build", recipe }, takeFiles: true });
   await present({ ...answer, name: recipe.name }, files);
   if (!rough) report(answer.parts);
   return answer;
+}
+
+/** Have all threads mesh the parts that `lead` does not know yet. */
+async function meshTogether(recipe) {
+  const { answer: { missing } } = await lead.ask({ do: "plan", recipe });
+  if (missing.length < 2) return;
+  const work = async (helper) => {
+    while (missing.length) {
+      const { output } = await helper.ask({ do: "mesh", recipe, part: missing.shift() });
+      await lead.ask({ do: "keep" }, output);
+    }
+  };
+  // Where this fails, building tells why.
+  await Promise.allSettled(helpers.map(work));
 }
 
 /** Show a model that was built. `lead` has the files already. */
@@ -283,6 +298,9 @@ function makeSliders() {
   }));
 }
 
+/** Counts the models that were asked for. */
+let asked = 0;
+
 function markSample(name) {
   for (const button of $("samples").children) button.ariaPressed = String(button.dataset.name === name);
 }
@@ -301,18 +319,23 @@ async function showRecipe(text) {
 }
 
 async function openSample(name) {
+  const turn = ++asked;
   // The address would otherwise still name another model.
   if (location.hash) history.replaceState(null, "", location.pathname + location.search);
   markSample(name);
   const response = await fetch(`recipes/${name}.json`);
   if (!response.ok) throw new Error(`The sample could not be loaded (${response.status})`);
-  await openRecipe(await response.text());
+  const text = await response.text();
+  await started;
+  // Another one may have been chosen in the meantime.
+  if (turn === asked) await openRecipe(text);
 }
 
 /** Open the model in the page's address. Returns false if there is none. */
 async function openLink() {
   const shared = await unpack(location.hash);
   if (!shared) return false;
+  asked++;
   markSample(null);
   state.playing = false;
   state.azimuth = shared.azimuth % 360;
@@ -568,6 +591,8 @@ $("samples").append(...Object.entries(SAMPLES).map(([name, title]) => {
 
 /** Open the model in the address, or else a sample. */
 async function openFirst() {
+  // A sample can be chosen while the page still starts.
+  if (asked) return;
   try {
     if (await openLink()) return;
   } catch (error) {
@@ -578,9 +603,12 @@ async function openFirst() {
   await openSample("radio");
 }
 
-try {
+const started = (async () => {
   const module = await WebAssembly.compileStreaming(fetch("create3d.wasm"));
   await Promise.all(helpers.map((helper) => helper.send({ load: module })));
+})();
+try {
+  await started;
   if (live) follow();
   else await openFirst();
 } catch (error) {

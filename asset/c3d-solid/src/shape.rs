@@ -31,6 +31,16 @@ pub(crate) struct Named<'a> {
     used: BTreeMap<String, Value>,
     /// Those around the one that is read right now.
     around: Vec<String>,
+    /// Those that were read before. Some take long to prepare, and may be needed often.
+    ready: BTreeMap<String, Ready>,
+}
+
+struct Ready {
+    shape: Shape,
+    /// What it took of the budget.
+    cost: usize,
+    /// How deep the shapes in it are nested.
+    depth: usize,
 }
 
 impl<'a> Named<'a> {
@@ -40,6 +50,7 @@ impl<'a> Named<'a> {
             parameters,
             used: BTreeMap::new(),
             around: Vec::new(),
+            ready: BTreeMap::new(),
         }
     }
 
@@ -557,6 +568,7 @@ impl Shape {
     ) -> Result<Self, SolidError> {
         let mut context = Context {
             budget: MAX_NODES,
+            deepest: 0,
             meshes,
             named,
         };
@@ -1424,6 +1436,8 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
 struct Context<'a, 'n> {
     /// Shapes left before the part counts as too complex.
     budget: usize,
+    /// How deep shapes were nested so far.
+    deepest: usize,
     meshes: &'a MeshSource<'a>,
     named: &'a mut Named<'n>,
 }
@@ -1441,6 +1455,7 @@ fn parse(
     if depth > MAX_DEPTH {
         return Err(fail(format!("shapes are nested deeper than {MAX_DEPTH}")));
     }
+    context.deepest = context.deepest.max(depth);
     spend(context, 1, path)?;
     let Some(object) = value.as_object_mut() else {
         return Err(fail(
@@ -1465,6 +1480,20 @@ fn parse(
             .ok_or_else(|| fail("`scale` must be one positive number (uniform)".into()))?,
     };
     let paint = parse_paint(object, path)?.map(Arc::new);
+    let on = match object.remove("on") {
+        Some(on) => Some(crate::on::place(
+            on,
+            &format!("{path}.on"),
+            |shape, path| {
+                // It is only looked at, and does not become a piece of the part.
+                let before = context.budget;
+                let shape = parse(shape, path, depth + 1, context);
+                context.budget = before;
+                shape
+            },
+        )?),
+        None => None,
+    };
     let raw: RawOp = serde_json::from_value(value).map_err(|err| fail(err.to_string()))?;
 
     let positive = |values: &[(&str, f64)]| -> Result<(), SolidError> {
@@ -1777,6 +1806,10 @@ fn parse(
     // Rotate about X, then Y, then Z in the parent's fixed axes.
     let rotation =
         DQuat::from_rotation_z(r.z) * DQuat::from_rotation_y(r.y) * DQuat::from_rotation_x(r.x);
+    let (at, rotation) = match on {
+        Some((place, turn)) => (place + turn * at, turn * rotation),
+        None => (at, rotation),
+    };
     Ok(Shape {
         at,
         scale,
@@ -1805,10 +1838,28 @@ fn parse_by_name(
         }
         err
     })?;
+    if let Some(ready) = context.named.ready.get(name) {
+        if depth + ready.depth <= MAX_DEPTH {
+            let (shape, cost) = (ready.shape.clone(), ready.cost);
+            context.deepest = context.deepest.max(depth + ready.depth);
+            spend(context, cost, path)?;
+            return Ok(shape);
+        }
+    }
+    let (budget, deepest) = (context.budget, context.deepest);
+    context.deepest = depth;
     context.named.around.push(name.into());
     let shape = parse(shape, &format!("shapes.{name}"), depth + 1, context);
     context.named.around.pop();
-    shape
+    let shape = shape?;
+    let ready = Ready {
+        shape: shape.clone(),
+        cost: budget - context.budget,
+        depth: context.deepest - depth,
+    };
+    context.named.ready.insert(name.into(), ready);
+    context.deepest = context.deepest.max(deepest);
+    Ok(shape)
 }
 
 /// Take the look of a shape out of its description.

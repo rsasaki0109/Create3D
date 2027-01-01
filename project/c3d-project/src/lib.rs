@@ -16,6 +16,7 @@ mod manifest;
 mod measure;
 mod model;
 mod picture;
+mod pieces;
 mod pointcloud;
 mod project;
 mod recovery;
@@ -48,6 +49,7 @@ pub use measure::{
 };
 pub use model::{ModelBuildReport, ModelPartReport};
 pub use picture::look_alike;
+pub use pieces::{Piece, Plan};
 pub use pointcloud::PointCloudImportReport;
 pub use project::Project;
 pub use recovery::RecoverySnapshot;
