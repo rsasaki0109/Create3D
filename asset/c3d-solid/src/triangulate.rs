@@ -1,6 +1,6 @@
 //! Triangles between points of a plane that keep given edges (constrained Delaunay).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use c3d_core::math::DVec2;
 
@@ -236,58 +236,75 @@ impl Net<'_> {
         }
     }
 
-    /// Make sure that there is a side between two points.
+    /// Make sure that there is a side between two points (after Sloan).
     fn keep(&mut self, [a, b]: [usize; 2]) -> Option<()> {
-        let limit = self.triangles.len() * 4;
-        for _ in 0..limit {
-            let around = self.around(a);
-            if around.iter().any(|t| self.triangles[*t].0.contains(&b)) {
-                return Some(());
+        let mut crossed = self.crossed(a, b)?;
+        // Those that cannot be turned yet wait until others are.
+        let mut left = crossed.len() * crossed.len() * 4 + 16;
+        while let Some([c, d]) = crossed.pop_front() {
+            left = left.checked_sub(1)?;
+            let (triangle, slot) = self.across(c, d)?;
+            if !self.is_convex(triangle, slot) {
+                crossed.push_back([c, d]);
+                continue;
             }
-            // Turn the first side in between that can be.
-            let first = around.into_iter().find_map(|t| {
-                let corners = self.triangles[t].0;
-                let slot = corners.iter().position(|v| *v == a)?;
-                let [c, d] = [1, 2].map(|i| corners[(slot + i) % 3]);
-                (self.turn(a, b, c) < 0.0 && self.turn(a, b, d) > 0.0).then_some((t, slot))
-            });
-            let (mut triangle, mut slot) = first?;
-            loop {
-                let (corners, beyond) = self.triangles[triangle];
-                let other = beyond[slot];
-                if other == NONE {
-                    return None;
-                }
-                if self.is_convex(triangle, slot) {
-                    self.flip(triangle, slot);
-                    break;
-                }
-                let back = self.slot(other, triangle);
-                let far = self.triangles[other].0[back];
-                if far == b {
-                    return None;
-                }
-                // Go on over the side that the edge leaves by.
-                let side = self.turn(a, b, far);
-                if side.abs() <= ON {
-                    return None;
-                }
-                let right = corners[(slot + 1) % 3];
-                let leave = if side > 0.0 {
-                    // The left corner is behind: it is across from the next side.
-                    corners[(slot + 2) % 3]
-                } else {
-                    right
-                };
-                let theirs = self.triangles[other].0;
-                slot = theirs
-                    .iter()
-                    .position(|v| *v == leave)
-                    .expect("they share two corners");
-                triangle = other;
+            let (corners, beyond) = self.triangles[triangle];
+            let other = beyond[slot];
+            let far = self.triangles[other].0[self.slot(other, triangle)];
+            let near = corners[slot];
+            self.flip(triangle, slot);
+            let ends = [near, far];
+            let crosses = self.turn(a, b, near) * self.turn(a, b, far) < 0.0;
+            if crosses && !ends.contains(&a) && !ends.contains(&b) {
+                crossed.push_back(ends);
             }
         }
-        None
+        Some(())
+    }
+
+    /// The triangle with a side from one point to another, and the corner across from it.
+    fn across(&self, a: usize, b: usize) -> Option<(usize, usize)> {
+        self.around(a).into_iter().find_map(|t| {
+            let corners = self.triangles[t].0;
+            let slot = corners.iter().position(|v| *v == a)?;
+            (corners[(slot + 1) % 3] == b).then_some((t, (slot + 2) % 3))
+        })
+    }
+
+    /// Sides that cross a line between two points, in order.
+    fn crossed(&self, a: usize, b: usize) -> Option<VecDeque<[usize; 2]>> {
+        let mut found = VecDeque::new();
+        let around = self.around(a);
+        if around.iter().any(|t| self.triangles[*t].0.contains(&b)) {
+            return Some(found);
+        }
+        let (mut triangle, mut slot) = around.into_iter().find_map(|t| {
+            let corners = self.triangles[t].0;
+            let slot = corners.iter().position(|v| *v == a)?;
+            let [c, d] = [1, 2].map(|i| corners[(slot + i) % 3]);
+            (self.turn(a, b, c) < 0.0 && self.turn(a, b, d) > 0.0).then_some((t, slot))
+        })?;
+        loop {
+            let (corners, beyond) = self.triangles[triangle];
+            let [right, left] = [1, 2].map(|i| corners[(slot + i) % 3]);
+            found.push_back([right, left]);
+            let other = beyond[slot];
+            if other == NONE {
+                return None;
+            }
+            let far = self.triangles[other].0[self.slot(other, triangle)];
+            if far == b {
+                return Some(found);
+            }
+            let side = self.turn(a, b, far);
+            if side.abs() <= ON {
+                return None;
+            }
+            // The corner left behind is across from the next side.
+            let behind = if side > 0.0 { left } else { right };
+            slot = (self.triangles[other].0.iter()).position(|v| *v == behind)?;
+            triangle = other;
+        }
     }
 }
 
@@ -333,6 +350,24 @@ mod tests {
         for [a, b] in edges {
             assert!(triangles.iter().any(|t| t.contains(&a) && t.contains(&b)));
         }
+    }
+
+    #[test]
+    fn long_edges_through_many_points_are_kept() {
+        // Points close to a line on both sides, nowhere on it.
+        let mut points: Vec<DVec2> = (1..200)
+            .map(|i| {
+                let side = f64::from((i * 7919) % 13 - 6);
+                DVec2::new(f64::from(i), side + 0.5) * 0.005
+            })
+            .collect();
+        points.extend([DVec2::ZERO, DVec2::new(1.0, 0.0)]);
+        let end = points.len();
+        let triangles = triangulate(&points, std::iter::once([end - 2, end - 1])).unwrap();
+        let has = |v: usize| move |t: &&[usize; 3]| t.contains(&v);
+        let both = triangles.iter().filter(has(end - 2)).filter(has(end - 1));
+        assert_eq!(both.count(), 2);
+        area(&points, &triangles);
     }
 
     #[test]
