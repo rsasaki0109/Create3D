@@ -41,6 +41,9 @@ const BLOCK: usize = 4;
 const NO_SHEET: u8 = u8::MAX;
 /// How far from the surface, in cells, the tip of a curved edge may be estimated.
 const TIP: f64 = 0.05;
+/// How far outside its cell, in cells, a vertex may be to be on the edge of a wedge. Nodes are
+/// inside of it only from there on.
+const REACH: f64 = 2.6;
 /// How far nodes may move to get into something thin, in cells. They must not meet.
 const MOVE: f64 = 0.49;
 /// Things thinner than this, in cells, are left out.
@@ -55,6 +58,10 @@ const SAME: f64 = 0.9;
 const SHARP: f64 = 0.8;
 /// How much normals have to vary to tell where the tip of a needle is.
 const NEEDLE: f64 = 2e-4;
+/// Like [`NEEDLE`], for the edge of a wedge.
+const WEDGE: f64 = 0.004;
+/// Cosine between a triangle and its surface, below which it is folded over.
+const FOLDED: f64 = -0.5;
 
 struct Grid<'a> {
     shape: &'a Shape,
@@ -724,6 +731,13 @@ impl<'a> Grid<'a> {
                 }
             }
         }
+        let homes = cells.iter().zip(&placed);
+        let beyond = homes.flat_map(|((cell, _), vertices)| {
+            let (low, high) = self.room(*cell);
+            let is_beyond = move |vertex: Vec3| vertex != vertex.clamp(low, high);
+            vertices.iter().map(move |(vertex, _)| is_beyond(*vertex))
+        });
+        let beyond: Vec<bool> = beyond.collect();
         let placed = placed.into_iter().flatten().map(|(vertex, _)| vertex);
         let mut mesh = Indexed {
             positions: placed.collect(),
@@ -731,6 +745,7 @@ impl<'a> Grid<'a> {
             labels: Vec::new(),
         };
 
+        let mut rings = Vec::with_capacity(edges.len());
         let mut splits: HashMap<(usize, usize, usize), u32> = HashMap::new();
         for (n, axis) in &edges {
             let (n, axis) = (*n, *axis);
@@ -791,7 +806,11 @@ impl<'a> Grid<'a> {
             if !starts_inside {
                 ring.reverse();
             }
-            fan(&mut mesh, &ring);
+            rings.push((ring, crossings[lookup[&(self.index(n), axis)]].normal));
+        }
+        untangle(&mut mesh.positions, &rings, &beyond);
+        for (ring, normal) in &rings {
+            fan(&mut mesh, ring, *normal);
         }
         mesh
     }
@@ -838,7 +857,7 @@ impl<'a> Grid<'a> {
             needle = self.tip_beyond(shape, cell, tip).then_some(tip);
         }
         // Directions with little normal variation are flat; stay centered there.
-        let vertex = self.keep_in(shape, cell, solve(0.05));
+        let vertex = self.keep_in(shape, cell, samples, solve(0.05));
         match needle {
             Some(tip) => (tip, Some(vertex)),
             None => {
@@ -878,29 +897,13 @@ impl<'a> Grid<'a> {
         samples: &[Crossing],
         vertex: Vec3,
     ) -> Vec3 {
-        let mut pairs = samples
-            .iter()
-            .flat_map(|a| samples.iter().map(move |b| (a, b)));
-        if !pairs.any(|(a, b)| a.normal.dot(b.normal) < SHARP) {
+        if !has_edge(samples) {
             return vertex;
         }
         let (low, high) = self.room(cell);
         let mut best = vertex;
         for near in [0.3, 0.1, 0.03] {
-            // The same surfaces, but closer to where they meet.
-            let planes = samples.iter().map(|sample| {
-                let from = best + (sample.point - best) * near;
-                let normal = shape.normal(from, self.cell * 1e-4);
-                // Right next to the edge, it is that of the edge.
-                if normal.dot(sample.normal) < SAME {
-                    return *sample;
-                }
-                Crossing {
-                    point: from - normal * shape.distance(from),
-                    normal,
-                }
-            });
-            let next = meet(&planes.collect::<Vec<_>>(), best, 0.05);
+            let next = self.closer(shape, samples, best, near);
             // One that was beyond its cell may stay there.
             let (low, high) = (low.min(vertex), high.max(vertex));
             if !next.is_finite() || next.distance(vertex) > self.cell * 0.25 {
@@ -919,8 +922,32 @@ impl<'a> Grid<'a> {
         }
     }
 
+    /// Where the surfaces at the crossings meet, judged by how they are closer to `best`, at a
+    /// share of the way to the crossings.
+    fn closer(&self, shape: &Local<'_>, samples: &[Crossing], best: Vec3, near: f64) -> Vec3 {
+        let planes = samples.iter().map(|sample| {
+            let from = best + (sample.point - best) * near;
+            let normal = shape.normal(from, self.cell * 1e-4);
+            // Right next to the edge, it is that of the edge.
+            if normal.dot(sample.normal) < SAME {
+                return *sample;
+            }
+            Crossing {
+                point: from - normal * shape.distance(from),
+                normal,
+            }
+        });
+        meet(&planes.collect::<Vec<_>>(), best, 0.05)
+    }
+
     /// Pull a vertex back into its cell, along the surface.
-    fn keep_in(&self, shape: &Local<'_>, cell: [usize; 3], vertex: Vec3) -> Vec3 {
+    fn keep_in(
+        &self,
+        shape: &Local<'_>,
+        cell: [usize; 3],
+        samples: &[Crossing],
+        vertex: Vec3,
+    ) -> Vec3 {
         // The inset keeps vertices of neighboring cells distinct.
         let (low, high) = self.room(cell);
         let inset = Vec3::splat(self.cell * 1e-3);
@@ -929,8 +956,16 @@ impl<'a> Grid<'a> {
         if clamped == vertex {
             return vertex;
         }
-        if self.tip_beyond(shape, cell, vertex) {
-            return vertex;
+        // Where surfaces are curved, their tip is not quite where the crossings point.
+        let mut tip = vertex;
+        for near in [0.5, 0.3, 0.1] {
+            if self.tip_beyond(shape, cell, tip) {
+                return tip;
+            }
+            tip = self.closer(shape, samples, tip, near);
+        }
+        if self.tip_beyond(shape, cell, tip) {
+            return tip;
         }
         let mut best = clamped;
         for _ in 0..3 {
@@ -956,11 +991,11 @@ impl Grid<'_> {
     }
 
     /// Whether a vertex outside its cell is the tip of an edge or corner of the shape that
-    /// pokes into the next cell between its nodes, where pulling it back would cut it off.
+    /// pokes out between the nodes, where pulling it back would cut it off.
     fn tip_beyond(&self, shape: &Local<'_>, cell: [usize; 3], vertex: Vec3) -> bool {
         let (low, high) = self.room(cell);
         let beyond = (vertex - vertex.clamp(low, high)).abs();
-        beyond.max_element() < self.cell && shape.distance(vertex).abs() < self.cell * TIP
+        beyond.max_element() < self.cell * REACH && shape.distance(vertex).abs() < self.cell * TIP
     }
 }
 
@@ -978,12 +1013,92 @@ fn offset(cell: [usize; 3], corner: usize) -> [usize; 3] {
     ]
 }
 
-fn fan(mesh: &mut Indexed, ring: &[u32]) {
+/// Size of a triangle, below 0 if it lies on its face, folded back over the one beside it.
+/// It is part of a surface with a `normal`.
+fn area(corners: [Vec3; 3], normal: Vec3) -> f64 {
+    let across = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+    let size = across.size();
+    if across.dot(normal) < size * FOLDED {
+        -size
+    } else {
+        size
+    }
+}
+
+/// Along a sharp edge, vertices that are far outside their cells can be in the wrong order.
+/// Swap those where that leaves less folded over.
+fn untangle(positions: &mut [Vec3], rings: &[(Vec<u32>, Vec3)], beyond: &[bool]) {
+    let is_beyond = |v: u32| beyond.get(v as usize).copied().unwrap_or(false);
+    let mut around: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, (ring, _)) in rings.iter().enumerate() {
+        for v in ring.iter().filter(|v| is_beyond(**v)) {
+            around.entry(*v).or_default().push(i);
+        }
+    }
+    let folded = |positions: &[Vec3], i: usize| {
+        let (ring, normal) = &rings[i];
+        if ring.len() != 4 {
+            return 0.0;
+        }
+        let part = |corners: [usize; 3]| {
+            let corners = corners.map(|k| positions[ring[k] as usize]);
+            (-area(corners, *normal)).max(0.0)
+        };
+        let one = part([0, 1, 2]) + part([0, 2, 3]);
+        one.min(part([1, 2, 3]) + part([1, 3, 0]))
+    };
+    let mut open: Vec<usize> = around.values().flatten().copied().collect();
+    open.sort_unstable();
+    open.dedup();
+    for _ in 0..4 {
+        let mut changed = Vec::new();
+        for i in open {
+            if folded(positions, i) == 0.0 {
+                continue;
+            }
+            let ring = &rings[i].0;
+            for k in 0..4 {
+                let (a, b) = (ring[k], ring[(k + 1) % 4]);
+                let (Some(near), Some(others)) = (around.get(&a), around.get(&b)) else {
+                    continue;
+                };
+                let mut near: Vec<usize> = near.iter().chain(others).copied().collect();
+                near.sort_unstable();
+                near.dedup();
+                let all = |positions: &[Vec3]| -> f64 {
+                    near.iter().map(|i| folded(positions, *i)).sum()
+                };
+                let before = all(positions);
+                positions.swap(a as usize, b as usize);
+                if all(positions) < before * 0.99 {
+                    changed.extend(near);
+                } else {
+                    positions.swap(a as usize, b as usize);
+                }
+            }
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        open = changed;
+    }
+}
+
+/// Fill a ring with triangles. It is part of a surface with a `normal`.
+fn fan(mesh: &mut Indexed, ring: &[u32], normal: Vec3) {
     let p = |i: usize| mesh.positions[ring[i] as usize];
-    let area = |a: usize, b: usize, c: usize| (p(b) - p(a)).cross(p(c) - p(a)).size();
     if ring.len() == 4 {
-        // Take the diagonal whose worse triangle is better.
-        if area(0, 1, 2).min(area(0, 2, 3)) >= area(1, 2, 3).min(area(1, 3, 0)) {
+        let area = |a: usize, b: usize, c: usize| area([p(a), p(b), p(c)], normal);
+        let (one, other) = (
+            area(0, 1, 2).abs().min(area(0, 2, 3).abs()),
+            area(1, 2, 3).abs().min(area(1, 3, 0).abs()),
+        );
+        let is_folded = |least: f64| least < 0.0;
+        let (one_folds, other_folds) = (
+            is_folded(area(0, 1, 2).min(area(0, 2, 3))),
+            is_folded(area(1, 2, 3).min(area(1, 3, 0))),
+        );
+        // Take the diagonal without folds, or else that whose worse triangle is better.
+        if other_folds && !one_folds || one_folds == other_folds && one >= other {
             mesh.triangles.push([ring[0], ring[1], ring[2]]);
             mesh.triangles.push([ring[0], ring[2], ring[3]]);
         } else {
@@ -1001,6 +1116,14 @@ fn fan(mesh: &mut Indexed, ring: &[u32]) {
     }
 }
 
+/// Whether there are surfaces that meet at a sharp edge.
+fn has_edge(samples: &[Crossing]) -> bool {
+    let mut pairs = samples
+        .iter()
+        .flat_map(|a| samples.iter().map(move |b| (a, b)));
+    pairs.any(|(a, b)| a.normal.dot(b.normal) < SHARP)
+}
+
 /// The point closest to the planes at all crossings. In directions in which they say little,
 /// it is where `middle` is.
 fn meet(samples: &[Crossing], middle: Vec3, least: f64) -> Vec3 {
@@ -1016,9 +1139,18 @@ fn meet(samples: &[Crossing], middle: Vec3, least: f64) -> Vec3 {
         target += n * n.dot(sample.point - middle);
     }
     let (values, vectors) = eigen(matrix);
-    let largest = values.iter().copied().fold(0.0, f64::max);
+    let mut order = values;
+    order.sort_by(|a, b| b.total_cmp(a));
+    let [largest, second, _] = order;
+    // The sides of a thin wedge face almost opposite ways, and still say where its edge is.
+    let is_wedge = has_edge(samples);
     let mut vertex = middle;
     for (value, vector) in values.iter().zip(vectors) {
+        let least = if is_wedge && *value == second {
+            least.min(WEDGE)
+        } else {
+            least
+        };
         if *value > largest * least {
             vertex += vector * (vector.dot(target) / value);
         }

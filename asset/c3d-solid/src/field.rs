@@ -162,68 +162,77 @@ impl MeshField {
         }
     }
 
-    /// Bring triangles with the normals at their corners into the order of this field, for
-    /// [`Self::curved_distance`]. Those that are not `given` are flat.
-    pub(crate) fn curved_normals(&self, given: &[([Vec3; 3], [Vec3; 3])]) -> Vec<[Vec3; 3]> {
-        let key = |t: &[Vec3; 3]| t.map(|p| p.to_array().map(f64::to_bits));
+    /// The curved surface that the triangles stand for, which has the `given` normals at
+    /// their corners. Triangles that are not given are flat.
+    pub(crate) fn curves(&self, given: &[([Vec3; 3], [Vec3; 3])]) -> Curves {
+        let key = |p: Vec3| p.to_array().map(f64::to_bits);
         let given: HashMap<_, _> = given
             .iter()
-            .map(|(t, normals)| (key(&t.map(|p| self.turn * p)), normals))
+            .map(|(t, normals)| (t.map(|p| key(self.turn * p)), normals))
             .collect();
         let normals = |t: &[Vec3; 3]| {
             let face = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
-            let curved = given.get(&key(t)).map(|n| n.map(|n| self.turn * n));
+            let curved = given.get(&t.map(key)).map(|n| n.map(|n| self.turn * n));
             // Slivers say little about the surface that they are on.
             let fits = |n: &[Vec3; 3]| n.iter().all(|n| n.dot(face) > 0.8);
             curved.filter(fits).unwrap_or([face; 3])
         };
-        self.triangles.iter().map(normals).collect()
+        let normals: Vec<[Vec3; 3]> = self.triangles.iter().map(normals).collect();
+        // The surface goes on smoothly where triangles have the same normals along an edge.
+        let side = |i: usize, k: usize| {
+            let end = |k: usize| (key(self.triangles[i][k]), key(normals[i][k]));
+            (end(k), end((k + 1) % 3))
+        };
+        let sides = (0..normals.len()).flat_map(|i| (0..3).map(move |k| (i, k)));
+        let sides: HashMap<_, _> = sides.map(|(i, k)| (side(i, k), i as u32)).collect();
+        let next = |i: usize| {
+            [0, 1, 2].map(|k| {
+                let (from, to) = side(i, k);
+                sides.get(&(to, from)).copied()
+            })
+        };
+        Curves {
+            next: (0..normals.len()).map(next).collect(),
+            normals,
+        }
     }
 
-    /// Like [`Self::distance`] for a closed mesh, but to the curved surface that the
-    /// triangles stand for, which has these normals at their corners.
-    pub(crate) fn curved_distance(&self, p: Vec3, normals: &[[Vec3; 3]]) -> f64 {
+    /// Like [`Self::distance`] for a closed mesh, but to a curved surface.
+    pub(crate) fn curved_distance(&self, p: Vec3, curves: &Curves) -> f64 {
         let p = self.turn * p;
         let mut best = (f64::INFINITY, 0);
         self.closest(p, &mut best);
-        let corners = &self.triangles[best.1];
-        let closest = triangle_closest(corners, p);
-        let [a, b, c] = *corners;
-        let (u, v) = (b - a, c - a);
-        let across = u.cross(v);
-        let face = across.normalize();
-        // How far the normals lean from the face, and how steeply that changes along it.
-        let lean = normals[best.1].map(|n| n / n.dot(face) - face);
-        let most = lean.iter().map(|l| l.length()).fold(0.0, f64::max);
-        // An arc rises half as high above its chord as the tangents at both ends do.
-        let bulge = |q: Vec3, [x, y, z]: [f64; 3]| {
-            let rise = |k: usize| (corners[k] - q).dot(lean[k]);
-            (x * rise(0) + y * rise(1) + z * rise(2)) * 0.5
-        };
-        let shares = |q: Vec3| {
-            let area = across.length_squared();
-            let (y, z) = ((q - a).cross(v).dot(across), u.cross(q - a).dot(across));
-            [1.0 - (y + z) / area, y / area, z / area]
-        };
-        // The point of the curved surface with a normal that leads to `p`.
-        let height = (p - a).dot(face);
-        let along = u + (lean[1] - lean[0]) * height;
-        let beside = v + (lean[2] - lean[0]) * height;
-        let way = p - face * height - a - lean[0] * height;
-        let size = along.cross(beside).dot(face);
-        if size > 0.0 {
-            let y = way.cross(beside).dot(face) / size;
-            let z = along.cross(way).dot(face) / size;
-            let foot = a + u * y + v * z;
-            // Farther off the triangle ends, or `p` is beyond the center of the curve.
-            if foot.distance(closest) <= height.abs() * most * 1.5 {
-                let normal = face + lean[0] * (1.0 - y - z) + lean[1] * y + lean[2] * z;
-                let surface = foot + face * bulge(foot, [1.0 - y - z, y, z]);
-                return (p - surface).dot(normal.normalize());
+        let (distance, first) = (best.0.sqrt(), best.1);
+        // The place with a normal that leads to `p` can be on a triangle next to it.
+        let (mut triangle, mut before) = (first, first);
+        for _ in 0..8 {
+            let corners = &self.triangles[triangle];
+            let normals = &curves.normals[triangle];
+            let Some(shares) = foot(corners, normals, p) else {
+                break;
+            };
+            let least = (0..3).min_by(|a, b| shares[*a].total_cmp(&shares[*b]));
+            let least = least.expect("three corners");
+            // Exact zero would leave a gap between triangles.
+            if shares[least] < -1e-9 {
+                let Some(next) = curves.next[triangle][(least + 1) % 3] else {
+                    break;
+                };
+                // On the side between two, each can take it for the other's.
+                if next as usize != before {
+                    (before, triangle) = (triangle, next as usize);
+                    continue;
+                }
             }
+            let (off, slack) = height(corners, normals, shares, p);
+            if (off.abs() - distance).abs() > slack {
+                break;
+            }
+            return off;
         }
-        let distance = best.0.sqrt();
-        let bulge = bulge(closest, shares(closest));
+        let corners = &self.triangles[first];
+        let closest = triangle_closest(corners, p);
+        let bulge = bulge(corners, &curves.normals[first], shares(corners, closest));
         if self.crossings(p) == 0 {
             distance - bulge
         } else {
@@ -468,6 +477,67 @@ impl MeshField {
     fn leaf(&self, node: &Node) -> &[[Vec3; 3]] {
         &self.triangles[node.first as usize..(node.first + node.count) as usize]
     }
+}
+
+/// Normals of a curved surface at the corners of the triangles that stand for it, and the
+/// triangles on which it goes on beyond the sides, which are numbered by where they start.
+#[derive(Debug, Clone)]
+pub(crate) struct Curves {
+    normals: Vec<[Vec3; 3]>,
+    next: Vec<[Option<u32>; 3]>,
+}
+
+/// How much of a point in the plane of a triangle is from each corner.
+fn shares([a, b, c]: &[Vec3; 3], q: Vec3) -> [f64; 3] {
+    let (u, v) = (*b - *a, *c - *a);
+    let across = u.cross(v);
+    let y = (q - *a).cross(v).dot(across) / across.length_squared();
+    let z = u.cross(q - *a).dot(across) / across.length_squared();
+    [1.0 - y - z, y, z]
+}
+
+/// How far a curved surface is above its triangle. An arc rises half as high above its chord
+/// as the tangents at both ends do.
+fn bulge(corners: &[Vec3; 3], normals: &[Vec3; 3], shares: [f64; 3]) -> f64 {
+    let sum = |values: &[Vec3; 3]| -> Vec3 { (0..3).map(|k| values[k] * shares[k]).sum() };
+    let q = sum(corners);
+    let rise = |k: usize| shares[k] * (corners[k] - q).dot(normals[k]);
+    (rise(0) + rise(1) + rise(2)) * 0.5
+}
+
+/// Where in the plane of a triangle the normal of the curved surface leads to `p`. None if
+/// that is beyond the center of the curve.
+fn foot(corners: &[Vec3; 3], normals: &[Vec3; 3], p: Vec3) -> Option<[f64; 3]> {
+    let [a, b, c] = *corners;
+    let face = (b - a).cross(c - a).normalize();
+    // How far the normals lean from the face, and how steeply that changes along it.
+    let lean = normals.map(|n| n / n.dot(face) - face);
+    let height = (p - a).dot(face);
+    let along = b - a + (lean[1] - lean[0]) * height;
+    let beside = c - a + (lean[2] - lean[0]) * height;
+    let way = p - face * height - a - lean[0] * height;
+    let size = along.cross(beside).dot(face);
+    if size <= 0.0 {
+        return None;
+    }
+    let y = way.cross(beside).dot(face) / size;
+    let z = along.cross(way).dot(face) / size;
+    Some([1.0 - y - z, y, z])
+}
+
+/// Height of `p` above the curved surface, and how far that can be from the distance to the
+/// triangle.
+fn height(corners: &[Vec3; 3], normals: &[Vec3; 3], shares: [f64; 3], p: Vec3) -> (f64, f64) {
+    let sum = |values: &[Vec3; 3]| -> Vec3 { (0..3).map(|k| values[k] * shares[k]).sum() };
+    // The same along a side for the triangles on both, so that there is no step.
+    let normal = sum(normals).normalize();
+    let off = (p - sum(corners)).dot(normal) - bulge(corners, normals, shares);
+    let [a, b, c] = *corners;
+    let longest = (b - a).length().max((c - b).length()).max((a - c).length());
+    let face = (b - a).cross(c - a).normalize();
+    let lean = normals.map(|n| (n - face).length());
+    let most = lean.into_iter().fold(0.0, f64::max);
+    (off, longest * most + off.abs() * (most * most + 1e-9))
 }
 
 fn split(triangles: &mut [[Vec3; 3]], first: usize, nodes: &mut Vec<Node>) {

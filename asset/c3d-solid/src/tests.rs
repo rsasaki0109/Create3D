@@ -1,3 +1,4 @@
+use c3d_core::math::DQuat;
 use serde_json::{json, Value};
 
 use super::*;
@@ -2103,4 +2104,69 @@ fn lofts_combine_with_other_shapes() {
         wrong.contains("hull") && wrong.contains("at least 2"),
         "{wrong}"
     );
+}
+
+/// Ends of the edges between faces that turn by more than 90 degrees. Faces smaller than
+/// `least` do not count.
+fn acute_edges(mesh: &MeshAssetData, least: f64) -> Vec<[Vec3; 2]> {
+    let key = |p: Vec3| p.to_array().map(f64::to_bits);
+    let point = |i: u32| Vec3::from(mesh.positions[i as usize].map(f64::from));
+    let mut faces = std::collections::HashMap::new();
+    for t in mesh.indices.chunks(3) {
+        let t = [t[0], t[1], t[2]].map(point);
+        let across = (t[1] - t[0]).cross(t[2] - t[0]);
+        if across.length() * 0.5 < least {
+            continue;
+        }
+        let normal = across.normalize();
+        for side in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
+            faces.insert(side.map(key), (normal, side));
+        }
+    }
+    let is_acute = |(a, b): ([u64; 3], [u64; 3]), normal: Vec3| {
+        let other = faces.get(&[b, a]);
+        a < b && other.is_some_and(|(other, _)| other.dot(normal) < 0.0)
+    };
+    let edges = faces.iter();
+    let acute = edges.filter(|(key, (normal, _))| is_acute((key[0], key[1]), *normal));
+    acute.map(|(_, (_, side))| *side).collect()
+}
+
+#[test]
+fn thin_edges_have_no_notches() {
+    // A slice of a ball, thinner and thinner towards its rim, at several angles to the grid.
+    for (degrees, turn) in [
+        (20.0, [19, 7, 33]),
+        (28.0, [0, 0, 0]),
+        (28.0, [19, 7, 33]),
+        (36.0, [19, 7, 33]),
+        (36.0, [50, 10, 70]),
+        (45.0, [19, 7, 33]),
+    ] {
+        let (sin, cos) = f64::to_radians(degrees).sin_cos();
+        let slice = build_at(
+            json!({ "op": "intersect", "rotate": turn, "children": [
+                { "op": "sphere", "radius": 1 },
+                { "op": "box", "size": [4, 4, 4], "at": [0, 2.0 + cos, 0] },
+            ]}),
+            70,
+        );
+        let cell = slice.report.cell_size;
+        let edges = acute_edges(&slice.mesh, cell * cell * 0.05);
+        let [x, y, z] = turn.map(|v| f64::from(v).to_radians());
+        let axis = DQuat::from_rotation_z(z)
+            * DQuat::from_rotation_y(y)
+            * DQuat::from_rotation_x(x)
+            * Vec3::Y;
+        let length: f64 = edges.iter().map(|[a, b]| a.distance(*b)).sum();
+        let around = std::f64::consts::TAU * sin;
+        assert!(
+            (0.95..1.01).contains(&(length / around)),
+            "{degrees} {turn:?}: {length} instead of {around}"
+        );
+        for [a, b] in edges {
+            let off = (sin - ((a + b) * 0.5).distance(axis * cos)) / cell;
+            assert!(off.abs() < 0.4, "{degrees} {turn:?}: {off} at {a}");
+        }
+    }
 }

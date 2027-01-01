@@ -1,5 +1,6 @@
 //! Solids that pass smoothly through cross-sections.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use c3d_asset_mesh::MeshAssetData;
 use c3d_core::math::{DVec2, Length};
 use serde::Deserialize;
 
+use crate::field::Curves;
 use crate::outline::{pieces, slopes, trace, turning, End, OutlinePoint};
 use crate::{MeshField, Vec3};
 
@@ -27,7 +29,7 @@ pub(crate) struct Section {
 /// flat, they go on beyond the end, so that the cut there stays exact.
 #[derive(Debug, Clone)]
 pub(crate) struct Loft {
-    sides: Arc<(MeshField, Vec<[Vec3; 3]>)>,
+    sides: Arc<(MeshField, Curves)>,
     /// Where it ends along Z.
     ends: (f64, f64),
     /// Whether it is cut flat at either end, not closed by a tip.
@@ -546,8 +548,42 @@ impl Sides {
         (0..=span).map(row).collect()
     }
 
+    /// Where parts meet smoothly, give them the same normals, so that there is no edge.
+    fn join(normals: &mut [([Vec3; 3], [Vec3; 3])]) {
+        let key = |p: Vec3| p.to_array().map(f64::to_bits);
+        // Normals at each place, with how much they turn along the triangles there. Those of
+        // the flattest are the most exact.
+        let mut found: HashMap<_, Vec<(Vec3, f64)>> = HashMap::new();
+        for (triangle, normals) in &*normals {
+            for k in 0..3 {
+                let turn = |j: usize| angle(normals[k], normals[j]);
+                let turn = turn((k + 1) % 3).max(turn((k + 2) % 3));
+                let here = found.entry(key(triangle[k])).or_default();
+                match here.iter_mut().find(|(n, _)| *n == normals[k]) {
+                    Some((_, most)) => *most = most.max(turn),
+                    None => here.push((normals[k], turn)),
+                }
+            }
+        }
+        for (triangle, normals) in normals {
+            for k in 0..3 {
+                let here = &found[&key(triangle[k])];
+                let own = here.iter().find(|(n, _)| *n == normals[k]);
+                let (own, turn) = *own.expect("each normal is there");
+                let joined = here
+                    .iter()
+                    .filter(|(n, other)| angle(own, *n) <= (turn + other) * 0.25);
+                let flattest = joined.min_by(|a, b| {
+                    let order = a.0.to_array().partial_cmp(&b.0.to_array());
+                    a.1.total_cmp(&b.1).then(order.unwrap_or(Ordering::Equal))
+                });
+                normals[k] = flattest.map_or(own, |(n, _)| *n);
+            }
+        }
+    }
+
     /// The solid between the rings. Where it ends flat, it goes on far beyond.
-    fn field(&self, flat: [bool; 2]) -> Result<(MeshField, Vec<[Vec3; 3]>), String> {
+    fn field(&self, flat: [bool; 2]) -> Result<(MeshField, Curves), String> {
         let mut triangles: Vec<[Vec3; 3]> = Vec::new();
         let mut normals: Vec<([Vec3; 3], [Vec3; 3])> = Vec::new();
         let around = self.rings[0].len();
@@ -584,6 +620,7 @@ impl Sides {
             }
             ring += span;
         }
+        Self::join(&mut normals);
         let corners = || self.rings.iter().flatten().copied();
         let (low, high) = corners().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), p| {
             (low.min(p), high.max(p))
@@ -630,8 +667,8 @@ impl Sides {
             ..MeshAssetData::default()
         };
         let field = MeshField::with_points(&mesh, &|i| points[i])?;
-        let normals = field.curved_normals(&normals);
-        Ok((field, normals))
+        let curves = field.curves(&normals);
+        Ok((field, curves))
     }
 }
 
@@ -683,6 +720,15 @@ mod tests {
         for i in 0..400 {
             let turn = way(i).angle_between(way(i + 1));
             assert!((0.002..0.006).contains(&turn), "{i} {turn}");
+        }
+        // No steps, also away from the surface.
+        for away in [0.6, 0.8, 1.3] {
+            let at = |i: i32| DVec2::from_angle(f64::from(i) * 2e-5).extend(0.3) * away;
+            let distances: Vec<f64> = (0..40_000).map(|i| ball.distance(at(i))).collect();
+            for (i, d) in distances.windows(3).enumerate() {
+                let step = d[2] - 2.0 * d[1] + d[0];
+                assert!(step.abs() < 2e-7, "{away} {i} {step}");
+            }
         }
         // Round at the ends, not a point.
         assert!(ball.distance(Vec3::new(0.1, 0.0, 0.99)) < 0.0);
