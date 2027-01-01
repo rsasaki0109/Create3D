@@ -33,6 +33,8 @@ AI agents can model without Blender.
 - **No notches in thin edges** — rims and wedges that end in a sharp, acute edge follow it in a clean line, where they used to have teeth up to a grid cell deep, and round ones are rounder. Lofts that are hollowed or cut no longer have small faults on the inside
 - **Measured smoothness** — `measure` tells how much a surface turns between places a given distance apart, where it turns the most, and where it has edges
 - **Shapes with names** — `shapes` in a recipe names shapes that any part can use, so that a body which several parts are cut from is written once. `measure` tells the smoothness of such a shape before it is cut, and where a line is inside it, exactly
+- **Presses and pulses** — `"ease": "sine"` moves from key to key along half a cosine wave, so that a press and release that follows a squared sine takes three keys
+- **Shorter measurements** — lines tell colors only where they differ from that of the part, builds tell only what is not as it should be, and say which parts an exported file will put inside others
 - **Round ends of lofts** — a `loft` that ends in a single `"curve"` point closes like an ellipsoid, where it used to be pointed and creased unless there were sections close to the end
 - **No specks in the light** — very narrow triangles on smooth surfaces take the direction of the surface below them. Some had a wrong one, up to 40 degrees off
 - **Thinning on all processors** — meshes are thinned in blocks at the same time, which takes about a third of the time for large parts

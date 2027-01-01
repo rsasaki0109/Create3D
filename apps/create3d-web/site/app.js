@@ -232,7 +232,7 @@ function report(parts) {
   $("parts").replaceChildren(...parts.map((part) => {
     const row = document.createElement("tr");
     const cells = [part.name, part.size.map((v) => number(v * 1000, 1)).join(" × "),
-      number(part.volume * 1e6, 2), number(part.triangles, 0), part.watertight ? "yes" : "no"];
+      number(part.volume * 1e6, 2), number(part.triangles, 0), part.watertight === false ? "no" : "yes"];
     row.append(...cells.map((text) => Object.assign(document.createElement("td"), { textContent: text })));
     return row;
   }));

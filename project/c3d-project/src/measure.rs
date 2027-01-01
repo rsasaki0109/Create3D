@@ -97,9 +97,10 @@ pub struct LineSolid {
     pub from_to: [f64; 2],
     /// Length of the piece in meters.
     pub length: f64,
-    /// Linear RGB where the line enters and leaves; none where it starts or ends inside, and
-    /// on textures.
-    pub colors: [Option<[f32; 3]>; 2],
+    /// Linear RGB where the line enters and leaves, if that is not the color of the part on
+    /// both sides; none where it starts or ends inside, and on textures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colors: Option<[Option<[f32; 3]>; 2]>,
 }
 
 /// Where a point of a part goes during an animation.
@@ -460,7 +461,8 @@ impl Measure<'_> {
             pieces: (pieces[0].entity != one || pieces[1].entity != two)
                 .then(|| pieces.map(|body| body.name.clone())),
             gap: found.gap.max(0.0),
-            overlap: (found.gap < 0.0).then_some(-found.gap),
+            // Faces that touch are off by rounding.
+            overlap: (found.gap < -1e-7).then_some(-found.gap),
             at: found.at.map(|p| p.to_array()),
             time,
             largest_gap: largest,
@@ -622,7 +624,7 @@ impl Measure<'_> {
                 part: name.into(),
                 from_to,
                 length: from_to[1] - from_to[0],
-                colors: [None; 2],
+                colors: None,
             })
         });
         Ok(LineReport {
@@ -648,11 +650,16 @@ impl Measure<'_> {
                         let (mesh, surface) = surface.as_ref().filter(|_| inside)?;
                         color_at(mesh, surface, from, along, at)
                     };
+                    let colors = ends.map(color);
+                    let usual = surface.as_ref().map(|(_, surface)| surface.color);
+                    let is_told = colors
+                        .iter()
+                        .any(|color| color.is_some() && *color != usual);
                     solid.push(LineSolid {
                         part: body.name.clone(),
                         from_to: [enter, leave],
                         length: leave - enter,
-                        colors: ends.map(color),
+                        colors: is_told.then_some(colors),
                     });
                 }
             }

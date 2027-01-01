@@ -257,7 +257,7 @@ pub fn definitions() -> Value {
                     that far apart along it, the worst `spots`, and the `edges`, where it jumps. Cuts \
                     have edges too; \"shape\" instead of \"part\" asks about one of the recipe's `shapes`, uncut"),
                 "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z]}: each part met, with the \
-                    distances from the start where it is entered and left, and the `colors` there. With \"shape\": name, only one of the recipe's `shapes`"),
+                    distances from the start where it is entered and left, and the `colors` there unless both are that of the part. With \"shape\": name, only one of the recipe's `shapes`"),
                 "paths": objects("{\"part\": name, \"point\": [x, y, z] with every joint at 0, \
                     \"times\": [seconds]}, the latter optional: where the point is during `animation`, \
                     and how the part has `turned`, as axis times degrees"),
@@ -493,11 +493,27 @@ fn build(project: &mut Project, recipe: &Recipe, camera: &Camera) -> ToolResult 
              and find collisions with check_motion."
         )));
     }
+    content.extend(nested(recipe).map(text));
     match camera.shoot(project) {
         Ok(images) => content.extend(images),
         Err(message) => content.push(text(format!("Built, but not rendered: {message}"))),
     }
     Ok(content)
+}
+
+/// What to know about parts that will be inside others in exported files.
+fn nested(recipe: &Recipe) -> Option<String> {
+    let inside = recipe.parts.iter().filter(|part| {
+        part.get("parent").is_some() && part.get("joint").is_none() && part.get("shape").is_some()
+    });
+    let names: Vec<_> = inside.filter_map(|part| part["name"].as_str()).collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "In exported files, the node of the `parent` will contain `{}`, as no `joint` is \
+             between them. To have them side by side, leave out `parent`.",
+            names.join("`, `")
+        )
+    })
 }
 
 fn summary(report: &ModelBuildReport) -> Result<String, String> {
@@ -509,7 +525,16 @@ fn summary(report: &ModelBuildReport) -> Result<String, String> {
             continue;
         };
         part.remove("entity_id");
-        part.retain(|name, value| name != "bad_edges" || value != 0);
+        let number = |name: &str| part.get(name).and_then(Value::as_f64).unwrap_or(0.0);
+        let fine = number("max_deviation") < number("cell_size") * 0.25;
+        part.retain(|name, value| match name.as_str() {
+            "bad_edges" => value != 0,
+            "watertight" => value != true,
+            "shells" => value != 1,
+            "area" => false,
+            "max_deviation" | "max_deviation_at" | "cell_size" => !fine,
+            _ => true,
+        });
     }
     round(&mut value);
     Ok(value.to_string())
@@ -1030,10 +1055,11 @@ fn measure(args: MeasureArgs) -> ToolResult {
         lines
             .map(|line| {
                 let [from, to] = [line.from, line.to].map(DVec3::from);
-                answer(match &line.shape {
+                let found = match &line.shape {
                     Some(shape) => measure.shape_line(shape, from, to),
                     None => measure.line(from, to),
-                })
+                };
+                answer(found.map(|line| line.solid))
             })
             .collect(),
     );

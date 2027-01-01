@@ -104,8 +104,9 @@ color. Whatever surface of the part lies in or on such a shape takes its color.
 
 ## Reading the result
 
-- `shells`: connected surfaces; more than expected means floating pieces or sealed cavities.
-  `max_deviation`: distance between mesh and exact shape.
+- Every part is one closed (watertight) surface, close to its exact shape, unless the result says
+  otherwise: `shells` counts several surfaces, such as floating pieces or sealed cavities,
+  `watertight` is `false`, or `max_deviation` tells how far the mesh is off.
 - `colors`: what each `paint` and colored cut covers on the finished surface, so do not probe it again.
   Areas of the same size are together, with the size of `each`, or length and width as `flat` if they do
   not lie along the axes. `pattern` places them in even steps: number 0 at `first`, its center or for
@@ -147,7 +148,8 @@ For anything that moves; the other topics on moving parts build on it.
   repeated, each goes with the copy of the same number. A track for `wheel` moves all copies, with `i`
   in its values, one for `wheel_0` only that.
 - `keys` are `[seconds, value]`. `ease`: `smooth` (default, never passes beyond the keys), `linear`
-  (constant speed, for spinning), `step` (jumps). To loop, end in the starting pose or on whole turns.
+  (constant speed, for spinning), `sine` (half a cosine wave from key to key, at rest at each: a press
+  and release that follows sin² is `[[0, 0], [0.5, 2], [1, 0]]`), `step` (jumps). To loop, end in the starting pose or on whole turns.
 - `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
   as `center + swing * sin(...)`, with whole `cycles` per clip.
 - Do not compute keys that follow from others: `reach` moves a point and works out the joints,

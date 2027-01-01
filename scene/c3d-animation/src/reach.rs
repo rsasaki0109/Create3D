@@ -156,7 +156,7 @@ impl Reach {
             (Some(keys), None) => {
                 let interpolation = self.ease.unwrap_or_default();
                 if interpolation == Interpolation::Step {
-                    return Err("`ease` must be `smooth` or `linear` for `reach`".into());
+                    return Err("`ease` must be `smooth`, `sine`, or `linear` for `reach`".into());
                 }
                 if keys.is_empty() || keys.len() > MAX_SAMPLES / 4 {
                     return Err(format!("expected 1 to {} keys", MAX_SAMPLES / 4));
