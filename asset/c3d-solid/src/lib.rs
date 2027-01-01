@@ -14,6 +14,7 @@ mod bends;
 mod blend;
 mod coil;
 mod decimate;
+mod ease;
 mod expr;
 mod field;
 mod flat;
@@ -135,6 +136,9 @@ pub struct PartReport {
     /// All lines of text, whether put on, cut in, or painted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub texts: Vec<TextReport>,
+    /// What was done that was not written, such as points that had to move.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Problems worth fixing, such as features too small for the resolution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -234,6 +238,7 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         match built {
             Ok((mesh, mut report)) => {
                 report.texts = stamp::texts(part, shape, plan.as_ref());
+                report.notes = shape.notes();
                 return Ok((mesh, report));
             }
             Err(number) => left.insert(number),
@@ -386,6 +391,7 @@ fn mesh_solid(
         max_detail_loss,
         colors,
         texts: Vec::new(),
+        notes: Vec::new(),
         warnings,
     };
     Ok(Ok((mesh, report)))

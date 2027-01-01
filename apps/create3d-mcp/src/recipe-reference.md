@@ -69,6 +69,9 @@ origin is then that place and +Y points away from the surface, or back along the
   `[x, y, "curve"]` one that a smooth curve passes through, from the last corner to the next. One per 45
   degrees of turn is enough; many make it wavy. With all points `"curve"`, the outline is a smooth
   loop. A `revolve` point `[0, y, "curve"]` closes a dome or bowl smoothly at the axis.
+  `"bend": 0.002` next to `points`, for `extrude`, `revolve`, `inflate`: no curve bends with a radius
+  below that; it passes as close to the points as it can, and `notes` tell how far off. Use it instead of
+  trying points. To turn at most A degrees over a length L, take about `1.05 * L * 57.3 / A`.
 - **Tubes** are smooth curves through all points, for example 5 for a handle, with bends wider than the
   radius. `"curved": false` makes straight pieces with round corners. Ends are cut flat, or round with
   `"ends": "round"`. `wall` makes a pipe, open at both ends.
@@ -151,7 +154,8 @@ Bodies such as mice, bottles, handles, hulls, and ducts.
   outline with a hollow, as of a horse's head, has a crease: `inflate` such outlines instead.
 - For a flat side along Z, such as the bottom of a mouse, let the sections go about as far below the
   widest place as above it, and `intersect` with a box: outlines that are low there have sharp sides.
-- `measure` tells the `smoothness`, also of a shape from `shapes` before it is cut.
+- `measure` tells the `smoothness`, also of a shape from `shapes` before it is cut, or of a part `except`
+  around the cuts.
 
 ## Topic `motion`: joints and animation
 

@@ -18,7 +18,7 @@ use c3d_scene_schema::{
     MaterialBinding, MeshRef, Name, RobotJoint, RobotJointLimits, RobotJointType, Transform,
 };
 use c3d_solid::{
-    rebuild_recipe, BuiltPart, BuiltSolid, Joint, JointKind, Part, PartReport, Recipe,
+    rebuild_recipe, BuiltPart, BuiltSolid, Joint, JointKind, Part, PartReport, Recipe, Shape,
     TextureSource,
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -533,6 +533,23 @@ impl Project {
     /// Load the recipe a model was built from.
     pub fn model_recipe(&self, name: &str) -> ProjectResult<Recipe> {
         Ok(self.model_document(name)?.recipe)
+    }
+
+    /// The exact shape of a part that a recipe describes, and the point that is the origin of its
+    /// entity. None for others.
+    pub(crate) fn model_shape(&self, entity: EntityId) -> ProjectResult<Option<(Shape, DVec3)>> {
+        for model in self.model_names()? {
+            let document = self.model_document(&model)?;
+            let Some((name, _)) = document.parts.iter().find(|(_, id)| **id == entity) else {
+                continue;
+            };
+            let parts = (document.recipe)
+                .parts(&self.solid_source())
+                .map_err(|err| ProjectError::Recipe(err.to_string()))?;
+            let part = parts.into_iter().find(|part| part.name == *name);
+            return Ok(part.and_then(|part| Some((part.shape?, part.pivot))));
+        }
+        Ok(None)
     }
 
     /// The entity that groups the parts of a model.

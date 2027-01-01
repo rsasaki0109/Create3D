@@ -13,7 +13,7 @@ use c3d_core::math::{DVec2, Length};
 use serde::Deserialize;
 
 use crate::field::Curves;
-use crate::outline::{trace, turning, OutlinePoint};
+use crate::outline::{trace_eased, turning, OutlinePoint};
 use crate::polygon::Polygon;
 use crate::{MeshField, Vec3};
 
@@ -47,16 +47,22 @@ pub(crate) struct Inflate {
 }
 
 impl Inflate {
-    pub(crate) fn new(points: &[OutlinePoint], thickness: &Thickness) -> Result<Self, String> {
-        let outline = trace(points, false)?;
+    /// Tells as well which points moved how far to keep to `bend`, see `trace_eased`.
+    pub(crate) fn new(
+        points: &[OutlinePoint],
+        thickness: &Thickness,
+        bend: Option<f64>,
+    ) -> Result<(Self, Vec<(usize, f64)>), String> {
+        let (outline, moved) = trace_eased(points, false, bend)?;
         let heights = Heights::new(&outline, thickness)?;
         let (surface, top) = heights.surface()?;
         let (low, high) = heights.bounds;
-        Ok(Self {
+        let body = Self {
             surface: Arc::new(surface),
             flip: Vec3::ONE,
             bounds: (low.extend(-top), high.extend(top)),
-        })
+        };
+        Ok((body, moved))
     }
 
     pub(crate) fn distance(&self, p: Vec3) -> f64 {
@@ -508,7 +514,7 @@ mod tests {
     fn inflate(points: &str, thickness: &str) -> Result<Inflate, String> {
         let points: Vec<OutlinePoint> = serde_json::from_str(points).expect("points");
         let thickness: Thickness = serde_json::from_str(thickness).expect("thickness");
-        Inflate::new(&points, &thickness)
+        Inflate::new(&points, &thickness, None).map(|(body, _)| body)
     }
 
     /// Height of the surface over a place.

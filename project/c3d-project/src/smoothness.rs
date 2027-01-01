@@ -54,8 +54,33 @@ pub struct EdgeReport {
     pub at: [f64; 3],
 }
 
-/// Lowest and highest corner of the box that counts.
-pub(crate) type Limits = (DVec3, DVec3);
+/// What counts.
+pub(crate) struct Limits<'a> {
+    /// Lowest and highest corner of a box.
+    pub around: (DVec3, DVec3),
+    /// Boxes that do not count.
+    pub except: Vec<(DVec3, DVec3)>,
+    /// How far places are from shapes that do not count.
+    pub away: Option<&'a (dyn Fn(DVec3) -> f64 + Sync)>,
+    /// Places closer to those than this do not count either.
+    pub margin: f64,
+}
+
+fn is_in(p: DVec3, (low, high): (DVec3, DVec3)) -> bool {
+    p.cmpge(low).all() && p.cmple(high).all()
+}
+
+impl Limits<'_> {
+    fn has(&self, p: DVec3) -> bool {
+        is_in(p, self.around) && !self.except.iter().any(|around| is_in(p, *around))
+    }
+
+    /// Distance from the shapes that do not count, or what is left of it beyond the margin.
+    fn left(&self, p: DVec3) -> f64 {
+        self.away
+            .map_or(f64::INFINITY, |away| away(p) - self.margin)
+    }
+}
 
 struct Surface {
     corners: Vec<[DVec3; 3]>,
@@ -63,6 +88,8 @@ struct Surface {
     faces: Vec<DVec3>,
     /// The triangle on the other side of each side, and which of its sides that is.
     next: Vec<[Option<(usize, usize)>; 3]>,
+    /// Triangles that may reach something that does not count.
+    close: Vec<bool>,
 }
 
 fn degrees(a: DVec3, b: DVec3) -> f64 {
@@ -111,7 +138,28 @@ impl Surface {
             normals,
             faces,
             next,
+            close: Vec::new(),
         }
+    }
+
+    fn mark(&mut self, limits: &Limits<'_>) {
+        if limits.away.is_none() {
+            self.close = vec![false; self.corners.len()];
+            return;
+        }
+        let chunks: Vec<_> = self.corners.chunks(256).collect();
+        let close = |t: &[DVec3; 3]| {
+            let middle = (t[0] + t[1] + t[2]) / 3.0;
+            let size = t.iter().map(|p| p.distance(middle)).fold(0.0, f64::max);
+            limits.left(middle) < size
+        };
+        let found = parallel_map(&chunks, |chunk| chunk.iter().map(close).collect::<Vec<_>>());
+        self.close = found.concat();
+    }
+
+    /// Whether a point of a triangle counts.
+    fn counts(&self, triangle: usize, p: DVec3, limits: &Limits<'_>) -> bool {
+        limits.has(p) && (!self.close[triangle] || limits.left(p) >= 0.0)
     }
 
     /// Direction of the surface at a point of a triangle.
@@ -127,7 +175,14 @@ impl Surface {
     }
 
     /// Largest change of direction on the way straight ahead, up to an edge.
-    fn along(&self, start: usize, from: DVec3, way: DVec3, length: f64, limits: Limits) -> f64 {
+    fn along(
+        &self,
+        start: usize,
+        from: DVec3,
+        way: DVec3,
+        length: f64,
+        limits: &Limits<'_>,
+    ) -> f64 {
         let first = self.normal(start, from);
         let (mut triangle, mut p, mut way, mut left) = (start, from, way, length);
         let (mut most, mut entered) = (0.0f64, None);
@@ -146,7 +201,7 @@ impl Surface {
                     }
                 }
             }
-            let inside = |p: DVec3| p.cmpge(limits.0).all() && p.cmple(limits.1).all();
+            let inside = |p: DVec3| self.counts(triangle, p, limits);
             let Some((k, far)) = exit.filter(|(_, far)| *far < left) else {
                 let end = p + way * left;
                 if inside(end) {
@@ -179,15 +234,15 @@ impl Surface {
     }
 
     /// Places all over the surface, in even steps and on each triangle.
-    fn starts(&self, apart: f64, limits: Limits) -> Vec<(usize, DVec3)> {
+    fn starts(&self, apart: f64, limits: &Limits<'_>) -> Vec<(usize, DVec3)> {
         let areas: Vec<f64> = (self.corners.iter())
             .map(|[a, b, c]| (*b - *a).cross(*c - *a).length() * 0.5)
             .collect();
         let step = apart / 3.0;
-        let inside = |p: DVec3| p.cmpge(limits.0).all() && p.cmple(limits.1).all();
+        let (least, most) = limits.around;
         let reaches = |t: &[DVec3; 3]| {
             let (low, high) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
-            low.cmple(limits.1).all() && high.cmpge(limits.0).all()
+            low.cmple(most).all() && high.cmpge(least).all()
         };
         let wanted: f64 = (self.corners.iter().zip(&areas))
             .filter(|(t, _)| reaches(t))
@@ -215,11 +270,16 @@ impl Surface {
                 ));
             }
         }
-        starts.retain(|(_, p)| inside(*p));
-        starts
+        let chunks: Vec<_> = starts.chunks(256).collect();
+        let counting = parallel_map(&chunks, |chunk| {
+            let chunk = chunk.iter().copied();
+            let inside = chunk.filter(|(triangle, p)| self.counts(*triangle, *p, limits));
+            inside.collect::<Vec<_>>()
+        });
+        counting.concat()
     }
 
-    fn edges(&self, limits: Limits) -> Option<EdgeReport> {
+    fn edges(&self, limits: &Limits<'_>) -> Option<EdgeReport> {
         let (mut length, mut sharpest) = (0.0, (EDGE, DVec3::ZERO));
         for (i, next) in self.next.iter().enumerate() {
             for (k, other) in next.iter().enumerate() {
@@ -228,7 +288,7 @@ impl Surface {
                 };
                 let (a, b) = (self.corners[i][k], self.corners[i][(k + 1) % 3]);
                 let middle = (a + b) * 0.5;
-                if middle.cmplt(limits.0).any() || middle.cmpgt(limits.1).any() {
+                if !self.counts(i, middle, limits) {
                     continue;
                 }
                 let (one, two) = (&self.normals[i], &self.normals[other]);
@@ -257,9 +317,10 @@ pub(crate) fn smoothness(
     mesh: &MeshAssetData,
     world: DMat4,
     apart: f64,
-    limits: Limits,
+    limits: &Limits<'_>,
 ) -> Option<SmoothnessReport> {
-    let surface = Surface::new(mesh, world);
+    let mut surface = Surface::new(mesh, world);
+    surface.mark(limits);
     let starts = surface.starts(apart, limits);
     let chunks: Vec<_> = starts.chunks(256).collect();
     let turn = |(triangle, p): &(usize, DVec3)| {

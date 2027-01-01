@@ -44,8 +44,8 @@ pub use interference::{
 };
 pub use manifest::ProjectManifest;
 pub use measure::{
-    BoxReport, CapacityReport, FacingReport, GapReport, LineReport, LineSolid, Measure, PathReport,
-    Pool, ThicknessReport,
+    BoxReport, CapacityReport, Except, FacingReport, GapReport, LineReport, LineSolid, Measure,
+    PathReport, Pool, Smoothness, ThicknessReport,
 };
 pub use model::{ModelBuildReport, ModelPartReport};
 pub use picture::look_alike;

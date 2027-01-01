@@ -11,7 +11,7 @@ use crate::gear::{Gear, Placed, Teeth};
 use crate::inflate::{Inflate, Thickness};
 use crate::letters::{Align, Letters};
 use crate::loft::{Loft, Section};
-use crate::outline::{trace, OutlinePoint};
+use crate::outline::{trace_eased, OutlinePoint};
 use crate::paint::{Area, Look, Paint};
 use crate::polygon::Polygon;
 use crate::seam::{Face, Seam};
@@ -96,6 +96,10 @@ pub struct Shape {
     pub(crate) scale: f64,
     pub(crate) op: Op,
     paint: Option<Arc<Paint>>,
+    /// What it is called in the `shapes` of the recipe.
+    name: Option<Arc<str>>,
+    /// What the author should know about how it was made.
+    note: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -419,9 +423,11 @@ enum RawOp {
     Extrude {
         points: Vec<OutlinePoint>,
         height: f64,
+        bend: Option<f64>,
     },
     Revolve {
         points: Vec<OutlinePoint>,
+        bend: Option<f64>,
     },
     Text {
         text: String,
@@ -437,6 +443,7 @@ enum RawOp {
     Inflate {
         points: Vec<OutlinePoint>,
         thickness: Thickness,
+        bend: Option<f64>,
     },
     Loft {
         sections: Vec<Section>,
@@ -998,6 +1005,54 @@ impl Shape {
         found
     }
 
+    /// What the author should know about the shapes in this one.
+    pub(crate) fn notes(&self) -> Vec<String> {
+        let mut found: Vec<String> = self.note.iter().map(|note| note.to_string()).collect();
+        for child in self.parts() {
+            for note in child.notes() {
+                if !found.contains(&note) {
+                    found.push(note);
+                }
+            }
+        }
+        found
+    }
+
+    /// Everywhere that one of the `shapes` of the recipe is used in this one, as a shape.
+    pub fn used(&self, name: &str) -> Option<Self> {
+        let mut children = Vec::new();
+        self.find_used(Place::HERE, name, &mut children);
+        let smooth = Blend::default();
+        (!children.is_empty()).then(|| Self::placed(Op::Union { children, smooth }))
+    }
+
+    fn find_used(&self, around: Place, name: &str, found: &mut Vec<Self>) {
+        if self.name.as_deref() == Some(name) {
+            let shape = Self::placed(Op::Union {
+                children: vec![self.clone()],
+                smooth: Blend::default(),
+            });
+            found.push(Self {
+                at: around.at,
+                scale: around.scale,
+                ..shape.with_rotation(around.rotation)
+            });
+            return;
+        }
+        for child in self.parts() {
+            child.find_used(around.of(self), name, found);
+        }
+    }
+
+    /// Names of the `shapes` of the recipe that are used in this one.
+    pub fn names(&self) -> Vec<String> {
+        let mut found: Vec<String> = self.name.iter().map(|name| name.to_string()).collect();
+        found.extend(self.parts().into_iter().flat_map(Self::names));
+        found.sort();
+        found.dedup();
+        found
+    }
+
     /// The same gears as `gears`, to change.
     pub(crate) fn gears_mut(&mut self) -> Vec<&mut Gear> {
         let gear = |op| match op {
@@ -1038,6 +1093,8 @@ impl Shape {
             scale: 1.0,
             op,
             paint: None,
+            name: None,
+            note: None,
         }
     }
 
@@ -1126,6 +1183,8 @@ impl Shape {
             at: flip(self.at),
             scale: self.scale,
             paint: self.paint.clone(),
+            name: self.name.clone(),
+            note: self.note.clone(),
             ..Self::placed(op).with_rotation(rotation)
         }
     }
@@ -1533,6 +1592,7 @@ fn parse(
             .collect()
     };
 
+    let mut note = None;
     let op = match raw {
         RawOp::Box { size, round } => {
             positive(&[
@@ -1645,19 +1705,25 @@ fn parse(
             }
             Op::Tube(Tube::new(&points, &radii, curved, wall, ends == Ends::Flat))
         }
-        RawOp::Extrude { points, height } => {
+        RawOp::Extrude {
+            points,
+            height,
+            bend,
+        } => {
             positive(&[("height", height)])?;
             spend(context, points.len(), path)?;
+            let (outline, moved) = trace_eased(&points, false, bend).map_err(fail)?;
+            note = eased(&moved, bend, "extrude");
             Op::Extrude {
-                outline: trace(&points, false).map_err(fail)?,
+                outline,
                 half: height * 0.5,
             }
         }
-        RawOp::Revolve { points } => {
+        RawOp::Revolve { points, bend } => {
             spend(context, points.len(), path)?;
-            Op::Revolve {
-                outline: trace(&points, true).map_err(fail)?,
-            }
+            let (outline, moved) = trace_eased(&points, true, bend).map_err(fail)?;
+            note = eased(&moved, bend, "revolve");
+            Op::Revolve { outline }
         }
         RawOp::Text {
             text,
@@ -1674,9 +1740,15 @@ fn parse(
                 half: height * 0.5,
             }
         }
-        RawOp::Inflate { points, thickness } => {
+        RawOp::Inflate {
+            points,
+            thickness,
+            bend,
+        } => {
             spend(context, points.len(), path)?;
-            Op::Inflate(Inflate::new(&points, &thickness).map_err(fail)?)
+            let (body, moved) = Inflate::new(&points, &thickness, bend).map_err(fail)?;
+            note = eased(&moved, bend, "inflate");
+            Op::Inflate(body)
         }
         RawOp::Loft { sections } => {
             let points = sections.iter().map(|s| s.points.len()).sum();
@@ -1814,6 +1886,7 @@ fn parse(
         at,
         scale,
         paint,
+        note,
         ..Shape::placed(op).with_rotation(rotation)
     })
 }
@@ -1851,7 +1924,8 @@ fn parse_by_name(
     context.named.around.push(name.into());
     let shape = parse(shape, &format!("shapes.{name}"), depth + 1, context);
     context.named.around.pop();
-    let shape = shape?;
+    let mut shape = shape?;
+    shape.name = Some(name.into());
     let ready = Ready {
         shape: shape.clone(),
         cost: budget - context.budget,
@@ -1860,6 +1934,17 @@ fn parse_by_name(
     context.named.ready.insert(name.into(), ready);
     context.deepest = context.deepest.max(deepest);
     Ok(shape)
+}
+
+/// What was done to keep to a `bend`, in words.
+fn eased(moved: &[(usize, f64)], bend: Option<f64>, op: &str) -> Option<Arc<str>> {
+    let least = bend? * 0.01;
+    let moved: Vec<String> = (moved.iter())
+        .filter(|(_, by)| *by >= least)
+        .map(|(point, by)| format!("{point} by {by:.6}"))
+        .collect();
+    let all = moved.join(", ");
+    (!moved.is_empty()).then(|| format!("`bend` leads the `{op}` past `points` {all} m").into())
 }
 
 /// Take the look of a shape out of its description.
