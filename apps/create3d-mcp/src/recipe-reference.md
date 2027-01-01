@@ -41,6 +41,7 @@ own origin), and `at: [x,y,z]`, applied in this order.
 | `tube` | `points: [[x,y,z],...]` on its center line, `radius` or a list with one per point, `wall`, `ends`, `curved` |
 | `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
 | `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
+| `text` | `text`, `size` (height of capitals), `height` along Z, centered; `bold`, `align`, `spacing`: see below |
 | `loft` | a smooth surface through cross-sections, for bodies such as mice, bottles, hulls: see topic `lofts` |
 | `gear`, `rack` | see topic `gears`; do not draw teeth yourself |
 | `thread`, `coil` | screw threads, springs, augers, see topic `threads` |
@@ -62,6 +63,11 @@ own origin), and `at: [x,y,z]`, applied in this order.
 - **Tubes** are smooth curves through all points, for example 5 for a handle, with bends wider than the
   radius. `"curved": false` makes straight pieces with round corners. Ends are cut flat, or round with
   `"ends": "round"`. `wall` makes a pipe, open at both ends.
+- **Text** stands on y = 0, reads from +Z, and is centered on x = 0, or has its `"left"` or `"right"`
+  end there by `align`. Put half of its `height` into a face to raise it, subtract it to engrave, or use
+  it in `paint`. On flat faces it is exact at any `resolution`, even if tiny; do not draw letters
+  yourself. Letters take about 0.65 `size` each, `bold` capitals 0.85; `spacing` adds to that, `\n`
+  starts a line. Strokes are 0.13 `size` wide, or 0.2 if `bold`. Latin, Greek, and Cyrillic only.
 
 ## Surfaces
 

@@ -281,3 +281,6 @@ Licensed under either of:
 - MIT license (`LICENSE-MIT`)
 
 at your option.
+
+The letters of the `text` shape come from the [Inter](https://github.com/rsms/inter) typeface, under
+the SIL Open Font License (`asset/c3d-solid/fonts/OFL.txt`).

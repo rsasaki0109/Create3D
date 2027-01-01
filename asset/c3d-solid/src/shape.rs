@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use c3d_core::math::{DQuat, DVec2, Length};
@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::blend::{smooth_min, Blend};
 use crate::coil::{Coil, RawCoil};
 use crate::gear::{Gear, Placed, Teeth};
+use crate::letters::{Align, Letters};
 use crate::loft::{Loft, Section};
 use crate::outline::{trace, OutlinePoint};
 use crate::paint::{Area, Look, Paint};
@@ -116,6 +117,10 @@ pub(crate) enum Op {
     Revolve {
         outline: Polygon,
     },
+    Text {
+        letters: Letters,
+        half: f64,
+    },
     Loft(Loft),
     Gear(Gear),
     Thread(Thread),
@@ -145,6 +150,122 @@ pub(crate) enum Op {
         field: Arc<MeshField>,
         flip: Vec3,
     },
+}
+
+/// From the space of a shape out to that of the part.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Place {
+    at: Vec3,
+    rotation: DQuat,
+    pub scale: f64,
+}
+
+impl Place {
+    const HERE: Self = Self {
+        at: Vec3::ZERO,
+        rotation: DQuat::IDENTITY,
+        scale: 1.0,
+    };
+
+    fn of(self, shape: &Shape) -> Self {
+        Self {
+            at: self.out(shape.at),
+            rotation: self.rotation * shape.rotation,
+            scale: self.scale * shape.scale,
+        }
+    }
+
+    pub(crate) fn out(&self, p: Vec3) -> Vec3 {
+        self.turn(p * self.scale) + self.at
+    }
+
+    pub(crate) fn enter(&self, p: Vec3) -> Vec3 {
+        self.rotation.conjugate() * (p - self.at) / self.scale
+    }
+
+    pub(crate) fn turn(&self, direction: Vec3) -> Vec3 {
+        self.rotation * direction
+    }
+}
+
+/// What a text does to the solid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Use {
+    Raise,
+    Cut,
+    Paint,
+}
+
+/// A text within a part.
+#[derive(Debug, Clone)]
+pub(crate) struct Text {
+    pub letters: Letters,
+    /// It reaches from `-half` to `half`.
+    pub half: f64,
+    pub place: Place,
+    pub purpose: Use,
+    pub paint: Option<Paint>,
+}
+
+/// Takes texts out of a shape, see [`Shape::without_texts`].
+struct Taker<'a> {
+    left: &'a HashSet<usize>,
+    count: &'a mut usize,
+    texts: &'a mut Vec<(usize, Text)>,
+}
+
+impl Taker<'_> {
+    fn take(&mut self, shape: &Shape, around: Place, paint: Option<&Paint>) -> Shape {
+        let place = around.of(shape);
+        let paint = shape.paint.as_deref().or(paint);
+        let op = match &shape.op {
+            Op::Union { children, smooth } if smooth.width == 0.0 => {
+                if children.iter().all(Shape::is_text) {
+                    return shape.clone();
+                }
+                let rest = children.iter().filter_map(|child| {
+                    if child.is_text() {
+                        return (!self.takes(child, place, Use::Raise, paint))
+                            .then(|| child.clone());
+                    }
+                    Some(self.take(child, place, paint))
+                });
+                Op::Union {
+                    children: rest.collect(),
+                    smooth: smooth.clone(),
+                }
+            }
+            Op::Difference { children, smooth } if smooth.width == 0.0 => {
+                let mut rest = vec![self.take(&children[0], place, paint)];
+                let cut = children[1..].iter();
+                let cut = cut.filter(|c| !(c.is_text() && self.takes(c, place, Use::Cut, None)));
+                rest.extend(cut.cloned());
+                Op::Difference {
+                    children: rest,
+                    smooth: smooth.clone(),
+                }
+            }
+            _ => return shape.clone(),
+        };
+        Shape {
+            op,
+            ..shape.clone()
+        }
+    }
+
+    /// Take a shape that is only text, unless it has to stay.
+    fn takes(&mut self, text: &Shape, around: Place, purpose: Use, paint: Option<&Paint>) -> bool {
+        let number = *self.count;
+        *self.count += 1;
+        if self.left.contains(&number) {
+            return false;
+        }
+        let mut found = Vec::new();
+        text.find_texts(around, purpose, paint, &mut found);
+        self.texts
+            .extend(found.into_iter().map(|text| (number, text)));
+        true
+    }
 }
 
 /// Sees an operation, what leads out of its space, and how much that enlarges it.
@@ -204,6 +325,17 @@ enum RawOp {
     },
     Revolve {
         points: Vec<OutlinePoint>,
+    },
+    Text {
+        text: String,
+        size: f64,
+        height: f64,
+        #[serde(default)]
+        bold: bool,
+        #[serde(default)]
+        align: Align,
+        #[serde(default)]
+        spacing: f64,
     },
     Loft {
         sections: Vec<Section>,
@@ -389,6 +521,7 @@ impl Shape {
             Op::Torus { tube, .. } => tube * 2.0,
             Op::Capsule { radius, .. } => radius * 2.0,
             Op::Extrude { half, .. } => half * 2.0,
+            Op::Text { letters, half } => letters.stroke().min(half * 2.0),
             Op::Tube(tube) => tube.smallest_feature(),
             Op::Gear(gear) => gear.smallest_feature(),
             Op::Thread(thread) => thread.smallest_feature(),
@@ -591,6 +724,67 @@ impl Shape {
         }
     }
 
+    /// The shape without the text that is put on or cut in as it is, which goes to `texts`.
+    /// Those with the numbers in `left` stay. All are counted in `count`.
+    pub(crate) fn without_texts(
+        &self,
+        left: &HashSet<usize>,
+        count: &mut usize,
+        texts: &mut Vec<(usize, Text)>,
+    ) -> Self {
+        let mut taker = Taker { left, count, texts };
+        taker.take(self, Place::HERE, None)
+    }
+
+    /// The texts of a shape that only colors, if it has nothing else in it.
+    pub(crate) fn painted_texts(&self) -> Option<Vec<Text>> {
+        let mut texts = Vec::new();
+        // Only the color around all of it counts.
+        let paint = self.paint.as_deref()?;
+        if !self.is_text() {
+            return None;
+        }
+        self.find_texts(Place::HERE, Use::Paint, Some(paint), &mut texts);
+        for text in &mut texts {
+            text.paint = Some(paint.clone());
+        }
+        Some(texts)
+    }
+
+    /// Whether this is text and nothing else.
+    fn is_text(&self) -> bool {
+        match &self.op {
+            Op::Text { .. } => true,
+            Op::Union { children, smooth } => {
+                smooth.width == 0.0 && children.iter().all(Self::is_text)
+            }
+            _ => false,
+        }
+    }
+
+    fn find_texts(
+        &self,
+        around: Place,
+        purpose: Use,
+        paint: Option<&Paint>,
+        texts: &mut Vec<Text>,
+    ) {
+        let place = around.of(self);
+        let paint = self.paint.as_deref().or(paint);
+        if let Op::Text { letters, half } = &self.op {
+            texts.push(Text {
+                letters: letters.clone(),
+                half: *half,
+                place,
+                purpose,
+                paint: paint.cloned(),
+            });
+        }
+        for child in self.parts() {
+            child.find_texts(place, purpose, paint, texts);
+        }
+    }
+
     /// A shape that only colors what is in or on it.
     pub(crate) fn as_paint(&self) -> Option<Area> {
         Some(Area {
@@ -700,6 +894,13 @@ impl Shape {
             Op::Revolve { outline } => Op::Revolve {
                 outline: outline.map(|p| DVec2::new(p.x, flip(Vec3::new(0.0, p.y, 0.0)).y)),
             },
+            Op::Text { letters, half } => Op::Text {
+                letters: letters.map(|p| {
+                    let f = flip(Vec3::new(p.x, p.y, 0.0));
+                    DVec2::new(f.x, f.y)
+                }),
+                half: *half,
+            },
             Op::Gear(gear) => {
                 if gear.is_rack() && matches!(axis, Axis::Z) {
                     rotation *= DQuat::from_rotation_y(std::f64::consts::PI);
@@ -782,6 +983,10 @@ impl Op {
                 );
                 q.max(DVec2::ZERO).size() + q.max_element().min(0.0)
             }
+            Op::Text { letters, half } => {
+                let q = DVec2::new(letters.distance(DVec2::new(p.x, p.y)), p.z.abs() - half);
+                q.max(DVec2::ZERO).size() + q.max_element().min(0.0)
+            }
             Op::Revolve { outline } => {
                 let q = DVec2::new(DVec2::new(p.x, p.z).size(), p.y);
                 outline.distance(q, true)
@@ -839,6 +1044,7 @@ impl Op {
             Op::Coil(_) => "coil",
             Op::Extrude { .. } => "extrude",
             Op::Revolve { .. } => "revolve",
+            Op::Text { .. } => "text",
             Op::Mesh { .. } => "mesh",
             Op::Shell { .. } => "shell",
             _ => "shape",
@@ -871,6 +1077,10 @@ impl Op {
             Op::Coil(coil) => coil.bounds(),
             Op::Extrude { outline, half } => {
                 let (lo, hi) = polygon(outline);
+                (lo.extend(-half), hi.extend(*half))
+            }
+            Op::Text { letters, half } => {
+                let (lo, hi) = letters.bounds();
                 (lo.extend(-half), hi.extend(*half))
             }
             Op::Revolve { outline } => {
@@ -1243,6 +1453,21 @@ fn parse(
             spend(context, points.len(), path)?;
             Op::Revolve {
                 outline: trace(&points, true).map_err(fail)?,
+            }
+        }
+        RawOp::Text {
+            text,
+            size,
+            height,
+            bold,
+            align,
+            spacing,
+        } => {
+            positive(&[("size", size), ("height", height)])?;
+            spend(context, text.chars().count(), path)?;
+            Op::Text {
+                letters: Letters::new(&text, size, bold, align, spacing).map_err(fail)?,
+                half: height * 0.5,
             }
         }
         RawOp::Loft { sections } => {

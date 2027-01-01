@@ -2391,3 +2391,108 @@ fn simpler_flat_faces_stay_closed_around_thin_edges() {
         assert!((after.volume / before.volume - 1.0).abs() < 1e-6);
     }
 }
+
+fn text(text: &str, height: f64, z: f64) -> Value {
+    json!({"op": "text", "text": text, "size": 0.2, "height": height, "at": [0, -0.1, z]})
+}
+
+/// Area of the letters, from a plate that they go through.
+fn letter_area(line: &str) -> f64 {
+    let plate = json!({"op": "box", "size": [4, 1, 0.1]});
+    let cut = build_at(
+        json!({"op": "difference", "children": [plate, text(line, 0.3, 0.0)]}),
+        24,
+    );
+    (0.4 - cut.report.mesh.volume) / 0.1
+}
+
+#[test]
+fn text_on_flat_faces_is_exact_at_any_resolution() {
+    let line = "Ring Bell 8 é";
+    let area = letter_area(line);
+    assert!((0.05..0.15).contains(&area), "{area}");
+    let plate = json!({"op": "box", "size": [4, 1, 0.1]});
+    for resolution in [16, 40] {
+        let raised = build_at(
+            json!({"op": "union", "children": [plate, text(line, 0.1, 0.05)]}),
+            resolution,
+        );
+        close(raised.report.mesh.volume, 0.4 + area * 0.05, 1e-6);
+        let cut = build_at(
+            json!({"op": "difference", "children": [plate, text(line, 0.04, 0.05)]}),
+            resolution,
+        );
+        close(cut.report.mesh.volume, 0.4 - area * 0.02, 1e-6);
+        // The plate itself may be thin for the grid.
+        let mut warnings = (raised.report.warnings.iter()).chain(&cut.report.warnings);
+        assert!(!warnings.any(|w| w.contains("text") || w.contains("separate")));
+    }
+}
+
+#[test]
+fn text_is_turned_and_scaled_with_what_it_is_on() {
+    let area = letter_area("Ab");
+    let turned = build_at(
+        json!({"op": "union", "at": [1, 2, 3], "rotate": [20, 40, 70], "scale": 2, "children": [
+            {"op": "box", "size": [1, 1, 1]},
+            {"op": "text", "text": "Ab", "size": 0.2, "height": 0.1, "rotate": [0, 90, 0],
+             "at": [0.5, 0, 0]}
+        ]}),
+        24,
+    );
+    close(turned.report.mesh.volume, 8.0 * (1.0 + area * 0.05), 1e-5);
+}
+
+#[test]
+fn text_that_something_else_cuts_or_fills_keeps_its_shape() {
+    let plate = json!({"op": "box", "size": [4, 1, 0.1]});
+    // The upper half of the letters is taken off, or the pocket is filled up again.
+    let trimmed = json!({"op": "difference", "children": [
+        {"op": "union", "children": [plate, text("HI", 0.1, 0.05)]},
+        {"op": "box", "size": [5, 2, 0.1], "at": [0, 0, 0.125]}
+    ]});
+    let area = letter_area("HI");
+    let built = build_at(trimmed, 320);
+    close(built.report.mesh.volume - 0.4, area * 0.025, 0.02);
+    let filled = json!({"op": "union", "children": [
+        {"op": "difference", "children": [plate, text("HI", 0.06, 0.05)]},
+        {"op": "box", "size": [3, 0.9, 0.08], "at": [0, 0, 0]}
+    ]});
+    let built = build_at(filled, 320);
+    close(0.4 - built.report.mesh.volume, area * 0.01, 0.05);
+}
+
+#[test]
+fn text_that_does_not_fit_leaves_others_exact() {
+    let area = letter_area("HI");
+    let mut off = text("O", 0.1, 0.05);
+    off["at"] = json!([2.0, -0.1, 0.05]);
+    let alone = json!({"op": "union", "children": [{"op": "box", "size": [4, 1, 0.1]}, off]});
+    let mut both = alone.clone();
+    both["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(text("HI", 0.1, 0.05));
+    let more = build_at(both, 200).report.mesh.volume - build_at(alone, 200).report.mesh.volume;
+    close(more, area * 0.05, 1e-3);
+}
+
+#[test]
+fn text_has_its_own_color() {
+    let red = json!([0.8, 0.1, 0.1]);
+    let mut raised = text("HI", 0.1, 0.05);
+    raised["color"] = red.clone();
+    let mut painted = text("HI", 0.1, 0.05);
+    painted["color"] = red.clone();
+    let plate = json!({"op": "box", "size": [4, 1, 0.1]});
+    let part = json!({"name": "p", "shape": plate, "paint": [painted], "resolution": 24});
+    let recipe = json!({"name": "m", "parts": [part]});
+    let built = solid_of(&Recipe::from_value(recipe).unwrap());
+    let color = &built.report.colors[0];
+    close(color.area, letter_area("HI"), 1e-5);
+    assert_eq!(color.pieces, 2);
+    close(built.report.mesh.volume, 0.4, 1e-6);
+
+    let both = build_at(json!({"op": "union", "children": [plate, raised]}), 24);
+    assert_eq!(both.mesh.areas.len(), 1);
+}

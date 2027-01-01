@@ -19,6 +19,7 @@ done
 rm -rf "$out"
 mkdir -p "$out/page"
 cp apps/create3d-mcp/node/*.js apps/create3d-mcp/node/*.json LICENSE-MIT LICENSE-APACHE "$out/"
+cp asset/c3d-solid/fonts/OFL.txt "$out/Inter.LICENSE.txt"
 cp target/$target/release/create3d_mcp.wasm "$out/create3d-mcp.wasm"
 # The live page is the web page, without what only its public copy needs.
 for file in index.html style.css create3d.wasm app.js ask.js chat.js create3d.js link.js live.js wasi.js worker.js; do
