@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::gear::Contact;
 use crate::paint::Area;
+use crate::shape::Named;
 use crate::{expr, MeshSource, Shape, SolidError, Vec3};
 
 /// Grid cells along the longest axis when a recipe does not say.
@@ -29,6 +30,9 @@ pub struct Recipe {
     /// Named numbers or expressions usable anywhere as `"=name * 2"`.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub parameters: Map<String, Value>,
+    /// Named shapes, for use by name wherever a shape is expected.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub shapes: Map<String, Value>,
     /// Default grid resolution for all parts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<u32>,
@@ -301,6 +305,12 @@ impl Recipe {
             ));
         }
         let parameters = self.parameter_values()?;
+        if let Some(name) = self.shapes.keys().find(|name| !valid_name(name)) {
+            return Err(SolidError::new(
+                "shapes",
+                format!("`{name}` is no name: use up to 64 letters, digits, `-`, and `_`"),
+            ));
+        }
         let mut names = BTreeSet::new();
         let mut parts = Vec::with_capacity(self.parts.len());
         for (index, raw) in self.parts.iter().enumerate() {
@@ -365,9 +375,12 @@ impl Recipe {
                 if !raw.paint.is_empty() {
                     source += &Value::from(raw.paint.clone()).to_string();
                 }
+                let mut named = Named::new(&self.shapes, with_copy(&parameters, copy));
                 let shape = raw
                     .shape
-                    .map(|shape| Shape::parse(shape, &format!("{path}.shape"), meshes))
+                    .map(|shape| {
+                        Shape::parse_named(shape, &format!("{path}.shape"), meshes, &mut named)
+                    })
                     .transpose()
                     .map_err(|err| {
                         SolidError::new(err.path, format!("part `{}`: {}", raw.name, err.message))
@@ -377,13 +390,14 @@ impl Recipe {
                     if shape.is_none() {
                         return Err(SolidError::new(path, "the part has no `shape` to paint"));
                     }
-                    let shape = Shape::parse(value, &path, meshes)?;
+                    let shape = Shape::parse_named(value, &path, meshes, &mut named)?;
                     if shape.as_paint().is_none() {
                         return Err(SolidError::new(path, "needs a `color`"));
                     }
                     Ok(shape)
                 });
                 let paint = paint.collect::<Result<Vec<_>, _>>()?;
+                source += &named.source();
                 let mut part = Part {
                     name: raw.name,
                     surface: Surface {
@@ -899,14 +913,14 @@ fn substitute_copy(
     copy: Option<usize>,
     path: &str,
 ) -> Result<(), SolidError> {
-    match copy {
-        None => expr::substitute(value, parameters, path),
-        Some(i) => {
-            let mut parameters = parameters.clone();
-            parameters.insert("i".into(), i as f64);
-            expr::substitute(value, &parameters, path)
-        }
-    }
+    expr::substitute(value, &with_copy(parameters, copy), path)
+}
+
+/// The parameters, and `i` for the number of the copy.
+fn with_copy(parameters: &BTreeMap<String, f64>, copy: Option<usize>) -> BTreeMap<String, f64> {
+    let mut parameters = parameters.clone();
+    parameters.extend(copy.map(|i| ("i".into(), i as f64)));
+    parameters
 }
 
 /// Replace parent names by names of actual parts and reject loops.

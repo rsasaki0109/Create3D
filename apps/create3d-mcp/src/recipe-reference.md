@@ -17,6 +17,13 @@ Meters and degrees. +Y is up, +Z faces the viewer in the `front` view.
 - `resolution`: grid cells along the part's longest side, 8..320, default 96. Flat faces, sharp edges,
   and points are exact at any; small holes, thin walls, and fine curves need at least 2 cells, roundings 1.
   Small details on a large part are better as a part of their own.
+- `shapes` names shapes, and the name then goes wherever a shape does, in any part. So write what
+  several parts are cut from, such as the body of a housing, only once:
+  `"shapes": { "body": { "op": "loft", ... }, "wall": { "op": "difference", "children": ["body",
+  { "op": "offset", "child": "body", "distance": -0.002 }] } }`, then
+  `"shape": { "op": "intersect", "children": ["wall", { "op": "box", ... }] }`.
+  `{ "op": "shape", "name": "body" }` takes `at`, `rotate`, `scale`, `color`. `measure` takes the
+  names, too, for the `smoothness` of a shape before it is cut and for `lines` through it.
 - `"repeat": 4` builds a part four times, `leg_0` to `leg_3`, with `i` = 0..3 in expressions.
 - Any number may be an expression starting with `=`: parameters, `+ - * / ( )`, `pi`, `sin cos tan
   asin acos atan atan2(y, x)` (degrees), `sqrt abs floor ceil round min max`.
@@ -60,8 +67,7 @@ own origin), and `at: [x,y,z]`, applied in this order.
   passes through every point; few sections make it smoothest. Two sections make straight sides, and
   between two equal ones it stays straight. Ends are flat; a first or last section with the single point
   `[x, y, "curve"]` closes it round like an ellipsoid, without any sections close to the end; `[x, y]`
-  closes it to a tip. Roundest with the point in the middle of the outline next to it. `measure`
-  tells the `smoothness`. For a flat side along Z, such as the bottom of a
+  closes it to a tip. Roundest with the point in the middle of the outline next to it. For a flat side along Z, such as the bottom of a
   mouse, let the sections go below it and `intersect` with a box.
 - **Tubes** are smooth curves through all points, for example 5 for a handle, with bends wider than the
   radius. `"curved": false` makes straight pieces with round corners. Ends are cut flat, or round with
