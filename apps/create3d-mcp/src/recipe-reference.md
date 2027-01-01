@@ -62,13 +62,15 @@ own origin), and `at: [x,y,z]`, applied in this order.
   degrees of turn is enough; many make it wavy. With all points `"curve"`, the outline is a smooth
   loop. A `revolve` point `[0, y, "curve"]` closes a dome or bowl smoothly at the axis.
 - **Lofts** suit bodies such as mice, bottles, handles, hulls, and ducts. Give the outline at each `z` where
-  you know it, in rising order; curves join the points of the same number, so all sections have as many,
-  of the same kinds, starting on the same side. Outlines work as above, radii may differ. The surface
-  passes through every point; few sections make it smoothest. Two sections make straight sides, and
-  between two equal ones it stays straight. Ends are flat; a first or last section with the single point
-  `[x, y, "curve"]` closes it round like an ellipsoid, without any sections close to the end; `[x, y]`
-  closes it to a tip. Roundest with the point in the middle of the outline next to it. For a flat side along Z, such as the bottom of a
-  mouse, let the sections go below it and `intersect` with a box.
+  you know it, in rising order, all with as many points of the same kinds, starting on the same side.
+  Corners are joined to those of the same number; if all points are `"curve"`, they need not be at
+  matching places. Outlines work as above, radii may differ. The surface passes through every point; few
+  sections make it smoothest. Two sections make straight sides, and between two equal ones it stays
+  straight. Ends are flat; `{"z": z, "round": true}` as the first or last section closes it round like an
+  ellipsoid up to there, with the tip where it is smoothest. Put no sections close to it. A single point
+  `[x, y, "curve"]` does the same with a tip you choose, `[x, y]` makes it pointed. For a flat side along
+  Z, such as the bottom of a mouse, let the sections go about as far below the widest place as above it,
+  and `intersect` with a box: outlines that are low there have sharp sides.
 - **Tubes** are smooth curves through all points, for example 5 for a handle, with bends wider than the
   radius. `"curved": false` makes straight pieces with round corners. Ends are cut flat, or round with
   `"ends": "round"`. `wall` makes a pipe, open at both ends.

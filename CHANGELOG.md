@@ -35,7 +35,8 @@ AI agents can model without Blender.
 - **Shapes with names** — `shapes` in a recipe names shapes that any part can use, so that a body which several parts are cut from is written once. `measure` tells the smoothness of such a shape before it is cut, and where a line is inside it, exactly
 - **Presses and pulses** — `"ease": "sine"` moves from key to key along half a cosine wave, so that a press and release that follows a squared sine takes three keys
 - **Shorter measurements** — lines tell colors only where they differ from that of the part, builds tell only what is not as it should be, and say which parts an exported file will put inside others
-- **Round ends of lofts** — a `loft` that ends in a single `"curve"` point closes like an ellipsoid, where it used to be pointed and creased unless there were sections close to the end
+- **Round ends of lofts** — `{"z": z, "round": true}` closes a `loft` like an ellipsoid, with the tip where it is smoothest; a single `"curve"` point does so with a tip of your choice, which used to be pointed and creased. A build tells where such an end is much sharper than the outline next to it
+- **Smoother lofts** — points of smooth outlines need not be at matching places any more, which used to leave ridges. Existing lofts of this kind change a little between their sections
 - **No specks in the light** — very narrow triangles on smooth surfaces take the direction of the surface below them. Some had a wrong one, up to 40 degrees off
 - **Thinning on all processors** — meshes are thinned in blocks at the same time, which takes about a third of the time for large parts
 - **Faster coloring** — parts with several colors build in about half the time at high resolutions

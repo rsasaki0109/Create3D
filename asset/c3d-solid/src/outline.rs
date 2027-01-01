@@ -40,6 +40,10 @@ impl OutlinePoint {
         }
     }
 
+    pub(crate) fn curve(at: DVec2) -> Self {
+        Self::Curve(at.x, at.y, Curve::Curve)
+    }
+
     pub(crate) fn is_curve(self) -> bool {
         matches!(self, Self::Curve(..))
     }

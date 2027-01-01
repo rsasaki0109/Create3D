@@ -2,10 +2,11 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::f64::consts::{FRAC_PI_4, TAU};
 use std::sync::Arc;
 
 use c3d_asset_mesh::MeshAssetData;
-use c3d_core::math::{DMat3, DVec2, Length};
+use c3d_core::math::{DMat2, DMat3, DVec2, Length};
 use serde::Deserialize;
 
 use crate::field::Curves;
@@ -22,8 +23,16 @@ const MOST_FACETS: usize = 400_000;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Section {
     pub(crate) z: f64,
+    #[serde(default)]
     pub(crate) points: Vec<OutlinePoint>,
+    /// Instead of points, at an end: closed round, with the tip where it is roundest.
+    #[serde(default)]
+    pub(crate) round: bool,
 }
+
+/// Points that smooth outlines are divided into, so that those joined lie at the same place of
+/// each, wherever the given ones are.
+const EVEN: usize = 48;
 
 /// The sides are a mesh, taken as curved between its corners, which have normals. Where the solid ends
 /// flat, they go on beyond the end, so that the cut there stays exact.
@@ -37,7 +46,24 @@ pub(crate) struct Loft {
     /// -1 on mirrored axes.
     flip: Vec3,
     bounds: (Vec3, Vec3),
+    /// Where round ends bend much more than the outlines next to them, the sharpest first.
+    sharp: Arc<Vec<Bend>>,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct Bend {
+    at: Vec3,
+    /// Radius there, and the smallest of the outline next to the end.
+    radius: f64,
+    beside: f64,
+    is_last: bool,
+    /// Whether the place of the tip is a given one.
+    is_given: bool,
+}
+
+/// How many times sharper than expected a round end is, if that is told: one with a given
+/// tip, and one without, which cannot be helped by another tip.
+const SHARP: [f64; 2] = [1.4, 2.5];
 
 /// Curves through the same point of all sections, with a common position along Z.
 struct Lines {
@@ -114,6 +140,176 @@ fn to_ellipse(ways: &[DVec2]) -> Option<Vec<DVec2>> {
         is_near.then(|| *p / square.sqrt() - *from_tip)
     };
     ways.iter().zip(from_tip).map(change).collect()
+}
+
+/// Where the middle of the area in an outline is, and its second moments there.
+fn middle(points: &[DVec2]) -> (DVec2, DMat2) {
+    let from = points[0];
+    let sides = || {
+        let after = points.iter().cycle().skip(1);
+        points
+            .iter()
+            .zip(after)
+            .map(move |(a, b)| (*a - from, *b - from))
+    };
+    let area: f64 = sides().map(|(a, b)| a.perp_dot(b)).sum();
+    let middle = sides().map(|(a, b)| (a + b) * a.perp_dot(b)).sum::<DVec2>() / (area * 3.0);
+    let square = |p: DVec2| DMat2::from_cols(p * p.x, p * p.y);
+    let moments = sides().fold(DMat2::ZERO, |sum, (a, b)| {
+        let (a, b) = (a - middle, b - middle);
+        sum + (square(a) + square(b) + square(a + b)) * a.perp_dot(b)
+    });
+    (from + middle, moments * (1.0 / (area * 12.0)))
+}
+
+/// A smooth outline by the direction from its middle, as if it were squeezed to be as wide as
+/// high.
+struct Around {
+    /// Directions, rising from the first point over one turn, and the places there.
+    line: Vec<(f64, DVec2)>,
+    /// Directions of the given points.
+    given: Vec<f64>,
+}
+
+impl Around {
+    /// None where a direction has several places.
+    fn new(points: &[OutlinePoint]) -> Option<Self> {
+        let pieces = pieces(points).ok()?;
+        let line = || pieces.iter().flatten().copied();
+        let (middle, moments) = middle(&line().collect::<Vec<_>>());
+        // The square root of a symmetric matrix, and what undoes it.
+        let root = moments.determinant().sqrt();
+        let trace = moments.x_axis.x + moments.y_axis.y + 2.0 * root;
+        let round = (moments + DMat2::IDENTITY * root) * (1.0 / trace.sqrt());
+        let round = round.inverse();
+        let way = turning(line()).signum();
+        let mut places: Vec<(f64, DVec2)> = Vec::new();
+        let (mut before, mut total) = (round * (points[0].place() - middle), 0.0);
+        let mut given = Vec::new();
+        for piece in pieces.chunks(2) {
+            for (i, p) in piece.iter().flatten().enumerate() {
+                let to = round * (*p - middle);
+                let step = before.angle_to(to) * way;
+                total += step;
+                before = to;
+                if i == 0 {
+                    given.push(total);
+                }
+                match places.last() {
+                    Some((_, last)) if *last == *p => {}
+                    Some(_) if step.is_nan() || step <= 0.0 => return None,
+                    _ => places.push((total, *p)),
+                }
+            }
+        }
+        ((total - TAU).abs() < 1e-6).then_some(Self {
+            line: places,
+            given,
+        })
+    }
+
+    fn at(&self, direction: f64) -> DVec2 {
+        let direction = direction.rem_euclid(TAU);
+        let after = self.line.partition_point(|(d, _)| *d <= direction);
+        let after = after.clamp(1, self.line.len() - 1);
+        let ((a, p), (b, q)) = (self.line[after - 1], self.line[after]);
+        p.lerp(q, ((direction - a) / (b - a)).clamp(0.0, 1.0))
+    }
+}
+
+/// Smooth outlines with other points, so that each one is at the same place of all of them.
+/// Otherwise the surface would have a ridge wherever those of the same number are not. Only
+/// how the outlines are turned as a whole is taken from the given points.
+fn evened(sections: &[Section]) -> Option<Vec<Section>> {
+    let is_tip = |section: &Section| section.points.len() == 1;
+    let outlines = || sections.iter().filter(|section| !is_tip(section));
+    if outlines().count() < 2 || !outlines().all(|s| s.points.iter().all(|p| p.is_curve())) {
+        return None;
+    }
+    let arounds: Vec<Around> = outlines()
+        .map(|section| Around::new(&section.points))
+        .collect::<Option<_>>()?;
+    // Directions of the first outline's points, and how far those of the others are on.
+    let count = arounds[0].given.len() as f64;
+    let mut starts = Vec::with_capacity(arounds.len());
+    for around in &arounds {
+        let on = || {
+            around
+                .given
+                .iter()
+                .zip(&arounds[0].given)
+                .map(|(a, b)| a - b)
+        };
+        let start = on().sum::<f64>() / count;
+        if on().any(|on| (on - start).abs() > FRAC_PI_4) {
+            return None;
+        }
+        starts.push(start);
+    }
+    let mut found = arounds.iter().zip(starts);
+    let even = |section: &Section| {
+        let mut section = section.clone();
+        if let Some((around, start)) = (!is_tip(&section)).then(|| found.next()).flatten() {
+            let place = |i: usize| around.at(start + TAU * i as f64 / EVEN as f64);
+            section.points = (0..EVEN).map(|i| OutlinePoint::curve(place(i))).collect();
+        }
+        section
+    };
+    Some(sections.iter().map(even).collect())
+}
+
+/// Put the tips of round ends where the middles of the outlines lead.
+fn with_tips(sections: &[Section]) -> Result<Vec<Section>, String> {
+    let mut found = sections.to_vec();
+    let last = sections.len().saturating_sub(1);
+    for (i, section) in sections.iter().enumerate() {
+        if !section.round {
+            if section.points.is_empty() {
+                return Err(format!("`sections` {i} has no `points`"));
+            }
+            continue;
+        }
+        if !section.points.is_empty() || (i != 0 && i != last) {
+            return Err(format!(
+                "`sections` {i}: `round` is for the first and the last section, instead of `points`"
+            ));
+        }
+        let order: Vec<&Section> = if i == 0 {
+            sections.iter().collect()
+        } else {
+            sections.iter().rev().collect()
+        };
+        let middles: Vec<(f64, DVec2, DVec2)> = order
+            .iter()
+            .skip(1)
+            .take_while(|section| section.points.len() > 2)
+            .take(2)
+            .map(|section| {
+                let places: Vec<DVec2> = section.points.iter().map(|p| p.place()).collect();
+                let limits = (DVec2::INFINITY, DVec2::NEG_INFINITY);
+                let (low, high) =
+                    (places.iter()).fold(limits, |(low, high), p| (low.min(*p), high.max(*p)));
+                (section.z, middle(&places).0, (high - low) * 0.25)
+            })
+            .collect();
+        let tip = match middles[..] {
+            [] => {
+                return Err(format!(
+                    "`sections` {i}: `round` needs an outline next to it"
+                ))
+            }
+            [(_, near, _)] => near,
+            [(z, near, room), (before, far, _), ..] => {
+                let on = (near - far) * ((section.z - z) / (z - before));
+                near + on.clamp(-room, room)
+            }
+        };
+        if !tip.is_finite() {
+            return Err(format!("the `sections` next to {i} must outline an area"));
+        }
+        found[i].points = vec![OutlinePoint::curve(tip)];
+    }
+    Ok(found)
 }
 
 /// Largest radius of a corner that leaves half of both sides to its neighbors.
@@ -352,6 +548,10 @@ fn evenly(line: &[DVec2], count: usize) -> Vec<DVec2> {
 
 impl Loft {
     pub(crate) fn new(sections: &[Section]) -> Result<Self, String> {
+        let sections = &with_tips(sections)?;
+        check(sections)?;
+        let evened = evened(sections);
+        let sections = evened.as_ref().unwrap_or(sections);
         let kinds = check(sections)?;
         let lines = Lines::new(sections, kinds.len());
         let last = sections.len() - 1;
@@ -480,13 +680,48 @@ impl Loft {
             outward: given,
         };
         let is_flat = [!is_tip(0), !is_tip(last)];
+        let mut sharp = Vec::new();
+        if kinds.iter().all(|p| p.is_curve()) {
+            for (tip, is_last) in [(0, false), (last, true)] {
+                if is_tip(tip) && sections[tip].points[0].is_curve() {
+                    let most = SHARP[usize::from(sections[tip].round)];
+                    sharp.extend(sides.sharp_end(is_last, most));
+                }
+            }
+        }
+        sharp.sort_by(|a: &Bend, b| a.radius.total_cmp(&b.radius));
         Ok(Self {
+            sharp: Arc::new(sharp),
             sides: Arc::new(sides.field(is_flat)?),
             is_flat,
             ends: (sections[0].z, sections[last].z),
             flip: Vec3::ONE,
             bounds,
         })
+    }
+
+    /// The sharpest place of each round end that can be seen, in words.
+    pub(crate) fn folds(&self, visible: &dyn Fn(Vec3, f64) -> bool) -> Vec<String> {
+        let words = |is_last: bool| {
+            let mut bends = self.sharp.iter().filter(|bend| bend.is_last == is_last);
+            let bend = bends.find(|bend| visible(bend.at * self.flip, bend.radius * 0.1))?;
+            let [x, y, z] = bend.at.to_array();
+            Some(format!(
+                "a loft is sharp at its {} round end: at [{x:.4}, {y:.4}, {z:.4}] of its \
+                 `sections` it bends with a radius of {:.5} m, the outline next to it with at \
+                 least {:.5} m. {} the outline next to it farther from the end, or leave \
+                 that out.",
+                if is_last { "last" } else { "first" },
+                bend.radius,
+                bend.beside,
+                if bend.is_given {
+                    "Use `\"round\": true` instead of a point there, move"
+                } else {
+                    "Move"
+                }
+            ))
+        };
+        [false, true].into_iter().filter_map(words).collect()
     }
 
     pub(crate) fn distance(&self, p: Vec3) -> f64 {
@@ -642,6 +877,64 @@ impl Sides {
         };
         let row = |i: usize| (0..=piece).map(|k| normal(i, k)).collect();
         (0..=span).map(row).collect()
+    }
+
+    /// Places of a smooth end that bend `most` times as much as the outline where it starts
+    /// and as an ellipsoid of the same size would.
+    fn sharp_end(&self, is_last: bool, most: f64) -> Vec<Bend> {
+        let (ring, span) = if is_last {
+            let span = self.spans[self.spans.len() - 1];
+            (self.rings.len() - 1 - span, span)
+        } else {
+            (0, self.spans[0])
+        };
+        let (outline, tip) = if is_last { (0, span) } else { (span, 0) };
+        let places = self.rings[ring + outline].iter().map(|p| p.truncate());
+        let limits = (DVec2::INFINITY, DVec2::NEG_INFINITY);
+        let (low, high) = places.fold(limits, |(low, high), p| (low.min(p), high.max(p)));
+        let half = (high - low).min_element() * 0.5;
+        // Over steps large enough to be seen, not from facet to facet.
+        let step = (span / 12).max(1);
+        // Curvature, and where.
+        let mut bends: Vec<(f64, Vec3)> = Vec::new();
+        let mut beside: f64 = 0.0;
+        let mut first = 0;
+        for &piece in &self.pieces {
+            let normals = self.normals(ring, span, first, piece);
+            let at = |i: usize, k: usize| self.rings[ring + i][(first + k) % self.rings[0].len()];
+            let bend = |a: (usize, usize), b: (usize, usize)| {
+                let (p, q) = (at(a.0, a.1), at(b.0, b.1));
+                let turn = angle(normals[a.0][a.1], normals[b.0][b.1]);
+                let far = p.distance(q);
+                let is_seen = far > half * 0.05;
+                (if is_seen { turn / far } else { 0.0 }, (p + q) * 0.5)
+            };
+            beside = beside.max(bend((outline, 0), (outline, piece)).0);
+            for i in (0..=span).step_by(step) {
+                if i != tip && i != outline {
+                    bends.push(bend((i, 0), (i, piece)));
+                }
+                if i + step <= span {
+                    bends.push(bend((i, 0), (i + step, 0)));
+                }
+            }
+            first += piece;
+        }
+        let length = (self.rings[ring + tip][0].z - self.rings[ring + outline][0].z).abs();
+        let expected = beside
+            .max(length / (half * half))
+            .max(half / (length * length));
+        let sharp = bends
+            .into_iter()
+            .filter(|(bend, _)| *bend > expected * most);
+        let bend = |(bend, at): (f64, Vec3)| Bend {
+            at,
+            radius: 1.0 / bend,
+            beside: 1.0 / beside,
+            is_last,
+            is_given: most == SHARP[0],
+        };
+        sharp.map(bend).collect()
     }
 
     /// Where parts meet smoothly, give them the same normals, so that there is no edge.
@@ -856,6 +1149,101 @@ mod tests {
                 assert!((w[0] - w[1]).abs() < 0.3, "{tip} {i}: {w:?}");
             }
         }
+    }
+
+    /// Smallest radius of the cross-section at a height, between directions 0.02 apart.
+    fn sharpest(body: &Loft, z: f64) -> f64 {
+        let at = |i: u32| {
+            let way = DVec2::from_angle(f64::from(i) * 0.02).extend(0.0);
+            leaving(body, Vec3::Z * z, way)
+        };
+        let radius = |i: u32| {
+            let ((n, p), (m, q)) = (at(i), at(i + 1));
+            p.distance(q) / angle(n, m)
+        };
+        (0..315).map(radius).fold(f64::INFINITY, f64::min)
+    }
+
+    /// An ellipse through points at some places of it, in turns.
+    fn ellipse(z: f64, half: [f64; 2], turned: f64, places: &[f64]) -> String {
+        let points: Vec<String> = (places.iter())
+            .map(|at| DVec2::from_angle(at * TAU) * DVec2::from(half))
+            .map(|p| DVec2::from_angle(turned).rotate(p))
+            .map(|p| format!("[{}, {}, \"curve\"]", p.x, p.y))
+            .collect();
+        format!(r#"{{"z": {z}, "points": [{}]}}"#, points.join(","))
+    }
+
+    #[test]
+    fn points_of_smooth_outlines_need_not_match() {
+        let even: Vec<f64> = (0..8).map(|i| f64::from(i) / 8.0).collect();
+        let uneven = [0.0, 0.07, 0.2, 0.35, 0.5, 0.64, 0.8, 0.9];
+        let body = |places: &[f64]| {
+            loft(&format!(
+                "[{},{},{}]",
+                ellipse(0.0, [2.0, 1.0], 0.0, &even),
+                ellipse(1.0, [2.0, 1.0], 0.0, places),
+                ellipse(2.0, [2.0, 1.0], 0.0, &even)
+            ))
+            .unwrap()
+        };
+        // The same tube, without bumps between the sections.
+        for z in [0.3, 0.5, 1.4] {
+            let radii = [&even[..], &uneven].map(|places| sharpest(&body(places), z));
+            // That of the ellipse is 0.5, the curve through 8 points of it a little less.
+            assert!(radii[0] > 0.4 && radii[1] > 0.4, "{z}: {radii:?}");
+        }
+        // Through the given points all the same.
+        for at in uneven {
+            let p = DVec2::from_angle(at * TAU) * DVec2::new(2.0, 1.0);
+            assert!(body(&uneven).distance(p.extend(1.0)).abs() < 2e-3);
+        }
+    }
+
+    #[test]
+    fn smooth_outlines_keep_their_twist() {
+        let even: Vec<f64> = (0..8).map(|i| f64::from(i) / 8.0).collect();
+        let quarter = TAU / 4.0;
+        let bar = loft(&format!(
+            "[{},{}]",
+            ellipse(0.0, [2.0, 1.5], 0.0, &even),
+            ellipse(1.0, [2.0, 1.5], quarter, &even)
+        ))
+        .unwrap();
+        // Lines join the points of the same number: halfway, they are closer to the middle.
+        let p = (DVec2::new(2.0, 0.0) + DVec2::new(0.0, 2.0)) * 0.5;
+        assert!(bar.distance(p.extend(0.5)).abs() < 0.01);
+    }
+
+    #[test]
+    fn round_ends_find_their_tip_and_sharp_ones_are_told() {
+        // A bar that goes up, and is as high as wide.
+        let at = |z: f64, y: f64| {
+            let places: Vec<String> = (0..8)
+                .map(|i| DVec2::from_angle(f64::from(i) * FRAC_PI_4) + DVec2::Y * y)
+                .map(|p| format!("[{}, {}, \"curve\"]", p.x, p.y))
+                .collect();
+            format!(r#"{{"z": {z}, "points": [{}]}}"#, places.join(","))
+        };
+        let round = r#"{"z": 4, "round": true}"#;
+        let body = |end: &str| loft(&format!("[{},{},{end}]", at(0.0, 0.0), at(3.0, 0.6)));
+        let good = body(round).unwrap();
+        assert!(good.distance(Vec3::new(0.0, 0.8, 4.0)).abs() < 1e-6);
+        assert!(good.folds(&|_, _| true).is_empty());
+        let bad = body(r#"{"z": 4, "points": [[0, 1.45, "curve"]]}"#).unwrap();
+        let told = bad.folds(&|_, _| true);
+        assert!(
+            told.len() == 1 && told[0].contains("last round end"),
+            "{told:?}"
+        );
+        // Not where it cannot be seen.
+        assert!(bad.folds(&|_, _| false).is_empty());
+
+        let fault = |end: &str| body(end).err().unwrap_or_default();
+        assert!(fault(r#"{"z": 4}"#).contains("2 has no `points`"));
+        assert!(fault(r#"{"z": 4, "points": [[0, 0]], "round": true}"#).contains("instead of"));
+        let alone = loft(&format!("[{round},{{\"z\": 5, \"round\": true}}]"));
+        assert!(alone.err().unwrap_or_default().contains("needs an outline"));
     }
 
     #[test]
