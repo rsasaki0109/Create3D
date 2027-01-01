@@ -6,7 +6,8 @@ use base64::Engine;
 use c3d_core::math::{DVec3, Quat, Vec3};
 use c3d_core::{EntityId, UlidGenerator};
 use c3d_project::{
-    Clip, Focus, Held, Hold, Look, ModelBuildReport, Motion, Project, Reach, Recipe, Track, View,
+    Clip, Except, Focus, Held, Hold, Look, ModelBuildReport, Motion, Project, Reach, Recipe,
+    Smoothness, Track, View,
 };
 use c3d_scene_ops::{apply_operations, SceneOperation};
 use c3d_scene_schema::{RobotJoint, RobotJointType, Transform};
@@ -254,7 +255,8 @@ pub fn definitions() -> Value {
                     with everything attached to them, or of the whole scene"),
                 "thickness": objects("{\"part\": name, ? \"within\": [x, y, z, radius]}: thinnest wall, \
                     straight through from side to side, not at corners"),
-                "smoothness": objects("{\"part\": name, ? \"apart\": meters, \"box\": as above}: the most \
+                "smoothness": objects("{\"part\": name, ? \"apart\": meters, \"box\": as above, \
+                    \"except\": [names of the recipe's `shapes` used in it, such as cuts, or boxes]}: the most \
                     that the surface `turn`s, in degrees, between places that far apart along it, the worst \
                     `spots`, and the `edges`, where it jumps. \"shape\" instead of \"part\" asks about one \
                     of the recipe's `shapes`, uncut"),
@@ -1011,6 +1013,18 @@ struct SmoothnessArgs {
     apart: Option<f64>,
     #[serde(rename = "box")]
     within: Option<[[f64; 3]; 2]>,
+    #[serde(default)]
+    except: Vec<ExceptArgs>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected the name of one of the recipe's `shapes` or a box [[x, y, z], [x, y, z]]"
+)]
+enum ExceptArgs {
+    Shape(String),
+    Box([[f64; 3]; 2]),
 }
 
 #[derive(Deserialize)]
@@ -1119,10 +1133,18 @@ fn measure(args: MeasureArgs) -> ToolResult {
     });
     add("thickness", thickness.collect());
     let smoothness = args.smoothness.iter().map(|surface| {
-        let within = surface.within.map(|corners| corners.map(DVec3::from));
+        let except = surface.except.iter().map(|one| match one {
+            ExceptArgs::Shape(name) => Except::Shape(name.clone()),
+            ExceptArgs::Box(corners) => Except::Box(corners.map(DVec3::from)),
+        });
+        let asked = Smoothness {
+            apart: surface.apart,
+            within: surface.within.map(|corners| corners.map(DVec3::from)),
+            except: except.collect(),
+        };
         match (&surface.part, &surface.shape) {
-            (Some(part), None) => answer(measure.smoothness(part, surface.apart, within)),
-            (None, Some(shape)) => answer(measure.shape_smoothness(shape, surface.apart, within)),
+            (Some(part), None) => answer(measure.smoothness(part, &asked)),
+            (None, Some(shape)) => answer(measure.shape_smoothness(shape, &asked)),
             _ => json!({ "error": "give either `part` or `shape`" }),
         }
     });

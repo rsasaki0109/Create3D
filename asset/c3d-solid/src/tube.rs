@@ -17,6 +17,8 @@ const FOLD: f64 = 0.2;
 pub(crate) struct Tube {
     /// Points close together on the center line, and the radius there.
     line: Vec<(Vec3, f64)>,
+    /// Direction of a curved line at each point. On straight pieces there are none.
+    directions: Vec<Vec3>,
     /// Thickness of the wall, if it is hollow.
     wall: Option<f64>,
     flat_ends: bool,
@@ -54,14 +56,22 @@ impl Tube {
         } else {
             points.iter().copied().zip(radii.iter().copied()).collect()
         };
-        let mut tube = Self::along(line, wall, flat_ends);
+        let mut tube = Self::along(line, curved, wall, flat_ends);
         if curved {
             tube.folds = tube.find_folds();
         }
         tube
     }
 
-    fn along(line: Vec<(Vec3, f64)>, wall: Option<f64>, flat_ends: bool) -> Self {
+    fn along(line: Vec<(Vec3, f64)>, curved: bool, wall: Option<f64>, flat_ends: bool) -> Self {
+        let ahead: Vec<Vec3> = line.windows(2).map(|w| (w[1].0 - w[0].0).unit()).collect();
+        let last = ahead.len();
+        let directions = (0..=last).map(|i| (ahead[i.max(1) - 1] + ahead[i.min(last - 1)]).unit());
+        let directions = if curved {
+            directions.collect()
+        } else {
+            Vec::new()
+        };
         let steepest = line
             .windows(2)
             .map(|w| (w[1].1 - w[0].1).abs() / w[1].0.distance(w[0].0))
@@ -79,6 +89,7 @@ impl Tube {
             .collect();
         Self {
             line,
+            directions,
             wall,
             flat_ends,
             // On the inside of a bend the radius changes faster than along the center line.
@@ -149,7 +160,8 @@ impl Tube {
     /// The same tube with every point moved, by something that keeps lengths.
     pub(crate) fn map(&self, change: impl Fn(Vec3) -> Vec3) -> Self {
         let line = self.line.iter().map(|(p, radius)| (change(*p), *radius));
-        let mut tube = Self::along(line.collect(), self.wall, self.flat_ends);
+        let curved = !self.directions.is_empty();
+        let mut tube = Self::along(line.collect(), curved, self.wall, self.flat_ends);
         tube.folds = self.folds.clone();
         for fold in &mut tube.folds {
             fold.crease = fold.crease.map(&change);
@@ -193,6 +205,9 @@ impl Tube {
     /// Distance to the full tube, looking only at the places in a group where the center
     /// line is closest to `p`: on a segment, or at a corner that both segments lead away from.
     fn visit(&self, group: usize, p: Vec3, best: &mut f64) {
+        if !self.directions.is_empty() {
+            return self.visit_curve(group, p, best);
+        }
         let along = |index: usize| {
             let ((a, _), (b, _)) = (self.line[index], self.line[index + 1]);
             (p - a).dot(b - a) / (b - a).length_squared()
@@ -210,6 +225,33 @@ impl Tube {
                 *best = best.min(p.gap(a) - ra);
             }
             before = Some(t);
+        }
+    }
+
+    /// The same on a curve. The disc through `p` turns evenly from one point to the next, so that
+    /// its radius changes without jumps also where the pieces meet.
+    fn visit_curve(&self, group: usize, p: Vec3, best: &mut f64) {
+        let ahead = |i: usize| (p - self.line[i].0).dot(self.directions[i]);
+        let start = group * GROUP;
+        let mut from = ahead(start);
+        for i in start..(start + GROUP).min(self.line.len() - 1) {
+            let to = ahead(i + 1);
+            if from * to <= 0.0 {
+                let ((a, ra), (b, rb)) = (self.line[i], self.line[i + 1]);
+                // Where `p` is beside the line: 0 of a parabola with these ends.
+                let bow = (b - a).dot(self.directions[i + 1] - self.directions[i]);
+                let middle = to - from + bow;
+                let root = (middle * middle + 4.0 * bow * from).max(0.0).sqrt();
+                let sum = -0.5 * (middle + root.copysign(middle));
+                let t = match (from / sum, -sum / bow) {
+                    (t, _) if (0.0..=1.0).contains(&t) => t,
+                    (_, t) if (0.0..=1.0).contains(&t) => t,
+                    // By rounding, next to an end.
+                    _ => from / (from - to),
+                };
+                *best = best.min(p.gap(a.lerp(b, t)) - (ra + (rb - ra) * t));
+            }
+            from = to;
         }
     }
 
@@ -282,10 +324,13 @@ fn curve(points: &[Vec3], radii: &[f64], closed: bool) -> Vec<(Vec3, f64)> {
             .windows(3)
             .map(|w| (w[1] - w[0]).angle_between(w[2] - w[1]))
             .sum();
-        let changes = radii[i] != radii[i + 1];
-        let steps = (turn / TURN).ceil().clamp(1.0, MOST_STEPS as f64) as usize;
-        let steps = if changes { steps.max(16) } else { steps };
         let length = p1.distance(p2);
+        // The side turns as the radius changes faster or slower.
+        let rise = (radii[i + 1] - radii[i]) / length;
+        let middle = rise * 1.5 - (slopes[i] + slopes[i + 1]) * 0.25;
+        let bow = (middle - slopes[i]).abs() + (slopes[i + 1] - middle).abs();
+        let steps = ((turn + bow) / TURN).ceil().clamp(1.0, MOST_STEPS as f64) as usize;
+        let steps = if rise == 0.0 { steps } else { steps.max(16) };
         for k in 1..=steps {
             let t = k as f64 / steps as f64;
             let (r0, r1) = (radii[i], radii[i + 1]);
@@ -320,6 +365,42 @@ fn slopes(points: &[Vec3], radii: &[f64]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sides_have_no_steps() {
+        // An ear: bent, and thinner and thinner.
+        let points = [
+            [0.6, 51.5, 2.0],
+            [0.3, 55.5, 2.5],
+            [0.2, 59.0, 3.0],
+            [0.9, 61.75, 3.1],
+        ];
+        let points = points.map(Vec3::from);
+        let ear = Tube::new(&points, &[2.1, 2.0, 1.35, 0.25], true, None, false);
+        for i in 0..24 {
+            let out = f64::from(i) * std::f64::consts::TAU / 24.0;
+            let place = |y: f64| {
+                let way = Vec3::new(out.cos(), 0.0, out.sin());
+                let (mut low, mut high) = (0.0, 4.0);
+                for _ in 0..50 {
+                    let middle = (low + high) * 0.5;
+                    if ear.distance(Vec3::new(0.4, y, 2.7) + way * middle) < 0.0 {
+                        low = middle;
+                    } else {
+                        high = middle;
+                    }
+                }
+                low
+            };
+            let sides: Vec<f64> = (0..800)
+                .map(|k| place(52.0 + f64::from(k) * 0.01))
+                .collect();
+            for w in sides.windows(3) {
+                let bend = w[0] - w[1] * 2.0 + w[2];
+                assert!(bend.abs() < 5e-4, "{bend} {out}");
+            }
+        }
+    }
 
     fn arch(wall: Option<f64>) -> Tube {
         let points = [

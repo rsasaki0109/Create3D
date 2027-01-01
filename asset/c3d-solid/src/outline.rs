@@ -6,6 +6,7 @@ use std::f64::consts::FRAC_PI_2;
 use c3d_core::math::DVec2;
 use serde::Deserialize;
 
+use crate::ease::ease;
 use crate::polygon::Polygon;
 
 /// Largest turn from one side to the next along a curve, in radians.
@@ -54,6 +55,16 @@ type Traced = (DVec2, usize);
 
 /// Turn the given points into a polygon. The error says what is wrong and where.
 pub(crate) fn trace(given: &[OutlinePoint], revolved: bool) -> Result<Polygon, String> {
+    trace_eased(given, revolved, None).map(|(outline, _)| outline)
+}
+
+/// Like [`trace`], with curves that bend with a radius of at least `bend`. Tells as well which
+/// points had to move how far for that.
+pub(crate) fn trace_eased(
+    given: &[OutlinePoint],
+    revolved: bool,
+    bend: Option<f64>,
+) -> Result<(Polygon, Vec<(usize, f64)>), String> {
     if revolved && given.iter().any(|p| p.place().x < 0.0) {
         return Err("revolve points are [radius, y]; radius must not be negative".into());
     }
@@ -74,6 +85,10 @@ pub(crate) fn trace(given: &[OutlinePoint], revolved: bool) -> Result<Polygon, S
         return Err("`points` must outline an area with at least 3 distinct points".into());
     }
 
+    let moved = match bend {
+        Some(bend) => ease(&mut points, revolved, bend)?,
+        None => Vec::new(),
+    };
     let outline = match sides(&mut points, revolved) {
         None => closed_curve(&points),
         Some(sides) => round_corners(&points, sides, revolved)?,
@@ -112,7 +127,7 @@ pub(crate) fn trace(given: &[OutlinePoint], revolved: bool) -> Result<Polygon, S
     if area == 0.0 {
         return Err("`points` must outline an area with at least 3 distinct points".into());
     }
-    Ok(Polygon::new(outline))
+    Ok((Polygon::new(outline), moved))
 }
 
 /// The sides from corner to corner, after turning `points` to start with one. None if there
@@ -354,35 +369,72 @@ pub(crate) fn slopes(steps: &[f64], values: &[f64], start: End, end: End) -> Vec
     right
 }
 
-/// A curve through all points without jumps in curvature (cubic spline, centripetal), with
-/// the number of the point before each place on it. The last point is numbered like the piece
-/// it ends. `level` ends run parallel to x, as if the curve went on mirrored at the axis.
+/// A curve through all points without jumps in curvature (cubic spline, centripetal).
+/// `level` ends run parallel to x, as if the curve went on mirrored at the axis.
+pub(crate) struct Spline<'a> {
+    points: &'a [DVec2],
+    steps: Vec<f64>,
+    slopes: (Vec<f64>, Vec<f64>),
+}
+
+impl<'a> Spline<'a> {
+    pub(crate) fn new(points: &'a [DVec2], level_start: bool, level_end: bool) -> Self {
+        let steps: Vec<f64> = points
+            .windows(2)
+            .map(|w| w[0].distance(w[1]).sqrt())
+            .collect();
+        let solve = |value: &dyn Fn(DVec2) -> f64, mirrored: bool| -> Vec<f64> {
+            let values: Vec<f64> = points.iter().map(|p| value(*p)).collect();
+            let end = |level: bool| match (level, mirrored) {
+                (true, true) => End::Even,
+                (true, false) => End::Odd,
+                (false, _) => End::Free,
+            };
+            slopes(&steps, &values, end(level_start), end(level_end))
+        };
+        Self {
+            slopes: (solve(&|p| p.x, false), solve(&|p| p.y, true)),
+            points,
+            steps,
+        }
+    }
+
+    /// Where piece `i` starts, and what to multiply with the powers of the way along it.
+    fn piece(&self, i: usize) -> [DVec2; 4] {
+        let (p, q, h) = (self.points[i], self.points[i + 1], self.steps[i]);
+        let slope = |i: usize| DVec2::new(self.slopes.0[i], self.slopes.1[i]) * h;
+        let (from, to) = (slope(i), slope(i + 1));
+        [
+            p,
+            from,
+            (q - p) * 3.0 - from * 2.0 - to,
+            (p - q) * 2.0 + from + to,
+        ]
+    }
+
+    pub(crate) fn at(&self, i: usize, t: f64) -> DVec2 {
+        let [a, b, c, d] = self.piece(i);
+        a + b * t + c * t * t + d * t * t * t
+    }
+
+    /// Curvature at a place on piece `i`, positive to the left, and the place.
+    pub(crate) fn bend(&self, i: usize, t: f64) -> (f64, DVec2) {
+        let [_, b, c, d] = self.piece(i);
+        let speed = b + c * 2.0 * t + d * 3.0 * t * t;
+        let change = c * 2.0 + d * 6.0 * t;
+        let bend = speed.perp_dot(change) / speed.length().powi(3).max(1e-300);
+        (bend, self.at(i, t))
+    }
+}
+
+/// Places close together on a [`Spline`], with the number of the point before each. The last
+/// point is numbered like the piece it ends.
 fn curve(points: &[DVec2], level_start: bool, level_end: bool) -> Vec<(DVec2, usize)> {
     let last = points.len() - 1;
-    let steps: Vec<f64> = points
-        .windows(2)
-        .map(|w| w[0].distance(w[1]).sqrt())
-        .collect();
-    let solve = |value: &dyn Fn(DVec2) -> f64, mirrored: bool| -> Vec<f64> {
-        let values: Vec<f64> = points.iter().map(|p| value(*p)).collect();
-        let end = |level: bool| match (level, mirrored) {
-            (true, true) => End::Even,
-            (true, false) => End::Odd,
-            (false, _) => End::Free,
-        };
-        slopes(&steps, &values, end(level_start), end(level_end))
-    };
-    let (dx, dy) = (solve(&|p| p.x, false), solve(&|p| p.y, true));
+    let spline = Spline::new(points, level_start, level_end);
     let mut line = vec![(points[0], 0)];
     for i in 0..last {
-        let (p, q, h) = (points[i], points[i + 1], steps[i]);
-        let from = DVec2::new(dx[i], dy[i]) * h;
-        let to = DVec2::new(dx[i + 1], dy[i + 1]) * h;
-        let at = |t: f64| {
-            p + from * t
-                + ((q - p) * 3.0 - from * 2.0 - to) * t * t
-                + ((p - q) * 2.0 + from + to) * t * t * t
-        };
+        let at = |t: f64| spline.at(i, t);
         let rough: Vec<DVec2> = (0..=32).map(|k| at(f64::from(k) / 32.0)).collect();
         let turn: f64 = rough
             .windows(3)
@@ -391,7 +443,7 @@ fn curve(points: &[DVec2], level_start: bool, level_end: bool) -> Vec<(DVec2, us
         let count = (turn / TURN).ceil().clamp(1.0, MOST_STEPS as f64) as usize;
         for k in 1..=count {
             let place = if k == count {
-                q
+                points[i + 1]
             } else {
                 at(k as f64 / count as f64)
             };

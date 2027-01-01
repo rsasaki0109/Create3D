@@ -21,7 +21,7 @@ use crate::cloud::{Cloud, Search};
 use crate::error::{ProjectError, ProjectResult};
 use crate::interference::{motions, repeats, steps, Body};
 use crate::model::world_matrix;
-use crate::smoothness::{smoothness, SmoothnessReport};
+use crate::smoothness::{smoothness, Limits, SmoothnessReport};
 use crate::Project;
 
 /// Columns along the longer horizontal side when filling a vessel.
@@ -180,21 +180,53 @@ fn smoothness_of(
     name: &str,
     mesh: &MeshAssetData,
     world: DMat4,
-    apart: Option<f64>,
-    within: Option<[DVec3; 2]>,
+    asked: &Smoothness,
+    exact: Option<(&Shape, DMat4)>,
 ) -> ProjectResult<SmoothnessReport> {
     let places = mesh.positions.iter();
     let places = places.map(|p| world.transform_point3(Vec3::from(*p).as_dvec3()));
     let ends = (DVec3::INFINITY, DVec3::NEG_INFINITY);
     let (low, high) = places.fold(ends, |(low, high), p| (low.min(p), high.max(p)));
-    let apart = apart.unwrap_or((high - low).max_element() * 0.02);
+    let apart = asked.apart.unwrap_or((high - low).max_element() * 0.02);
     if apart <= 0.0 || !apart.is_finite() {
         return Err(fail("`apart` must be greater than 0".into()));
     }
-    let limits = within.map_or((DVec3::NEG_INFINITY, DVec3::INFINITY), |[a, b]| {
-        (a.min(b), a.max(b))
-    });
-    smoothness(name, mesh, world, apart, limits)
+    let sorted = |[a, b]: [DVec3; 2]| (a.min(b), a.max(b));
+    let (mut except, mut cuts) = (Vec::new(), Vec::new());
+    for one in &asked.except {
+        match one {
+            Except::Box(corners) => except.push(sorted(*corners)),
+            Except::Shape(cut) => {
+                let used = exact.and_then(|(shape, _)| shape.used(cut));
+                cuts.push(used.ok_or_else(|| {
+                    let names = exact.map(|(shape, _)| shape.names()).unwrap_or_default();
+                    fail(match names.as_slice() {
+                        [] => format!("`{name}` uses none of the `shapes` of a recipe"),
+                        names => format!(
+                            "`{name}` does not use a shape `{cut}`, only {}",
+                            names.join(", ")
+                        ),
+                    })
+                })?);
+            }
+        }
+    }
+    let back = exact.map_or(DMat4::IDENTITY, |(_, world)| world.inverse());
+    let scale = back.x_axis.length().recip();
+    let away = |p: DVec3| {
+        let p = back.transform_point3(p);
+        let nearest = cuts.iter().map(|cut| cut.distance(p));
+        nearest.fold(f64::INFINITY, f64::min) * scale
+    };
+    let limits = Limits {
+        around: asked
+            .within
+            .map_or((DVec3::NEG_INFINITY, DVec3::INFINITY), sorted),
+        except,
+        away: if cuts.is_empty() { None } else { Some(&away) },
+        margin: apart * 0.5,
+    };
+    smoothness(name, mesh, world, apart, &limits)
         .ok_or_else(|| fail(format!("`{name}` has no surface there")))
 }
 
@@ -213,6 +245,26 @@ fn find<'a>(bodies: &'a [Body], skipped: &[String], name: &str) -> ProjectResult
 
 /// Two parts, and the solids that belong to each.
 type Sides<'a> = ([EntityId; 2], Vec<&'a Body>, Vec<&'a Body>);
+
+/// Where and how finely to measure how smooth a surface is.
+#[derive(Debug, Clone, Default)]
+pub struct Smoothness {
+    /// Distance along the surface between the places compared.
+    pub apart: Option<f64>,
+    /// Corners of a box. Only what is in it counts.
+    pub within: Option<[DVec3; 2]>,
+    /// What does not count.
+    pub except: Vec<Except>,
+}
+
+/// Places that do not count.
+#[derive(Debug, Clone)]
+pub enum Except {
+    /// Everywhere that one of the `shapes` of the recipe is used in the part, and close to it.
+    Shape(String),
+    /// Inside a box given by two corners.
+    Box([DVec3; 2]),
+}
 
 /// Solid parts of the scene with every joint at 0, ready to be measured.
 pub struct Measure<'a> {
@@ -656,14 +708,8 @@ impl Measure<'_> {
         })
     }
 
-    /// How much the surface of a part changes its direction over a distance along it, optionally
-    /// only inside a box given by two corners.
-    pub fn smoothness(
-        &self,
-        part: &str,
-        apart: Option<f64>,
-        within: Option<[DVec3; 2]>,
-    ) -> ProjectResult<SmoothnessReport> {
+    /// How much the surface of a part changes its direction over a distance along it.
+    pub fn smoothness(&self, part: &str, asked: &Smoothness) -> ProjectResult<SmoothnessReport> {
         let body = self.find(part)?;
         let entity = self.rest.get(body.entity);
         let Some(mesh) = entity.and_then(|entity| entity.mesh_ref.as_ref()) else {
@@ -671,18 +717,26 @@ impl Measure<'_> {
         };
         let mesh = self.project.mesh_asset(mesh.asset_id)?;
         let world = world_matrix(&self.rest, body.entity).as_dmat4();
-        smoothness_of(&body.name, &mesh, world, apart, within)
+        let by_name = |one: &Except| matches!(one, Except::Shape(_));
+        let exact = match asked.except.iter().any(by_name) {
+            true => self.project.model_shape(body.entity)?,
+            false => None,
+        };
+        let exact = exact
+            .as_ref()
+            .map(|(shape, pivot)| (shape, world * DMat4::from_translation(-*pivot)));
+        smoothness_of(&body.name, &mesh, world, asked, exact)
     }
 
     /// The same for one of the `shapes` of a recipe, where it is in its model.
     pub fn shape_smoothness(
         &self,
         name: &str,
-        apart: Option<f64>,
-        within: Option<[DVec3; 2]>,
+        asked: &Smoothness,
     ) -> ProjectResult<SmoothnessReport> {
         let shape = self.shape(name)?;
-        smoothness_of(name, &shape.mesh, shape.world, apart, within)
+        let exact = Some((&shape.exact, shape.world));
+        smoothness_of(name, &shape.mesh, shape.world, asked, exact)
     }
 
     /// One of the `shapes` of a recipe, built as a part of its own.
@@ -1727,6 +1781,55 @@ mod tests {
         near(side.thinnest, 0.1, 1e-3);
     }
 
+    fn asked(apart: Option<f64>, within: Option<[DVec3; 2]>) -> Smoothness {
+        Smoothness {
+            apart,
+            within,
+            ..Smoothness::default()
+        }
+    }
+
+    #[test]
+    fn cuts_can_be_left_out_of_smoothness() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        let recipe = json!({ "name": "m", "resolution": 64,
+            "shapes": { "pit": { "op": "sphere", "radius": 0.01 },
+                "other": { "op": "sphere", "radius": 0.01 } },
+            "parts": [{ "name": "base", "shape": { "op": "box", "size": [1, 0.1, 1], "at": [0, -1, 0] } },
+                { "name": "ball", "parent": "base",
+                "joint": { "type": "revolute", "axis": "y", "at": [0.3, 0, 0] },
+                "shape": { "op": "difference", "children": [
+                    { "op": "sphere", "radius": 0.05, "at": [0.3, 0, 0] },
+                    { "op": "mirror", "axis": "z", "child":
+                        { "op": "shape", "name": "pit", "at": [0.3, 0, 0.05] } }] } }] });
+        let recipe = Recipe::from_value(recipe).expect("recipe");
+        let built = project.build_model(&mut UlidGenerator::new(), &recipe);
+        built.expect("build");
+        let measure = project.measure().expect("measure");
+        let all = measure.smoothness("ball", &asked(Some(0.004), None));
+        assert!(all.expect("all").edges.is_some());
+        let without = |except: Vec<Except>| {
+            let asked = Smoothness {
+                except,
+                ..asked(Some(0.004), None)
+            };
+            measure.smoothness("ball", &asked)
+        };
+        let named = without(vec![Except::Shape("pit".into())]).expect("named");
+        assert!(named.edges.is_none(), "{named:?}");
+        near(named.turn, 0.08f64.to_degrees(), 0.5);
+        let around = |z: f64| {
+            let at = DVec3::new(0.3, 0.0, z);
+            Except::Box([at - DVec3::splat(0.012), at + DVec3::splat(0.012)])
+        };
+        let boxed = without(vec![around(0.05), around(-0.05)]).expect("boxed");
+        assert!(boxed.edges.is_none(), "{boxed:?}");
+        assert!(without(vec![around(0.05)]).expect("one").edges.is_some());
+        let err = without(vec![Except::Shape("other".into())]).expect_err("not used");
+        assert!(err.to_string().contains("only pit"), "{err}");
+    }
+
     #[test]
     fn smooth_surfaces_and_edges() {
         let parts = json!([
@@ -1738,11 +1841,15 @@ mod tests {
         ]);
         let (_temp, project) = build(parts, json!([]));
         let measure = project.measure().expect("measure");
-        let ball = measure.smoothness("ball", Some(0.005), None).expect("ball");
+        let ball = measure
+            .smoothness("ball", &asked(Some(0.005), None))
+            .expect("ball");
         near(ball.turn, 0.1f64.to_degrees(), 0.4);
         assert!(ball.edges.is_none(), "{ball:?}");
         // A third of the way around a rounding.
-        let rounded = measure.smoothness("box", Some(0.005), None).expect("box");
+        let rounded = measure
+            .smoothness("box", &asked(Some(0.005), None))
+            .expect("box");
         near(rounded.turn, 0.5f64.to_degrees(), 3.0);
         assert!(rounded.edges.is_none(), "{rounded:?}");
         let on_rounding = |at: [f64; 3]| {
@@ -1755,17 +1862,21 @@ mod tests {
         );
         let side = [DVec3::new(0.2, -0.03, -0.03), DVec3::new(0.3, 0.03, 0.03)];
         let flat = measure
-            .smoothness("box", Some(0.005), Some(side))
+            .smoothness("box", &asked(Some(0.005), Some(side)))
             .expect("side");
         near(flat.turn, 0.0, 0.1);
-        let can = measure.smoothness("can", Some(0.005), None).expect("can");
+        let can = measure
+            .smoothness("can", &asked(Some(0.005), None))
+            .expect("can");
         near(can.turn, 0.25f64.to_degrees(), 1.0);
         let edges = can.edges.expect("edges");
         near(edges.sharpest, 90.0, 1.0);
         near(edges.length, 2.0 * PI * 0.04, 0.002);
-        assert!(measure.smoothness("can", Some(0.0), None).is_err());
+        assert!(measure.smoothness("can", &asked(Some(0.0), None)).is_err());
         let nowhere = [DVec3::splat(5.0), DVec3::splat(6.0)];
-        assert!(measure.smoothness("can", None, Some(nowhere)).is_err());
+        assert!(measure
+            .smoothness("can", &asked(None, Some(nowhere)))
+            .is_err());
     }
 
     #[test]
@@ -1795,11 +1906,13 @@ mod tests {
         apply_operations(project.scene_mut(), &[moved]).expect("moved");
         let measure = project.measure().expect("measure");
         // Twice as large as in the recipe.
-        let ball = measure.shape_smoothness("ball", Some(0.01), None);
+        let ball = measure.shape_smoothness("ball", &asked(Some(0.01), None));
         let ball = ball.expect("ball");
         near(ball.turn, 0.1f64.to_degrees(), 0.4);
         assert!(ball.edges.is_none(), "{ball:?}");
-        let cut = measure.smoothness("half", Some(0.01), None).expect("cut");
+        let cut = measure
+            .smoothness("half", &asked(Some(0.01), None))
+            .expect("cut");
         assert!(cut.edges.is_some());
         let line = |x: f64| {
             let ends = [DVec3::new(0.2 + x, 2.0, 0.0), DVec3::new(0.2 + x, 0.0, 0.0)];
@@ -1810,8 +1923,8 @@ mod tests {
         near(to, 1.08, 1e-9);
         assert!(line(0.2).solid.is_empty());
         let message = |name: &str, measure: &Measure| {
-            let asked = measure.shape_smoothness(name, None, None);
-            asked.expect_err("unknown").to_string()
+            let answer = measure.shape_smoothness(name, &asked(None, None));
+            answer.expect_err("unknown").to_string()
         };
         let unknown = message("bal", &measure);
         assert!(unknown.contains("`shapes` has ball"), "{unknown}");
@@ -1821,7 +1934,9 @@ mod tests {
         let measure = project.measure().expect("measure");
         let several = message("ball", &measure);
         assert!(several.contains("`m.ball`, `n.ball`"), "{several}");
-        let far = measure.shape_smoothness("n.ball", None, None).expect("n");
+        let far = measure
+            .shape_smoothness("n.ball", &asked(None, None))
+            .expect("n");
         near(far.spots[0].at[0], 0.5, 0.05);
     }
 
