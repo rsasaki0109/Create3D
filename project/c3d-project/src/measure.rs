@@ -485,8 +485,8 @@ impl Measure<'_> {
         })
     }
 
-    /// How far the surface of a part is from another part, wherever it faces that one, with
-    /// every joint at 0 or at a moment of a clip, optionally only inside a box.
+    /// How far the surface of a part is from another part, wherever the closest place of that
+    /// one is in front of it, with every joint at 0 or at a moment of a clip, optionally only inside a box.
     ///
     /// What is attached to a part belongs to it, unless it belongs to the other one.
     pub fn facing(
@@ -523,24 +523,19 @@ impl Measure<'_> {
             if b.iter().any(|body| body.field.contains(q)) {
                 return Some((0.0, p));
             }
-            let along = to_other.transform_vector3(normal).normalize_or_zero();
-            let ahead = |field: &MeshField, from: DVec3, along: DVec3, least: f64| {
-                let crossings = field.crossings_along(from, along).into_iter();
-                let first = crossings.map(|c| c.0).find(|at| *at > least);
-                first.unwrap_or(f64::INFINITY)
-            };
-            let there = b.iter().map(|body| ahead(&body.field, q, along, 0.0));
-            let there = there.fold(f64::INFINITY, f64::min);
-            if there == f64::INFINITY {
-                return None;
-            }
-            let own = a.iter().map(|body| ahead(&body.field, p, normal, skip));
-            if own.fold(f64::INFINITY, f64::min) < there {
-                return None;
-            }
             let nearest = b.iter().map(|body| body.field.closest_point(q, 0).0);
             let nearest = nearest.min_by(|a, b| a.distance(q).total_cmp(&b.distance(q)))?;
-            Some((nearest.distance(q), back.transform_point3(nearest)))
+            let distance = nearest.distance(q);
+            let nearest = back.transform_point3(nearest);
+            let along = (nearest - p).normalize_or_zero();
+            if distance > skip && along.dot(normal) < AHEAD {
+                return None;
+            }
+            let hidden = a.iter().any(|body| {
+                let mut crossings = body.field.crossings_along(p, along).into_iter();
+                crossings.any(|c| c.0 > skip && c.0 < distance - skip)
+            });
+            (!hidden).then_some((distance, nearest))
         };
         let mut places: Vec<(f64, DVec3, DVec3, f64)> = Vec::new();
         for body in &a {
@@ -841,6 +836,9 @@ impl Measure<'_> {
         Ok(fill(&fields, level.unwrap_or(f64::INFINITY)))
     }
 }
+
+/// Cosine of the angle from the normal of a surface up to which something is in front of it.
+const AHEAD: f64 = 0.7;
 
 /// Points from which walls are measured.
 const SAMPLES: usize = 20_000;

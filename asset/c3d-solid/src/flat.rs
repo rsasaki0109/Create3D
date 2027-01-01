@@ -3,6 +3,8 @@
 //! Only vertices that are surrounded by a plane are left out, so the surface, its edges, and
 //! the lines between colors stay exactly as they are.
 
+use std::collections::HashMap;
+
 use c3d_core::math::DVec2;
 use c3d_core::parallel::parallel_map;
 
@@ -21,9 +23,12 @@ const FEW: usize = 8;
 
 /// Join the triangles of flat faces of a large mesh.
 pub fn merge(mesh: &mut Indexed, cell: f64) {
-    if mesh.triangles.len() < MANY {
-        return;
+    if mesh.triangles.len() >= MANY {
+        simplify(mesh, cell);
     }
+}
+
+pub(crate) fn simplify(mesh: &mut Indexed, cell: f64) {
     for block in BLOCKS {
         pass(mesh, cell, cell * block);
     }
@@ -64,10 +69,11 @@ fn pass(mesh: &mut Indexed, cell: f64, block: f64) {
         let faces: Vec<u32> = faces.iter().map(|(_, face)| *face).collect();
         join(mesh, cell, &faces)
     });
+    let patches = without_twins(mesh, joined.into_iter().flatten().collect());
     let has_labels = !mesh.labels.is_empty();
     let mut keep = vec![true; mesh.triangles.len()];
     let mut added = Vec::new();
-    for patch in joined.into_iter().flatten() {
+    for patch in patches {
         let label = has_labels.then(|| mesh.labels[patch.old[0] as usize]);
         for face in patch.old {
             keep[face as usize] = false;
@@ -92,6 +98,48 @@ fn pass(mesh: &mut Indexed, cell: f64, block: f64) {
 struct Patch {
     old: Vec<u32>,
     new: Vec<[u32; 3]>,
+    /// The sides of the new triangles that are not on the border, lower number first.
+    cuts: Vec<(u32, u32)>,
+}
+
+fn sides([a, b, c]: [u32; 3]) -> [(u32, u32); 3] {
+    [(a, b), (b, c), (c, a)].map(|(a, b)| (a.min(b), a.max(b)))
+}
+
+/// Leave out patches with cuts between vertices that have a side between them elsewhere, as
+/// where a thin edge runs out. It would belong to more than two triangles.
+fn without_twins(mesh: &Indexed, mut patches: Vec<Patch>) -> Vec<Patch> {
+    loop {
+        let mut of: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut bad = vec![false; patches.len()];
+        let mut is_old = vec![false; mesh.triangles.len()];
+        for (i, patch) in patches.iter().enumerate() {
+            for cut in &patch.cuts {
+                bad[i] |= of.insert(*cut, i).is_some();
+            }
+            for face in &patch.old {
+                is_old[*face as usize] = true;
+            }
+        }
+        let stays = mesh.triangles.iter().zip(&is_old).filter(|(_, old)| !**old);
+        for side in stays.flat_map(|(t, _)| sides(*t)) {
+            if let Some(i) = of.get(&side) {
+                bad[*i] = true;
+            }
+        }
+        for (i, patch) in patches.iter().enumerate() {
+            for side in patch.new.iter().flat_map(|t| sides(*t)) {
+                if let Some(other) = of.get(&side).filter(|other| **other != i) {
+                    bad[*other] = true;
+                }
+            }
+        }
+        if !bad.contains(&true) {
+            return patches;
+        }
+        let mut bad = bad.into_iter();
+        patches.retain(|_| !bad.next().unwrap_or(false));
+    }
 }
 
 /// Find patches among a few faces.
@@ -107,10 +155,7 @@ fn join(mesh: &Indexed, cell: f64, faces: &[u32]) -> Vec<Patch> {
         .collect();
     // Sides, each with its face, so that a side and its opposite are next to each other.
     let mut sides: Vec<(u32, u32, usize)> = (0..faces.len())
-        .flat_map(|i| {
-            let [a, b, c] = corners(i);
-            [(a, b), (b, c), (c, a)].map(|(a, b)| (a.min(b), a.max(b), i))
-        })
+        .flat_map(|i| sides(corners(i)).map(|(a, b)| (a, b, i)))
         .collect();
     sides.sort_unstable();
     let beside = |a: u32, b: u32| {
@@ -174,10 +219,12 @@ fn join(mesh: &Indexed, cell: f64, faces: &[u32]) -> Vec<Patch> {
             DVec2::new(p.dot(u), p.dot(w))
         };
         let flat: Vec<DVec2> = ring.iter().map(flat).collect();
-        if let Some(new) = fill(&flat) {
+        if let Some((new, cuts)) = fill(&flat) {
+            let side = |[a, b]: [usize; 2]| (ring[a].min(ring[b]), ring[a].max(ring[b]));
             patches.push(Patch {
                 old: all.iter().map(|i| faces[*i]).collect(),
                 new: new.into_iter().map(|t| t.map(|i| ring[i])).collect(),
+                cuts: cuts.into_iter().map(side).collect(),
             });
         }
     }
@@ -207,12 +254,17 @@ fn ring(mut border: Vec<(u32, u32)>) -> Option<Vec<u32>> {
     (ring.len() == border.len()).then_some(ring)
 }
 
-/// Triangles between the corners of an outline, given counter-clockwise.
-fn fill(points: &[DVec2]) -> Option<Vec<[usize; 3]>> {
+/// Pairs of corners of an outline.
+type Cuts = Vec<[usize; 2]>;
+
+/// Triangles between the corners of an outline, given counter-clockwise, and the cuts between
+/// them.
+fn fill(points: &[DVec2]) -> Option<(Vec<[usize; 3]>, Cuts)> {
     /// What is smaller, in square cells, is no triangle.
     const LEAST: f64 = 1e-3;
     let mut rest: Vec<usize> = (0..points.len()).collect();
     let mut triangles = Vec::with_capacity(points.len());
+    let mut cuts = Vec::with_capacity(points.len());
     let turn =
         |a: usize, b: usize, c: usize| (points[b] - points[a]).perp_dot(points[c] - points[a]);
     let corner = |rest: &[usize], i: usize| {
@@ -242,7 +294,9 @@ fn fill(points: &[DVec2]) -> Option<Vec<[usize; 3]>> {
             }
         }
         let (_, i) = best?;
-        triangles.push(corner(&rest, i));
+        let [a, b, c] = corner(&rest, i);
+        triangles.push([a, b, c]);
+        cuts.push([a, c]);
         rest.remove(i);
     }
     let [a, b, c] = rest[..] else {
@@ -252,7 +306,7 @@ fn fill(points: &[DVec2]) -> Option<Vec<[usize; 3]>> {
         return None;
     }
     triangles.push([a, b, c]);
-    Some(triangles)
+    Some((triangles, cuts))
 }
 
 #[cfg(test)]
@@ -269,7 +323,8 @@ mod tests {
             let steps = a.distance(b) as usize;
             points.extend((0..steps).map(|i| a.lerp(b, i as f64 / steps as f64)));
         }
-        let triangles = fill(&points).expect("filled");
+        let (triangles, cuts) = fill(&points).expect("filled");
+        assert_eq!(cuts.len(), triangles.len() - 1);
         assert_eq!(triangles.len(), points.len() - 2);
         let area = triangles.iter().map(|t| {
             let [a, b, c] = t.map(|i| points[i]);

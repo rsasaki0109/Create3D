@@ -2372,3 +2372,22 @@ fn mistakes_in_shapes_with_names_are_explained() {
     let message = with(json!({ "my ball": ball }), json!("my ball"));
     assert!(message.contains("`my ball` is no name"), "{message}");
 }
+
+#[test]
+fn simpler_flat_faces_stay_closed_around_thin_edges() {
+    for turn in 0..24 {
+        let shape = json!({ "op": "difference", "children": [
+            { "op": "box", "size": [0.022, 0.004, 0.022] },
+            { "op": "thread", "form": "trapezoid", "diameter": 0.016, "pitch": 0.004,
+              "length": 0.006, "hole": true, "chamfer": "none", "rotate": [0, turn * 15, 0] }] });
+        let shape = crate::Shape::parse(shape, "shape", &no_meshes).expect("shape");
+        let solid = crate::mesher::polygonize(&shape, 100).expect("mesh");
+        let mut mesh = solid.mesh;
+        let before = crate::analyze::analyze_indexed(&mesh);
+        crate::flat::simplify(&mut mesh, solid.cell_size);
+        let after = crate::analyze::analyze_indexed(&mesh);
+        assert!(after.watertight, "{turn}: {}", after.bad_edges);
+        assert!(after.triangles * 2 < before.triangles);
+        assert!((after.volume / before.volume - 1.0).abs() < 1e-6);
+    }
+}

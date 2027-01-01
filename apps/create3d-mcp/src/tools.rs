@@ -248,8 +248,8 @@ pub fn definitions() -> Value {
                     "type": "array", "items": { "type": "string" } },
                     "description": "Pairs of parts, each with all that is attached to it and does not move against it. Returns the smallest `gap`, or 0 and the depth as `overlap`, where, and between which `pieces`; name such a piece to measure it alone" },
                 "facing": objects("{\"part\": name, \"to\": name, \"box\": [[x, y, z], [x, y, z]], \"time\": seconds}, \
-                    the latter two optional: how far the surface of `part` is from `to` wherever it faces \
-                    that, `farthest` and `median`. Shows whether a fit is too loose somewhere"),
+                    the latter two optional: how far the surface of `part` is from `to` wherever that is in front of it, \
+                    `farthest` and `median`. Shows whether a fit is too loose somewhere, with a box around just that fit"),
                 "animation": { "type": "string",
                     "description": "For `gaps` (smallest at any time, when, and `largest_gap`), `facing` and `boxes` with `time`, and `paths`" },
                 "boxes": objects("{\"parts\": [names], \"time\": seconds}, both optional: outer \
