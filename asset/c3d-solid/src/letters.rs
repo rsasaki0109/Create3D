@@ -54,6 +54,8 @@ impl Letter {
 /// Text as flat letters that do not touch each other.
 #[derive(Debug, Clone)]
 pub(crate) struct Letters {
+    /// What is written, empty for other outlines.
+    pub text: String,
     pub letters: Vec<Letter>,
     stroke: f64,
 }
@@ -145,8 +147,43 @@ impl Letters {
                 return Err("letters overlap: make `spacing` larger".into());
             }
         }
-        let stroke = STROKES[usize::from(bold)] * size;
-        Ok(Self { letters, stroke })
+        let (text, stroke) = (text.to_owned(), STROKES[usize::from(bold)] * size);
+        Ok(Self {
+            text,
+            letters,
+            stroke,
+        })
+    }
+
+    /// A circle with a radius of 1, of so many sides.
+    pub(crate) fn circle(sides: u32) -> Self {
+        let step = std::f64::consts::TAU / f64::from(sides);
+        let points = (0..sides).map(|i| DVec2::from_angle(f64::from(i) * step));
+        Self {
+            text: String::new(),
+            letters: vec![Letter::new(vec![Polygon::new(points.collect())])],
+            stroke: 2.0,
+        }
+    }
+
+    /// Smallest distance between two letters. None if there is only one.
+    pub(crate) fn gap(&self) -> Option<f64> {
+        let mut least: Option<f64> = None;
+        for (i, a) in self.letters.iter().enumerate() {
+            for b in &self.letters[i + 1..] {
+                let apart = (a.low - b.high).max(b.low - a.high).max(DVec2::ZERO);
+                if least.is_some_and(|least| apart.length() >= least) {
+                    continue;
+                }
+                let to = |a: &Letter, b: &Letter| {
+                    let points = a.outlines.iter().flat_map(|o| o.points());
+                    points.fold(f64::INFINITY, |least, p| least.min(b.distance(*p)))
+                };
+                let gap = to(a, b).min(to(b, a));
+                least = Some(least.map_or(gap, |least| least.min(gap)));
+            }
+        }
+        least
     }
 
     pub(crate) fn distance(&self, p: DVec2) -> f64 {
@@ -164,6 +201,7 @@ impl Letters {
         let letter =
             |letter: &Letter| Letter::new(letter.outlines.iter().map(|o| o.map(&change)).collect());
         Self {
+            text: self.text.clone(),
             letters: self.letters.iter().map(letter).collect(),
             stroke: self.stroke,
         }

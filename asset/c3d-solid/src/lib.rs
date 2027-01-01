@@ -56,6 +56,7 @@ pub use recipe::{
     DEFAULT_RESOLUTION, MAX_RESOLUTION, MIN_RESOLUTION,
 };
 pub use shape::{MeshSource, Shape};
+pub use stamp::TextReport;
 
 /// Failure to parse or build a recipe. Messages carry the JSON path of the fault.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -128,6 +129,9 @@ pub struct PartReport {
     /// What each `paint` and each colored cut covers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colors: Vec<ColorReport>,
+    /// All lines of text, whether put on, cut in, or painted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub texts: Vec<TextReport>,
     /// Problems worth fixing, such as features too small for the resolution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -211,9 +215,13 @@ fn build_part(part: &Part, key: &str, known: Option<&PartReport>) -> Result<Buil
     })
 }
 
+/// How often to build a part again without a text or hole that did not fit, before all are left
+/// in it.
+const RETRIES: usize = 2;
+
 fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport), SolidError> {
-    // Texts that have to go the usual way.
-    let mut left = HashSet::new();
+    // Texts and holes that have to go the usual way.
+    let (mut left, mut failed) = (HashSet::new(), 0);
     loop {
         let plan = stamp::plan(part, shape, &mut left);
         let built = match &plan {
@@ -221,9 +229,16 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
             None => mesh_solid(part, shape, &part.areas().collect::<Vec<_>>(), None)?,
         };
         match built {
-            Ok(built) => return Ok(built),
+            Ok((mesh, mut report)) => {
+                report.texts = stamp::texts(part, shape, plan.as_ref());
+                return Ok((mesh, report));
+            }
             Err(number) => left.insert(number),
         };
+        failed += 1;
+        if failed > RETRIES {
+            left.extend(0..usize::from(u16::MAX));
+        }
     }
 }
 
@@ -367,6 +382,7 @@ fn mesh_solid(
         max_deviation_at: (max_deviation > cell_size * 0.1).then(|| worst.to_array()),
         max_detail_loss,
         colors,
+        texts: Vec::new(),
         warnings,
     };
     Ok(Ok((mesh, report)))
