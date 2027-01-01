@@ -576,15 +576,16 @@ impl Shape {
         })
     }
 
-    /// Where tubes fold into themselves in plain sight, in words.
+    /// Where tubes fold into themselves and ends of lofts are sharp, in plain sight, in words.
     pub(crate) fn folds(&self, visible: &dyn Fn(Vec3, f64) -> bool) -> Vec<String> {
         let out = |p: Vec3| self.rotation * (p * self.scale) + self.at;
         let mut found = Vec::new();
-        if let Op::Tube(tube) = &self.op {
-            let seen = |p: Vec3, size: f64| visible(out(p), size * self.scale);
-            found.extend(tube.folds(&seen));
-        }
         let seen = |p: Vec3, size: f64| visible(out(p), size * self.scale);
+        match &self.op {
+            Op::Tube(tube) => found.extend(tube.folds(&seen)),
+            Op::Loft(loft) => found.extend(loft.folds(&seen)),
+            _ => {}
+        }
         for child in self.parts() {
             for fold in child.folds(&seen) {
                 if !found.contains(&fold) {
