@@ -42,8 +42,8 @@ pub use interference::{
 };
 pub use manifest::ProjectManifest;
 pub use measure::{
-    BoxReport, CapacityReport, GapReport, LineReport, LineSolid, Measure, PathReport, Pool,
-    ThicknessReport,
+    BoxReport, CapacityReport, FacingReport, GapReport, LineReport, LineSolid, Measure, PathReport,
+    Pool, ThicknessReport,
 };
 pub use model::{ModelBuildReport, ModelPartReport};
 pub use pointcloud::PointCloudImportReport;

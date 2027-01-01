@@ -299,7 +299,7 @@ Bolts, nuts, screw caps, lead screws, springs, augers.
   jars: 0.0012 at a `pitch` of 0.004. `starts` is the number of ridges side by side, and the way per
   turn is `pitch * starts`. `"left": true` for left-hand threads.
 - Parts with threads get the `resolution` they need by themselves. On parts over 0.1 m with small
-  holes this takes a while.
+  threads that takes some seconds. `measure` tells with `facing` how loose a fit is at most.
 - A `screw` joint turns and advances at once: keys and `limits` are degrees, and it finds the way per
   turn in the thread of its part, or takes `pitch` in meters, negative for left-hand. Positive turns
   advance along `axis`, unless the thread is left-hand.

@@ -37,6 +37,9 @@ AI agents can model without Blender.
 - **Shorter measurements** — lines tell colors only where they differ from that of the part, builds tell only what is not as it should be, and say which parts an exported file will put inside others
 - **Round ends of lofts** — `{"z": z, "round": true}` closes a `loft` like an ellipsoid, with the tip where it is smoothest; a single `"curve"` point does so with a tip of your choice, which used to be pointed and creased. A build tells where such an end is much sharper than the outline next to it
 - **Smoother lofts** — points of smooth outlines need not be at matching places any more, which used to leave ridges. Existing lofts of this kind change a little between their sections
+- **Loosest place of a fit** — `measure` tells with `facing` how far the surface of a part is from another one wherever it faces that, such as in threads and bearings, where `gaps` only tells the closest place
+- **Lines with names** — lines in `measure` take a `name` that the answer repeats, and each piece of material on them is `[part, entered, left, length]`, half as long as before
+- **Quicker large parts** — flat faces of finely resolved parts are simplified first: a plate of 200 x 200 mm with six M6 holes takes 5 s instead of 11 s
 - **Screw threads** — the `thread` shape makes rods and holes by size, such as `"M8"` or `"1/4-20"`, or by diameter and pitch, for bolts, nuts, jars, and lead screws. Ridges are turned to fit those of the other part, and sizes that do not fit are explained. A `screw` joint advances as it turns, and `geared` moves the nut of a lead screw
 - **Coils** — the `coil` shape winds a wire or any other section around an axis, for springs, spirals, and augers
 - **Fix** — building a model again without a part that has several joints failed

@@ -15,6 +15,7 @@ mod coil;
 mod decimate;
 mod expr;
 mod field;
+mod flat;
 mod gear;
 mod local;
 mod loft;
@@ -219,6 +220,7 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
             format!("the color of `{path}` is not seen: it is on no surface of the part")
         }));
     }
+    flat::merge(&mut fine, cell_size);
     let deviation = |mesh: &Indexed| {
         let centers = mesh.triangles.iter().map(|t| {
             let corners = t.iter().map(|&i| mesh.positions[i as usize]);

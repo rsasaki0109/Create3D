@@ -5,7 +5,8 @@ use base64::Engine;
 use c3d_core::math::{DVec3, Quat, Vec3};
 use c3d_core::{EntityId, UlidGenerator};
 use c3d_project::{
-    Clip, Focus, Held, Hold, Look, ModelBuildReport, Motion, Project, Reach, Recipe, Track, View,
+    Clip, Focus, Held, Hold, LineSolid, Look, ModelBuildReport, Motion, Project, Reach, Recipe,
+    Track, View,
 };
 use c3d_scene_ops::{apply_operations, SceneOperation};
 use c3d_scene_schema::{RobotJoint, RobotJointType, Transform};
@@ -246,8 +247,11 @@ pub fn definitions() -> Value {
                 "gaps": { "type": "array", "items": {
                     "type": "array", "items": { "type": "string" } },
                     "description": "Pairs of parts, each with all that is attached to it and does not move against it. Returns the smallest `gap`, or 0 and the depth as `overlap`, where, and between which `pieces`; name such a piece to measure it alone" },
+                "facing": objects("{\"part\": name, \"to\": name, \"box\": [[x, y, z], [x, y, z]], \"time\": seconds}, \
+                    the latter two optional: how far the surface of `part` is from `to` wherever it faces \
+                    that, `farthest` and `median`. Shows whether a fit is too loose somewhere"),
                 "animation": { "type": "string",
-                    "description": "For `gaps` (smallest at any time, when, and `largest_gap`), `boxes` with `time`, and `paths`" },
+                    "description": "For `gaps` (smallest at any time, when, and `largest_gap`), `facing` and `boxes` with `time`, and `paths`" },
                 "boxes": objects("{\"parts\": [names], \"time\": seconds}, both optional: outer \
                     size of the parts with everything attached to them, or of the whole scene"),
                 "thickness": objects("{\"part\": name, \"within\": [x, y, z, radius]}, the latter \
@@ -256,8 +260,10 @@ pub fn definitions() -> Value {
                     the latter two optional: the most that the surface `turn`s, in degrees, between places \
                     that far apart along it, the worst `spots`, and the `edges`, where it jumps. Cuts \
                     have edges too; \"shape\" instead of \"part\" asks about one of the recipe's `shapes`, uncut"),
-                "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z]}: each part met, with the \
-                    distances from the start where it is entered and left, and the `colors` there unless both are that of the part. With \"shape\": name, only one of the recipe's `shapes`"),
+                "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z], \"name\": any}, the latter optional and \
+                    repeated in the answer: each part met as [part, entered, left, length], the middle two as \
+                    distances from the start, and the `colors` there unless both are that of the part. \
+                    With \"shape\": name, only one of the recipe's `shapes`"),
                 "paths": objects("{\"part\": name, \"point\": [x, y, z] with every joint at 0, \
                     \"times\": [seconds]}, the latter optional: where the point is during `animation`, \
                     and how the part has `turned`, as axis times degrees"),
@@ -916,6 +922,8 @@ struct MeasureArgs {
     #[serde(default)]
     gaps: Vec<[String; 2]>,
     #[serde(default)]
+    facing: Vec<FacingArgs>,
+    #[serde(default)]
     boxes: Vec<BoxArgs>,
     #[serde(default)]
     thickness: Vec<ThicknessArgs>,
@@ -927,6 +935,16 @@ struct MeasureArgs {
     paths: Vec<PathArgs>,
     #[serde(default)]
     capacity: Vec<CapacityArgs>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FacingArgs {
+    part: String,
+    to: String,
+    #[serde(rename = "box")]
+    within: Option<[[f64; 3]; 2]>,
+    time: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -957,6 +975,7 @@ struct SmoothnessArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LineArgs {
+    name: Option<String>,
     shape: Option<String>,
     from: [f64; 3],
     to: [f64; 3],
@@ -977,8 +996,19 @@ struct CapacityArgs {
     level: Option<f64>,
 }
 
+/// A piece of material on a line, without names for its numbers, as there are many of them.
+fn short(solid: LineSolid) -> Value {
+    let [from, to] = solid.from_to;
+    let mut piece = json!([solid.part, from, to, solid.length]);
+    if let (Some(colors), Value::Array(piece)) = (solid.colors, &mut piece) {
+        piece.push(json!({ "colors": colors }));
+    }
+    piece
+}
+
 fn measure(args: MeasureArgs) -> ToolResult {
     let asked = args.gaps.len()
+        + args.facing.len()
         + args.boxes.len()
         + args.thickness.len()
         + args.smoothness.len()
@@ -987,13 +1017,17 @@ fn measure(args: MeasureArgs) -> ToolResult {
         + args.capacity.len();
     if asked == 0 {
         return Err(
-            "give `gaps`, `boxes`, `thickness`, `smoothness`, `lines`, `paths`, or `capacity`"
+            "give `gaps`, `facing`, `boxes`, `thickness`, `smoothness`, `lines`, `paths`, or `capacity`"
                 .into(),
         );
     }
-    let timed = args.boxes.iter().any(|around| around.time.is_some());
+    let timed = args.boxes.iter().any(|around| around.time.is_some())
+        || args.facing.iter().any(|facing| facing.time.is_some());
     if args.animation.is_some() && args.gaps.is_empty() && args.paths.is_empty() && !timed {
-        return Err("`animation` is only for `gaps`, `paths`, and `boxes` with a `time`".into());
+        return Err(
+            "`animation` is only for `gaps`, `paths`, and `facing` and `boxes` with a `time`"
+                .into(),
+        );
     }
     if !args.paths.is_empty() && args.animation.is_none() {
         return Err("`paths` needs `animation`".into());
@@ -1027,6 +1061,12 @@ fn measure(args: MeasureArgs) -> ToolResult {
         gaps.map(|[a, b]| answer(measure.gap([a, b], clip.as_ref())))
             .collect(),
     );
+    let facing = args.facing.iter().map(|facing| {
+        let within = facing.within.map(|corners| corners.map(DVec3::from));
+        let pose = clip.as_ref().zip(facing.time);
+        answer(measure.facing([&facing.part, &facing.to], within, pose))
+    });
+    add("facing", facing.collect());
     let boxes = args.boxes.iter().map(|around| {
         let parts: Vec<&str> = around.parts.iter().map(String::as_str).collect();
         let pose = clip.as_ref().zip(around.time);
@@ -1059,7 +1099,14 @@ fn measure(args: MeasureArgs) -> ToolResult {
                     Some(shape) => measure.shape_line(shape, from, to),
                     None => measure.line(from, to),
                 };
-                answer(found.map(|line| line.solid))
+                let pieces = match found {
+                    Ok(found) => found.solid.into_iter().map(short).collect(),
+                    Err(err) => json!({ "error": err.to_string() }),
+                };
+                match &line.name {
+                    Some(name) => json!({ "name": name, "solid": pieces }),
+                    None => pieces,
+                }
             })
             .collect(),
     );
