@@ -46,6 +46,7 @@ own origin), and `at: [x,y,z]`, applied in this order.
 | `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
 | `loft` | `sections: [{"z": z, "points": [[x,y],...]}, ...]`: a smooth surface through cross-sections |
 | `gear`, `rack` | see topic `gears`; do not draw teeth yourself |
+| `thread`, `coil` | screw threads, springs, augers, see topic `threads` |
 | `mesh` | an imported file, see topic `meshes` |
 | `union`, `intersect` | `children`, `smooth` |
 | `difference` | `children`: first minus all others, `smooth` |
@@ -141,9 +142,9 @@ For anything that moves; the other topics on moving parts build on it.
   `revolute` turns in degrees, counterclockwise when the axis points at you; `prismatic` slides in
   meters. `"limits": [-90, 90]` is optional.
 - For several ways to move, `joint` is a list with names. The first is next to the parent and carries
-  the others. Tracks then say which one they move, for example for a screw lid:
-  `"joint": [{ "name": "rise", "type": "prismatic", "axis": "y" }, { "name": "turn", "type": "revolute",
-  "axis": "y" }]` with `{ "part": "lid", "joint": "turn", "keys": [[0, 0], [3, 1080]] }`.
+  the others. Tracks then say which one they move, for example for a drill:
+  `"joint": [{ "name": "feed", "type": "prismatic", "axis": "y" }, { "name": "spin", "type": "revolute",
+  "axis": "y" }]` with `{ "part": "drill", "joint": "spin", "keys": [[0, 0], [3, 1080]] }`.
 - A part without a `shape` is invisible. With a `joint`, it carries several parts that move as one:
   give them this `parent` and no `joint`.
 - Copies of `repeat` move on their own, unlike those of `polar_array`. If the `parent` is also
@@ -155,7 +156,8 @@ For anything that moves; the other topics on moving parts build on it.
 - `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
   as `center + swing * sin(...)`, with whole `cycles` per clip.
 - Do not compute keys that follow from others: `reach` moves a point and works out the joints,
-  `pin` makes linkages follow, `geared` gears, belts, and screws; see the topics.
+  `pin` makes linkages follow, `geared` gears and belts, a `screw` joint advances as it turns;
+  see the topics.
 - Tools call the animation `<recipe name>.<animation name>`. Look at it with `render`, then call
   `check_motion`, with the animation for collisions in it, and without for how far each joint can go; set
   `limits` to that. `touches` gives the exact value at which parts meet, such as a hammer and its
@@ -225,7 +227,7 @@ the joints in the loop follow whatever moves one of them. Do not compute their k
 
 ## Topic `gears`: `gear`, `rack`, `geared`
 
-Teeth and trains of gears, belts, chains, screws.
+Teeth and trains of gears, belts, chains.
 
 ```json
 { "name": "pinion", "joint": { "type": "revolute", "axis": "z" },
@@ -255,8 +257,6 @@ Teeth and trains of gears, belts, chains, screws.
 ```json
 { "name": "planet", "repeat": 3, "parent": "carrier", "geared": [{ "to": "sun" }, { "to": "ring" }], ... }
 { "name": "pulley", "geared": { "to": "motor", "ratio": 0.5 }, ... }
-{ "name": "lid", "geared": { "to": "lid", "joint": "rise", "to_joint": "turn", "ratio": "=0.004 / 360" },
-  "joint": [{ "name": "rise", "type": "prismatic", "axis": "y" }, { "name": "turn", "type": "revolute", "axis": "y" }], ... }
 ```
 
 - Between parts with a `gear` or `rack`, `{ "to": ... }` is enough. The gears that fit are found, also
@@ -264,13 +264,54 @@ Teeth and trains of gears, belts, chains, screws.
   wrong if gears do not fit.
 - Every gear needs a `revolute` joint `at` its center, a rack a `prismatic` one, unless it stands
   still. Then give a track to one joint of the train, and the others follow, linkages with `pin` as well.
-- With `ratio`, for belts, chains, bevel and worm gears, screws, or two jaws, this joint moves by
+- With `ratio`, for belts, chains, bevel and worm gears, or two jaws, this joint moves by
   `ratio` times the value of the other, in degrees or meters. Negative turns the other way. Teeth are not
   fitted then. For parts with a list of joints, `joint` (of this part) and `to_joint` name them.
 - Planetary gears: put the planets on a carrier and gear them to sun and ring. Two of sun, carrier,
   and ring decide the third: leave out the `joint` of what stands still, or give it
   `"keys": [[0, 0]]`. The teeth of the ring are `sun + 2 * planet`, and for even spacing
   `sun + ring` must be divisible by the number of planets.
+
+## Topic `threads`: `thread`, `coil`, `screw`
+
+Bolts, nuts, screw caps, lead screws, springs, augers.
+
+```json
+{ "name": "bolt", "shape": { "op": "union", "children": [
+    { "op": "cylinder", "radius": 0.0065, "height": 0.008, "at": [0, -0.004, 0] },
+    { "op": "thread", "size": "M8", "length": 0.03, "at": [0, 0.015, 0], "chamfer": "top" }] } },
+{ "name": "nut", "joint": { "type": "screw", "axis": "y" }, "shape": { "op": "difference", "children": [
+    { "op": "cylinder", "radius": 0.0075, "height": 0.0068, "at": [0, 0.02, 0] },
+    { "op": "thread", "size": "M8", "length": 0.0068, "hole": true, "at": [0, 0.02, 0] }] } }
+{ "part": "nut", "keys": [[0, 0], [2, -1080]], "ease": "linear" }
+```
+
+- A `thread` is a full rod along Y, ridges included. `size` is metric (`"M8"`, or `"M8x1"` with another
+  pitch in millimeters) or in inches (`"1/4-20"`); else give `diameter` over the ridges and `pitch`.
+- `"hole": true` makes what to subtract for the hole of such a rod. Give it the same size, not a larger
+  one: room is added, `gap` wide, by default 0.04 pitches; for 3D printing about 0.0002.
+- Ends are cut off at 45 degrees, and those of holes widened. So make a hole exactly as long as the
+  material is thick. `chamfer` says where: `both` (default), `top`, `bottom`, `none`. An end in solid
+  material, such as the bottom of a blind hole, needs none.
+- Ridges of a rod are turned to fit its hole in another part on the same axis, wherever both are. Threads
+  that cannot fit are an error.
+- `"form": "trapezoid"` is for lead screws and vises. `depth` makes lower ridges, as on bottles and
+  jars: 0.0012 at a `pitch` of 0.004. `starts` is the number of ridges side by side, and the way per
+  turn is `pitch * starts`. `"left": true` for left-hand threads.
+- Parts with threads get the `resolution` they need by themselves. On parts over 0.1 m with small
+  holes this takes a while.
+- A `screw` joint turns and advances at once: keys and `limits` are degrees, and it finds the way per
+  turn in the thread of its part, or takes `pitch` in meters, negative for left-hand. Positive turns
+  advance along `axis`, unless the thread is left-hand.
+- Lead screws: a screw that only turns (`revolute`) moves a nut that only slides (`prismatic`) with
+  `"geared": { "to": "screw" }` on the nut.
+- A `coil` winds around Y from the bottom, where it starts toward +X: `{ "op": "coil", "radius": 0.01,
+  "height": 0.04, "turns": 7, "wire_radius": 0.001 }`. `radius` and `height` are those of the center
+  line, `"radius": [0.015, 0.005]` is a cone, `"height": 0` with two radii a flat spiral. `left` as
+  above, `"round_ends": true` for round ends.
+- Instead of `wire_radius`, `points` give another section, upright, with x away from `radius` and y up:
+  `[[-0.001, -0.001], [0.02, -0.001], [0.02, 0.001], [-0.001, 0.001]]` is an auger on a shaft that it
+  reaches into. `taper` is the angle over which the section grows at each end, for a ridge that runs out.
 
 ## Topic `held`: pick up, carry, put down
 

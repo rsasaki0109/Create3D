@@ -125,6 +125,8 @@ cargo run --release -p create3d-cli -- check-motion --project /tmp/walker.c3d --
   the keys of what drives them, multiplied by the ratio, so there is no error to add up. What is said
   about pins above goes for gears as well. `samples/recipes/planetary.json` and `clock.json` show both
   kinds of gear train. Bevel and worm gears have a `ratio`, but no shape of their own yet.
+- `thread` makes bolts, nuts, caps, and lead screws whose ridges fit into each other, and a `screw`
+  joint advances as it turns. `samples/recipes/vise.json` shows a lead screw.
 
 - `held` lets a part move with another for a while and then stay where it was left. Its place is
   computed from the grips up to that moment, so renders, exports, and checks agree. GLB and USD get

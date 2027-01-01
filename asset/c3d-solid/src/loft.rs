@@ -709,8 +709,8 @@ impl Loft {
             Some(format!(
                 "a loft is sharp at its {} round end: at [{x:.4}, {y:.4}, {z:.4}] of its \
                  `sections` it bends with a radius of {:.5} m, the outline next to it with at \
-                 least {:.5} m. {} the outline next to it farther from the end, or leave \
-                 that out.",
+                 least {:.5} m. {} the outline next to it farther from the end or leave it \
+                 out. If a side is cut off flat, let the outlines go farther down below the cut.",
                 if is_last { "last" } else { "first" },
                 bend.radius,
                 bend.beside,

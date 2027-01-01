@@ -1,0 +1,80 @@
+{
+  "name": "vise",
+  "parameters": { "h": 0.032, "block": 0.02, "pitch": 0.003, "starts": 2, "turn": "=360 * (0.039 - block) / (pitch * starts)" },
+  "resolution": 128,
+  "parts": [
+    {
+      "name": "body", "color": [0.05, 0.13, 0.28], "roughness": 0.4,
+      "shape": { "op": "difference", "children": [
+        { "op": "union", "smooth": 0.006, "children": [
+          { "op": "box", "size": [0.16, 0.012, 0.07], "round": 0.002, "at": [0.005, 0.006, 0] },
+          { "op": "box", "size": [0.022, 0.056, 0.07], "round": 0.002, "at": [-0.053, 0.028, 0] },
+          { "op": "box", "size": [0.014, 0.046, 0.04], "round": 0.002, "at": [0.07, 0.023, 0] } ] },
+        { "op": "cylinder", "radius": 0.0062, "height": 0.03, "rotate": [0, 0, 90], "at": [0.07, "=h", 0] },
+        { "op": "linear_array", "count": 2, "step": [0, 0, 0.05], "at": [0.05, 0, -0.025],
+          "child": { "op": "cylinder", "radius": 0.0035, "height": 0.05 } }
+      ] }
+    },
+    {
+      "name": "plate", "color": [0.75, 0.76, 0.78], "metallic": 1, "roughness": 0.35,
+      "shape": { "op": "box", "size": [0.003, 0.036, 0.066], "round": 0.0005, "at": [-0.0405, 0.0365, 0] }
+    },
+    {
+      "name": "jaw", "color": [0.05, 0.13, 0.28], "roughness": 0.4,
+      "joint": { "type": "prismatic", "axis": "x" }, "geared": { "to": "screw" },
+      "shape": { "op": "difference", "children": [
+        { "op": "union", "smooth": 0.004, "children": [
+          { "op": "box", "size": [0.016, 0.0435, 0.07], "round": 0.002, "at": [0.011, 0.03425, 0] },
+          { "op": "cylinder", "radius": 0.012, "height": 0.03, "round": 0.001, "rotate": [0, 0, 90], "at": [0.018, "=h", 0] } ] },
+        { "op": "thread", "form": "trapezoid", "diameter": 0.012, "pitch": "=pitch", "starts": "=starts", "length": 0.033, "hole": true,
+          "rotate": [0, 0, -90], "at": [0.0165, "=h", 0] }
+      ] }
+    },
+    {
+      "name": "jaw_plate", "parent": "jaw", "color": [0.75, 0.76, 0.78], "metallic": 1, "roughness": 0.35,
+      "shape": { "op": "difference", "children": [
+        { "op": "box", "size": [0.003, 0.036, 0.066], "round": 0.0005, "at": [0.0015, 0.0365, 0] },
+        { "op": "cylinder", "radius": 0.0075, "height": 0.02, "rotate": [0, 0, 90], "at": [0, "=h", 0] } ] }
+    },
+    {
+      "name": "screw", "color": [0.8, 0.8, 0.82], "metallic": 1, "roughness": 0.25,
+      "joint": { "type": "revolute", "axis": "x", "at": [0, "=h", 0] },
+      "shape": { "op": "union", "rotate": [0, 0, -90], "at": [0, "=h", 0], "children": [
+        { "op": "thread", "form": "trapezoid", "diameter": 0.012, "pitch": "=pitch", "starts": "=starts", "length": 0.062, "at": [0, 0.029, 0] },
+        { "op": "cylinder", "radius": 0.0058, "height": 0.03, "at": [0, 0.071, 0] },
+        { "op": "cylinder", "radius": 0.0095, "height": 0.003, "round": 0.0005, "at": [0, 0.061, 0] },
+        { "op": "difference", "children": [
+          { "op": "cylinder", "radius": 0.0095, "height": 0.022, "round": 0.0015, "at": [0, 0.0895, 0] },
+          { "op": "cylinder", "radius": 0.0035, "height": 0.03, "rotate": [90, 0, 0], "at": [0, 0.0935, 0] } ] }
+      ] }
+    },
+    {
+      "name": "handle", "parent": "screw", "color": [0.8, 0.8, 0.82], "metallic": 1, "roughness": 0.25,
+      "shape": { "op": "union", "at": [0.0935, "=h", 0.012], "children": [
+        { "op": "cylinder", "radius": 0.0033, "height": 0.08, "rotate": [90, 0, 0] },
+        { "op": "sphere", "radius": 0.006, "at": [0, 0, 0.04], "color": [0.6, 0.03, 0.02], "metallic": 0 },
+        { "op": "sphere", "radius": 0.006, "at": [0, 0, -0.04], "color": [0.6, 0.03, 0.02], "metallic": 0 } ] }
+    },
+    {
+      "name": "block", "color": [0.83, 0.58, 0.24], "metallic": 1, "roughness": 0.3,
+      "shape": { "op": "difference", "children": [
+        { "op": "box", "size": ["=block", 0.02, 0.03], "round": 0.001, "at": ["=-0.039 + block / 2", 0.052, 0] },
+        { "op": "thread", "size": "M8", "length": 0.02, "hole": true, "at": ["=-0.039 + block / 2", 0.052, 0] } ] }
+    },
+    {
+      "name": "bolt", "color": [0.25, 0.26, 0.28], "metallic": 1, "roughness": 0.35,
+      "joint": { "type": "screw", "axis": "y", "at": ["=-0.039 + block / 2", 0, 0] },
+      "shape": { "op": "union", "at": ["=-0.039 + block / 2", 0.062, 0], "children": [
+        { "op": "intersect", "children": [
+          { "op": "extrude", "height": 0.0055, "rotate": [90, 0, 0], "at": [0, 0.00275, 0],
+            "points": [[0.0075, 0], [0.00375, 0.0065], [-0.00375, 0.0065], [-0.0075, 0], [-0.00375, -0.0065], [0.00375, -0.0065]] },
+          { "op": "cone", "radius_bottom": 0.0155, "radius_top": 0.0063, "height": 0.0055, "at": [0, 0.00275, 0] } ] },
+        { "op": "thread", "size": "M8", "length": 0.018, "chamfer": "bottom", "at": [0, -0.009, 0] } ] }
+    }
+  ],
+  "animations": [
+    { "name": "work", "duration": 8, "tracks": [
+      { "part": "screw", "keys": [[0, 0], [3, "=turn"], [6, "=turn"], [8, 0]] },
+      { "part": "bolt", "keys": [[0, 1800], [3, 1800], [5.5, 0], [6, 0], [8, 0]] } ] }
+  ]
+}
