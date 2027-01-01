@@ -561,6 +561,37 @@ fn exports_can_be_checked() {
 }
 
 #[test]
+fn nothing_is_told_twice() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("rack.c3d");
+    let mut client = Client::start();
+    let mut build = |width: f64| {
+        let slat = json!({ "op": "box", "size": [0.01, 0.1, width], "at": [-0.08, 0, 0] });
+        let recipe = json!({ "name": "rack", "parts": [{ "name": "slats", "shape":
+            { "op": "linear_array", "child": slat, "count": 9, "step": [0.02, 0, 0] } }] });
+        let build = json!({ "project": project, "size": 128, "recipe": recipe });
+        let answer = client.call("model_build", build).expect("build");
+        answer
+            .as_array()
+            .expect("contents")
+            .iter()
+            .any(|content| content["type"] == "image")
+    };
+    assert!(build(0.05));
+    assert!(!build(0.05));
+    assert!(!build(0.05001));
+    assert!(build(0.08));
+    let line =
+        json!({ "project": project, "lines": [{ "from": [-0.2, 0, 0], "to": [0.2, 0, 0] }] });
+    let found = client.call("measure", line).expect("measure");
+    let found: Value =
+        serde_json::from_str(found[0]["text"].as_str().expect("text")).expect("json");
+    let expected =
+        json!([[{ "repeat": 9, "step": 0.02, "first": [["slats", 0.115, 0.125, 0.01]] }]]);
+    assert_eq!(found["lines"], expected);
+}
+
+#[test]
 fn the_reference_comes_in_parts() {
     let mut client = Client::start();
     let mut read = |arguments: Value| {
@@ -568,7 +599,8 @@ fn the_reference_comes_in_parts() {
         Ok::<_, String>(answer[0]["text"].as_str().expect("text").to_string())
     };
     let topics = [
-        "motion", "reach", "linkages", "gears", "held", "vessels", "textures", "meshes",
+        "lofts", "motion", "reach", "linkages", "gears", "threads", "held", "vessels", "textures",
+        "meshes", "robots",
     ];
     let basics = read(json!({})).expect("basics");
     for topic in topics {

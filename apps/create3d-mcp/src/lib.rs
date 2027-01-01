@@ -8,6 +8,7 @@
 // Exported names are what JavaScript calls. Other unsafe code is only in `memory`.
 #![allow(unsafe_code)]
 
+mod brief;
 #[cfg(any(target_family = "wasm", test))]
 mod memory;
 mod tools;
