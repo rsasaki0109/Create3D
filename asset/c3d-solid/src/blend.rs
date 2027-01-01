@@ -9,8 +9,9 @@ use c3d_core::math::Length;
 use crate::seam::{Seam, Share};
 use crate::Vec3;
 
-/// Steps for directions, in widths.
-const STEP: f64 = 1e-3;
+/// Steps for directions, in widths. Curves are traced by short lines, and smaller steps see
+/// every bend between those.
+const STEP: f64 = 2e-2;
 
 /// How neighbors in a list of children are joined.
 #[derive(Debug, Clone, Default)]

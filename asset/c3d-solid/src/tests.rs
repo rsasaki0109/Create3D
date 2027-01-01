@@ -2786,3 +2786,39 @@ fn round_loft_ends_by_hollow_outlines_point_to_inflate() {
     let warnings = built.report.warnings.join(" ");
     assert!(warnings.contains("`inflate`"), "{warnings}");
 }
+
+#[test]
+fn blends_with_curved_profiles_are_smooth() {
+    let recipe = Recipe::from_value(json!({ "name": "m", "parts": [{ "name": "k", "shape":
+        { "op": "union", "smooth": 0.0015, "children": [
+            { "op": "cylinder", "radius": 0.008, "height": 0.03, "at": [0, 0.025, 0] },
+            { "op": "revolve", "points": [[0, 0.001], [0.0152, 0.001], [0.016, 0.003, "curve"],
+                [0.0135, 0.007, "curve"], [0.011, 0.01, "curve"], [0.0125, 0.013, "curve"],
+                [0.011, 0.016, "curve"], [0.008, 0.0176, "curve"], [0, 0.0182]] }] } }] }))
+    .expect("recipe");
+    let parts = recipe.parts(&|_| unreachable!()).expect("parts");
+    let shape = parts[0].shape.as_ref().expect("shape");
+    // Heights of the surface along a line outward through the blend.
+    let heights: Vec<f64> = (0..80)
+        .map(|n| {
+            let r = 0.0083 + 0.00002 * f64::from(n);
+            let (mut low, mut high) = (0.0165, 0.0200);
+            for _ in 0..50 {
+                let y = (low + high) * 0.5;
+                if shape.distance(crate::Vec3::new(r, y, 0.0)) < 0.0 {
+                    low = y;
+                } else {
+                    high = y;
+                }
+            }
+            low
+        })
+        .collect();
+    let slopes: Vec<f64> = heights
+        .windows(2)
+        .map(|h| (h[1] - h[0]) / 0.00002)
+        .collect();
+    let bend = slopes.windows(2).map(|s| (s[1] - s[0]).abs());
+    let most = bend.fold(0.0, f64::max);
+    assert!(most < 0.06, "{most}");
+}
