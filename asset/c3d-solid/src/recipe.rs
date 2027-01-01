@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use crate::gear::Contact;
 use crate::paint::Area;
 use crate::shape::Named;
+use crate::thread::PlacedThread;
 use crate::{expr, MeshSource, Shape, SolidError, Vec3};
 
 /// Grid cells along the longest axis when a recipe does not say.
@@ -20,6 +21,8 @@ pub const MIN_RESOLUTION: u32 = 8;
 /// Finest accepted resolution.
 pub const MAX_RESOLUTION: u32 = 320;
 const MAX_PARTS: usize = 256;
+/// So many make all of a thread clean.
+const CELLS_PER_PITCH: f64 = 8.0;
 
 /// A parametric model as written by its author, expressions included.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,6 +70,8 @@ pub struct Part {
     pub gearings: Vec<PartGearing>,
     /// What it is geared to, as written.
     geared: Vec<RawGeared>,
+    /// Joints that turn and go along their axis at once.
+    screws: Vec<Screw>,
     /// Point that the part moves around: that of its own joint, or else of the closest part
     /// that carries it and has one.
     pub pivot: Vec3,
@@ -174,11 +179,31 @@ impl JointKind {
 struct RawJoint {
     name: Option<String>,
     #[serde(rename = "type")]
-    kind: JointKind,
+    kind: RawKind,
     #[serde(default)]
     at: [f64; 3],
     axis: Value,
     limits: Option<[f64; 2]>,
+    pitch: Option<f64>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum RawKind {
+    Revolute,
+    Prismatic,
+    Screw,
+}
+
+/// A `screw` joint is two: one that slides, on an invisible part, and one that turns.
+#[derive(Debug, Clone)]
+struct Screw {
+    /// Names of the parts with these joints.
+    slides: String,
+    turns: String,
+    /// Way per turn, if given.
+    pitch: Option<f64>,
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -385,6 +410,9 @@ impl Recipe {
                     .map_err(|err| {
                         SolidError::new(err.path, format!("part `{}`: {}", raw.name, err.message))
                     })?;
+                let resolution = shape
+                    .as_ref()
+                    .map_or(resolution, |shape| for_threads(shape, resolution));
                 let paint = raw.paint.into_iter().enumerate().map(|(i, value)| {
                     let path = format!("{path}.paint[{i}]");
                     if shape.is_none() {
@@ -415,35 +443,29 @@ impl Recipe {
                     pins: Vec::new(),
                     gearings: Vec::new(),
                     geared: Vec::new(),
+                    screws: Vec::new(),
                     pivot: Vec3::ZERO,
                     source,
                     copy: copy.map(|i| (base, i)),
                     joints: Vec::new(),
                     path,
                 };
-                match raw.joint {
-                    Some(Value::Array(joints)) => {
-                        for carrier in chain(&mut part, joints)? {
-                            if !names.insert(carrier.name.clone()) {
-                                return Err(SolidError::new(
-                                    carrier.path,
-                                    format!(
-                                        "this joint needs an invisible part `{}`, but there is \
-                                         a part with that name; rename one",
-                                        carrier.name
-                                    ),
-                                ));
-                            }
-                            parts.push(carrier);
-                        }
+                let joints = match raw.joint {
+                    Some(Value::Array(joints)) => (joints, true),
+                    joint => (joint.into_iter().collect(), false),
+                };
+                for carrier in chain(&mut part, joints.0, joints.1)? {
+                    if !names.insert(carrier.name.clone()) {
+                        return Err(SolidError::new(
+                            carrier.path,
+                            format!(
+                                "this joint needs an invisible part `{}`, but there is a part \
+                                 with that name; rename one",
+                                carrier.name
+                            ),
+                        ));
                     }
-                    Some(joint) => {
-                        let (name, joint) = parse_joint(joint, &format!("{}.joint", part.path))?;
-                        part.joint = Some(joint);
-                        part.joints
-                            .extend(name.map(|name| (name, part.name.clone())));
-                    }
-                    None => {}
+                    parts.push(carrier);
                 }
                 part.pins = one_or_more(raw.pin, &format!("{}.pin", part.path), parse_pin)?;
                 part.geared = one_or_more(
@@ -471,6 +493,8 @@ impl Recipe {
         }
         resolve_parents(&mut parts)?;
         resolve_pins(&mut parts)?;
+        mesh_threads(&mut parts)?;
+        resolve_screws(&mut parts)?;
         mesh_gears(&mut parts)?;
         Ok(parts)
     }
@@ -729,32 +753,31 @@ impl Part {
     }
 }
 
-/// Give a part several joints, and return the invisible parts that carry it by them.
-fn chain(part: &mut Part, joints: Vec<Value>) -> Result<Vec<Part>, SolidError> {
+/// Raise the resolution of a part to what its threads need, as far as the grid does not get
+/// larger than it can be without them.
+fn for_threads(shape: &Shape, resolution: u32) -> u32 {
+    let pitches = shape.threads().into_iter().map(|thread| thread.pitch());
+    let finest = pitches.fold(f64::INFINITY, f64::min);
+    let (low, high) = shape.bounds();
+    let size = (high - low).max_element();
+    let wanted = (size / finest * CELLS_PER_PITCH).ceil();
+    if wanted <= f64::from(resolution) || finest.is_infinite() {
+        return resolution;
+    }
+    let share = (high - low) / size;
+    let most = f64::from(MAX_RESOLUTION) / (share.x * share.y * share.z).cbrt();
+    let most = most.min(f64::from(MAX_RESOLUTION * 4)).floor();
+    resolution.max(wanted.min(most) as u32)
+}
+
+/// Give a part its joints, and return the invisible parts that carry it by all but the last.
+fn chain(part: &mut Part, joints: Vec<Value>, listed: bool) -> Result<Vec<Part>, SolidError> {
     let list = format!("{}.joint", part.path);
-    if joints.is_empty() {
+    if joints.is_empty() && listed {
         return Err(SolidError::new(list, "must not be an empty list"));
     }
     let mut carriers: Vec<Part> = Vec::new();
-    let last = joints.len() - 1;
-    for (index, value) in joints.into_iter().enumerate() {
-        let path = format!("{list}[{index}]");
-        let (name, joint) = parse_joint(value, &path)?;
-        let name = name
-            .filter(|name| valid_name(name) && part.joints.iter().all(|(other, _)| other != name))
-            .ok_or_else(|| {
-                SolidError::new(
-                    &path,
-                    "each joint in a list needs its own `name` of letters, digits, `-` or `_`, \
-                     for animations to use",
-                )
-            })?;
-        let joint = Some(joint);
-        if index == last {
-            part.joint = joint;
-            part.joints.push((name, part.name.clone()));
-            break;
-        }
+    let mut carry = |part: &mut Part, name: &str, joint: Joint, path: &str| {
         // As for all copies, the number comes last.
         let copy = part
             .copy
@@ -768,17 +791,65 @@ fn chain(part: &mut Part, joints: Vec<Value>) -> Result<Vec<Part>, SolidError> {
             shape: None,
             paint: Vec::new(),
             source: String::new(),
-            joint,
+            joint: Some(joint),
             copy,
             joints: Vec::new(),
             pins: Vec::new(),
             geared: Vec::new(),
-            path,
+            screws: Vec::new(),
+            path: path.into(),
             ..part.clone()
         };
-        part.parent = Some(carrier.name.clone());
-        part.joints.push((name, carrier.name.clone()));
+        let name = carrier.name.clone();
+        part.parent = Some(name.clone());
         carriers.push(carrier);
+        name
+    };
+    let count = joints.len();
+    for (index, value) in joints.into_iter().enumerate() {
+        let path = if listed {
+            format!("{list}[{index}]")
+        } else {
+            list.clone()
+        };
+        let RecipeJoint { name, joint, screw } = parse_joint(value, &path)?;
+        let fresh =
+            |name: &String| valid_name(name) && part.joints.iter().all(|(other, _)| other != name);
+        if listed && !name.as_ref().is_some_and(fresh) {
+            return Err(SolidError::new(
+                &path,
+                "each joint in a list needs its own `name` of letters, digits, `-` or `_`, \
+                 for animations to use",
+            ));
+        }
+        let slides = screw.map(|pitch| {
+            let slide = Joint {
+                kind: JointKind::Prismatic,
+                limits: None,
+                ..joint.clone()
+            };
+            let name = match &name {
+                Some(name) if listed => format!("{name}_advance"),
+                _ => "advance".into(),
+            };
+            (carry(part, &name, slide, &path), pitch)
+        });
+        let holder = if index + 1 == count {
+            part.joint = Some(joint);
+            part.name.clone()
+        } else {
+            let name = name.as_deref().unwrap_or_default();
+            carry(part, name, joint, &path)
+        };
+        if let Some((slides, pitch)) = slides {
+            part.screws.push(Screw {
+                slides,
+                turns: holder.clone(),
+                pitch,
+                path,
+            });
+        }
+        part.joints.extend(name.map(|name| (name, holder)));
     }
     Ok(carriers)
 }
@@ -1001,6 +1072,162 @@ fn resolve_pins(parts: &mut [Part]) -> Result<(), SolidError> {
     Ok(())
 }
 
+/// Put the ridges of rods into the grooves of the holes that they are in, or in line with.
+fn mesh_threads(parts: &mut [Part]) -> Result<(), SolidError> {
+    let threads = |parts: &[Part], part: usize| {
+        let shape = parts[part].shape.as_ref();
+        shape.map(Shape::threads).unwrap_or_default()
+    };
+    let all: Vec<(usize, usize, PlacedThread)> = (0..parts.len())
+        .flat_map(|part| {
+            let found = threads(parts, part).into_iter().enumerate();
+            found.map(move |(index, thread)| (part, index, thread))
+        })
+        .collect();
+    let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+    for (a, (part, _, rod)) in all.iter().enumerate() {
+        for (b, (other, _, hole)) in all.iter().enumerate() {
+            if rod.is_hole() || part == other || !rod.mates(hole) {
+                continue;
+            }
+            let apart = rod.apart(hole);
+            match rod.misfit(hole) {
+                None => pairs.push((a, b, apart)),
+                Some(reason) if apart == 0.0 => {
+                    return Err(SolidError::new(
+                        format!("{}.shape", parts[*part].path),
+                        format!(
+                            "the thread of `{}` does not fit that of `{}`: {reason}",
+                            parts[*part].name, parts[*other].name
+                        ),
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    // Those that are in each other matter most.
+    pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut settled: BTreeSet<usize> = BTreeSet::new();
+    while !pairs.is_empty() {
+        let next = pairs
+            .iter()
+            .position(|(a, b, _)| settled.contains(a) != settled.contains(b));
+        let (rod, hole, _) = pairs.remove(next.unwrap_or(0));
+        let (moved, fixed) = if settled.contains(&rod) {
+            (hole, rod)
+        } else {
+            (rod, hole)
+        };
+        settled.insert(fixed);
+        if !settled.insert(moved) {
+            continue;
+        }
+        let [own, other] = [moved, fixed].map(|thread| {
+            let (part, index, _) = all[thread];
+            threads(parts, part).swap_remove(index)
+        });
+        let shift = own.shift_onto(&other);
+        let (part, index, _) = all[moved];
+        let part = &mut parts[part];
+        let shape = part.shape.as_mut().expect("has threads");
+        shape.threads_mut()[index].shift_by(shift);
+        // Moved ridges are part of the shape.
+        part.source += &format!("\nthread {index} moved by {shift:e}");
+    }
+    Ok(())
+}
+
+/// Tie together the two joints of each screw.
+fn resolve_screws(parts: &mut [Part]) -> Result<(), SolidError> {
+    for index in 0..parts.len() {
+        for screw in std::mem::take(&mut parts[index].screws) {
+            let fail = |message: &str| SolidError::new(&screw.path, message);
+            let joint = parts.iter().find(|part| part.name == screw.turns);
+            let joint = joint.and_then(|part| part.joint.as_ref());
+            let joint = joint.expect("made together with the screw");
+            let threads = parts[index].shape.as_ref().map(Shape::threads);
+            let own = threads.unwrap_or_default().into_iter();
+            let mut rises = own
+                .filter(|thread| thread.is_about(joint.at, joint.axis))
+                .map(|thread| thread.rise());
+            let rise =
+                match (screw.pitch, rises.next()) {
+                    (Some(pitch), _) => pitch / std::f64::consts::TAU,
+                    (None, Some(rise)) => {
+                        if rises.any(|other| (other - rise).abs() > 1e-6 * rise.abs()) {
+                            return Err(fail(
+                            "the part has several threads about this axis; give `pitch`, the way \
+                             per turn in meters, negative for left-hand threads",
+                        ));
+                        }
+                        rise
+                    }
+                    (None, None) => return Err(fail(
+                        "give `pitch`, the way per turn in meters, as the part has no `thread` \
+                         about this axis; check `at` and `axis` if it should have",
+                    )),
+                };
+            let part = &mut parts[index];
+            part.gearings.push(PartGearing {
+                to: part.name.clone(),
+                terms: vec![(screw.slides, 1.0), (screw.turns, -rise)],
+            });
+        }
+    }
+    Ok(())
+}
+
+/// How the joints of two parts go along with each other through their threads.
+fn thread_terms(
+    parts: &[Part],
+    sides: [usize; 2],
+    threads: [&[PlacedThread]; 2],
+) -> Result<Vec<(String, f64)>, String> {
+    let names = sides.map(|side| &parts[side].name);
+    let pairs = threads[0]
+        .iter()
+        .flat_map(|a| threads[1].iter().map(move |b| (a, b)));
+    let fits = |(a, b): &(&PlacedThread, &PlacedThread)| a.mates(b) && a.misfit(b).is_none();
+    let Some((thread, _)) = pairs.into_iter().find(fits) else {
+        return Err(format!(
+            "no thread of `{}` fits one of `{}`: one has to be a rod and the other one have \
+             `\"hole\": true`, with the same size on the same axis",
+            names[0], names[1]
+        ));
+    };
+    let terms = path_between(parts, sides).into_iter().map(|(part, first)| {
+        let joint = parts[part].joint.as_ref()?;
+        let straight = joint.axis.dot(thread.axis);
+        if straight.abs() < 1.0 - 1e-6 {
+            return None;
+        }
+        let way = match joint.kind {
+            JointKind::Prismatic => straight.signum(),
+            JointKind::Revolute if thread.is_about(joint.at, joint.axis) => {
+                -thread.rise() * straight.signum()
+            }
+            JointKind::Revolute => return None,
+        };
+        Some((parts[part].name.clone(), if first { way } else { -way }))
+    });
+    let terms = terms.collect::<Option<Vec<_>>>().ok_or_else(|| {
+        format!(
+            "`{}` and `{}` may only move by joints along or about the axis of their threads",
+            names[0], names[1]
+        )
+    })?;
+    if terms.len() < 2 {
+        return Err(format!(
+            "`{}` and `{}` need two joints between them, one that turns about the axis of their \
+             threads and one that slides along it. For a part that does both, use a `screw` \
+             joint without `geared`",
+            names[0], names[1]
+        ));
+    }
+    Ok(terms)
+}
+
 /// Turn gears so that their teeth fit into each other, and find out how joints go along.
 fn mesh_gears(parts: &mut [Part]) -> Result<(), SolidError> {
     struct Mesh {
@@ -1077,13 +1304,30 @@ fn mesh_gears(parts: &mut [Part]) -> Result<(), SolidError> {
             .position(|mesh| waiting.iter().all(|other| other.part != mesh.to));
         let mesh = waiting.remove(ready.unwrap_or(0));
         let fail = |message: String| SolidError::new(&mesh.path, message);
+        let threads = [mesh.part, mesh.to].map(|part| {
+            let shape = parts[part].shape.as_ref();
+            shape.map(Shape::threads).unwrap_or_default()
+        });
+        let toothed = |part: usize| {
+            let shape = parts[part].shape.as_ref();
+            shape.is_some_and(|shape| !shape.gears().is_empty())
+        };
+        let screwed = threads.iter().all(|threads| !threads.is_empty());
+        if screwed && !(toothed(mesh.part) && toothed(mesh.to)) {
+            let sides = [mesh.part, mesh.to];
+            let terms = thread_terms(parts, sides, threads.each_ref().map(Vec::as_slice));
+            let terms = terms.map_err(fail)?;
+            let to = parts[mesh.to].name.clone();
+            parts[mesh.part].gearings.push(PartGearing { to, terms });
+            continue;
+        }
         let gears = |part: usize| {
             let shape = parts[part].shape.as_ref();
             let gears = shape.map(Shape::gears).unwrap_or_default();
             if gears.is_empty() {
                 return Err(fail(format!(
-                    "`{}` has no `gear` or `rack` in its shape. For belts, screws and bevel \
-                     gears, give `ratio`",
+                    "`{}` has no `gear` or `rack` in its shape, nor do both parts have a \
+                     `thread`. For belts and bevel gears, give `ratio`",
                     parts[part].name
                 )));
             }
@@ -1170,29 +1414,7 @@ fn gear_terms(
     sides: [usize; 2],
     contact: &Contact,
 ) -> Result<Vec<(String, f64)>, String> {
-    let carriers = |part: usize| {
-        let mut chain = vec![part];
-        while let Some(parent) = parts[chain[chain.len() - 1]].parent.as_ref() {
-            chain.extend(parts.iter().position(|p| p.name == *parent));
-        }
-        chain
-    };
-    let [first, second] = sides.map(carriers);
-    let only = |chain: &[usize], other: &[usize]| -> Vec<usize> {
-        let own = chain.iter().filter(|part| !other.contains(part));
-        own.copied()
-            .filter(|part| parts[*part].joint.is_some())
-            .collect()
-    };
-    // From the first gear down to what carries both, and up to the second.
-    let up = only(&first, &second);
-    let mut down = only(&second, &first);
-    down.reverse();
-    let path: Vec<(usize, bool)> = up
-        .into_iter()
-        .map(|part| (part, true))
-        .chain(down.into_iter().map(|part| (part, false)))
-        .collect();
+    let path = path_between(parts, sides);
 
     // How fast teeth of a side go where the gears meet, per unit of a joint, if the joint
     // leaves the axis of the gear in place.
@@ -1245,6 +1467,32 @@ fn gear_terms(
              teeth, on parts that keep these axes where they are"
         )
     })
+}
+
+/// Parts with joints that lie between two parts, and whether each carries the first one.
+fn path_between(parts: &[Part], sides: [usize; 2]) -> Vec<(usize, bool)> {
+    let carriers = |part: usize| {
+        let mut chain = vec![part];
+        while let Some(parent) = parts[chain[chain.len() - 1]].parent.as_ref() {
+            chain.extend(parts.iter().position(|p| p.name == *parent));
+        }
+        chain
+    };
+    let [first, second] = sides.map(carriers);
+    let only = |chain: &[usize], other: &[usize]| -> Vec<usize> {
+        let own = chain.iter().filter(|part| !other.contains(part));
+        own.copied()
+            .filter(|part| parts[*part].joint.is_some())
+            .collect()
+    };
+    // From the first part down to what carries both, and up to the second.
+    let up = only(&first, &second);
+    let mut down = only(&second, &first);
+    down.reverse();
+    up.into_iter()
+        .map(|part| (part, true))
+        .chain(down.into_iter().map(|part| (part, false)))
+        .collect()
 }
 
 fn pivot(parts: &[Part], part: &Part) -> Vec3 {
@@ -1308,7 +1556,15 @@ fn parse_pin(value: Value, path: &str) -> Result<PartPin, SolidError> {
     })
 }
 
-fn parse_joint(value: Value, path: &str) -> Result<(Option<String>, Joint), SolidError> {
+/// A joint as written. For a screw it is the one that turns.
+struct RecipeJoint {
+    name: Option<String>,
+    joint: Joint,
+    /// For a screw, its pitch, if given.
+    screw: Option<Option<f64>>,
+}
+
+fn parse_joint(value: Value, path: &str) -> Result<RecipeJoint, SolidError> {
     let fail = |message: &str| SolidError::new(path, message);
     let raw: RawJoint = serde_json::from_value(value).map_err(|err| fail(&err.to_string()))?;
     let axis = direction(&raw.axis)
@@ -1321,13 +1577,26 @@ fn parse_joint(value: Value, path: &str) -> Result<(Option<String>, Joint), Soli
             "`limits` are [low, high] around 0, the pose the part is modeled in",
         ));
     }
-    let joint = Joint {
-        kind: raw.kind,
-        at: Vec3::from(raw.at),
-        axis,
-        limits: raw.limits.map(|l| l.map(|v| v * raw.kind.unit())),
+    let screw = raw.kind == RawKind::Screw;
+    if raw.pitch.is_some_and(|pitch| !screw || pitch == 0.0) {
+        return Err(fail(
+            "`pitch` goes with the type `screw`: the way per turn in meters, not 0",
+        ));
+    }
+    let kind = match raw.kind {
+        RawKind::Prismatic => JointKind::Prismatic,
+        RawKind::Revolute | RawKind::Screw => JointKind::Revolute,
     };
-    Ok((raw.name, joint))
+    Ok(RecipeJoint {
+        name: raw.name,
+        joint: Joint {
+            kind,
+            at: Vec3::from(raw.at),
+            axis,
+            limits: raw.limits.map(|l| l.map(|v| v * kind.unit())),
+        },
+        screw: screw.then_some(raw.pitch),
+    })
 }
 
 fn parse_texture(value: Value, path: &str) -> Result<Texture, SolidError> {

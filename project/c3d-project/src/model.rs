@@ -293,9 +293,15 @@ impl Project {
                 operations.push(restore(snapshot));
             }
         } else {
+            // A part that goes takes along the parts that it carries.
+            let mut gone = std::collections::HashSet::new();
             for (name, id) in &old_parts {
                 if !ids_by_name.contains_key(name) {
-                    operations.extend(self.delete_operations(*id));
+                    let deleted = self.delete_operations(*id).into_iter();
+                    operations.extend(deleted.filter(|operation| match operation {
+                        SceneOperation::DeleteEntity { snapshot } => gone.insert(snapshot.id),
+                        _ => true,
+                    }));
                 }
             }
         }
@@ -1025,6 +1031,28 @@ mod tests {
             .build_model(&mut ids, &recipe(1.0, &["a", "b"]))
             .expect("rebuild");
         assert_eq!(project.scene().entity_count(), 3);
+    }
+
+    #[test]
+    fn parts_with_several_joints_can_go_again() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        let recipe = |lids: u32| {
+            let mut parts = vec![json!({ "name": "jar",
+                "shape": { "op": "box", "size": [1, 1, 1] } })];
+            parts.extend((0..lids).map(|i| {
+                json!({ "name": format!("lid{i}"),
+                    "joint": { "type": "screw", "axis": "y", "pitch": 0.1 },
+                    "shape": { "op": "box", "size": [1, 1, 1], "at": [0, 2 * i + 2, 0] } })
+            }));
+            Recipe::from_value(json!({ "name": "m", "resolution": 8, "parts": parts }))
+                .expect("recipe")
+        };
+        for (lids, entities) in [(2, 6), (1, 4), (0, 2), (1, 4)] {
+            project.build_model(&mut ids, &recipe(lids)).expect("build");
+            assert_eq!(project.scene().entity_count(), entities);
+        }
     }
 
     #[test]

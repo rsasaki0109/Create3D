@@ -6,12 +6,14 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::blend::{smooth_min, Blend};
+use crate::coil::{Coil, RawCoil};
 use crate::gear::{Gear, Placed, Teeth};
 use crate::loft::{Loft, Section};
 use crate::outline::{trace, OutlinePoint};
 use crate::paint::{Area, Look, Paint};
 use crate::polygon::Polygon;
 use crate::seam::{Face, Seam};
+use crate::thread::{PlacedThread, RawThread, Thread};
 use crate::tube::Tube;
 use crate::{expr, MeshField, SolidError, Vec3};
 
@@ -116,6 +118,8 @@ pub(crate) enum Op {
     },
     Loft(Loft),
     Gear(Gear),
+    Thread(Thread),
+    Coil(Coil),
     Union {
         children: Vec<Shape>,
         smooth: Blend,
@@ -141,6 +145,15 @@ pub(crate) enum Op {
         field: Arc<MeshField>,
         flip: Vec3,
     },
+}
+
+/// Sees an operation, what leads out of its space, and how much that enlarges it.
+type Seer<'a> = dyn FnMut(&Op, &dyn Fn(Vec3) -> Vec3, f64) + 'a;
+
+/// An operation that is fitted to those of other parts.
+enum Leaf<'a> {
+    Gear(&'a mut Gear),
+    Thread(&'a mut Thread),
 }
 
 /// JSON form of an operation, after `at`, `rotate` and `scale` are taken off.
@@ -213,6 +226,8 @@ enum RawOp {
         pressure_angle: Option<f64>,
         backlash: Option<f64>,
     },
+    Thread(RawThread),
+    Coil(RawCoil),
     Union {
         children: Vec<Value>,
         #[serde(default)]
@@ -376,6 +391,8 @@ impl Shape {
             Op::Extrude { half, .. } => half * 2.0,
             Op::Tube(tube) => tube.smallest_feature(),
             Op::Gear(gear) => gear.smallest_feature(),
+            Op::Thread(thread) => thread.smallest_feature(),
+            Op::Coil(coil) => coil.smallest_feature(),
             // Lost mesh detail is measured after the build instead.
             Op::Revolve { .. } | Op::Loft(_) | Op::Mesh { .. } => f64::INFINITY,
             Op::Union { children, .. }
@@ -434,6 +451,9 @@ impl Shape {
                 let ends = [Vec3::Z, Vec3::NEG_Z].map(|n| Face::Flat(n, *half));
                 sides.chain(ends).collect()
             }
+            Op::Thread(thread) => [Vec3::Y, Vec3::NEG_Y]
+                .map(|n| Face::Flat(n, thread.half()))
+                .into(),
             Op::Loft(loft) => loft.flat_ends().map(|(n, d)| Face::Flat(n, d)).collect(),
             Op::Revolve { outline } => {
                 let edges = outline.long_edges(true).into_iter();
@@ -485,30 +505,35 @@ impl Shape {
         }
     }
 
-    /// Gears inside this shape, always in the same order. `place` leads out of its
-    /// parent's space.
+    /// Gears inside this shape, always in the same order.
     pub(crate) fn gears(&self) -> Vec<Placed> {
         let mut found = Vec::new();
-        self.find_gears(&|p| p, 1.0, &mut found);
+        self.visit(&|p| p, 1.0, &mut |op, place, scale| {
+            if let Op::Gear(gear) = op {
+                found.push(Placed::new(gear, place, scale));
+            }
+        });
         found
     }
 
-    fn find_gears(&self, place: &dyn Fn(Vec3) -> Vec3, scale: f64, found: &mut Vec<Placed>) {
+    /// Threads inside this shape, always in the same order.
+    pub(crate) fn threads(&self) -> Vec<PlacedThread> {
+        let mut found = Vec::new();
+        self.visit(&|p| p, 1.0, &mut |op, place, scale| {
+            if let Op::Thread(thread) = op {
+                found.push(PlacedThread::new(thread, place, scale));
+            }
+        });
+        found
+    }
+
+    /// Show all operations, with what leads from their space out of this shape's.
+    fn visit(&self, place: &dyn Fn(Vec3) -> Vec3, scale: f64, see: &mut Seer<'_>) {
         let out = |p: Vec3| place(self.rotation * (p * self.scale) + self.at);
         let scale = scale * self.scale;
-        match &self.op {
-            Op::Gear(gear) => found.push(Placed::new(gear, out, scale)),
-            Op::Union { children, .. }
-            | Op::Difference { children, .. }
-            | Op::Intersect { children, .. } => {
-                children
-                    .iter()
-                    .for_each(|c| c.find_gears(&out, scale, found));
-            }
-            Op::Shell { child, .. } | Op::Offset { child, .. } => {
-                child.find_gears(&out, scale, found);
-            }
-            _ => {}
+        see(&self.op, &out, scale);
+        for child in self.parts() {
+            child.visit(&out, scale, see);
         }
     }
 
@@ -598,14 +623,32 @@ impl Shape {
 
     /// The same gears as `gears`, to change.
     pub(crate) fn gears_mut(&mut self) -> Vec<&mut Gear> {
+        let gear = |op| match op {
+            Leaf::Gear(gear) => Some(gear),
+            Leaf::Thread(_) => None,
+        };
+        self.leaves_mut().into_iter().filter_map(gear).collect()
+    }
+
+    /// The same threads as `threads`, to change.
+    pub(crate) fn threads_mut(&mut self) -> Vec<&mut Thread> {
+        let thread = |op| match op {
+            Leaf::Thread(thread) => Some(thread),
+            Leaf::Gear(_) => None,
+        };
+        self.leaves_mut().into_iter().filter_map(thread).collect()
+    }
+
+    fn leaves_mut(&mut self) -> Vec<Leaf<'_>> {
         match &mut self.op {
-            Op::Gear(gear) => vec![gear],
+            Op::Gear(gear) => vec![Leaf::Gear(gear)],
+            Op::Thread(thread) => vec![Leaf::Thread(thread)],
             Op::Union { children, .. }
             | Op::Difference { children, .. }
             | Op::Intersect { children, .. } => {
-                children.iter_mut().flat_map(Self::gears_mut).collect()
+                children.iter_mut().flat_map(Self::leaves_mut).collect()
             }
-            Op::Shell { child, .. } | Op::Offset { child, .. } => child.gears_mut(),
+            Op::Shell { child, .. } | Op::Offset { child, .. } => child.leaves_mut(),
             _ => Vec::new(),
         }
     }
@@ -663,6 +706,8 @@ impl Shape {
                 }
                 Op::Gear(gear.mirrored(axis as usize))
             }
+            Op::Thread(thread) => Op::Thread(thread.mirrored(axis as usize)),
+            Op::Coil(coil) => Op::Coil(coil.flipped(flip(Vec3::ONE))),
             Op::Union { children, smooth } => Op::Union {
                 children: all(children),
                 smooth: smooth.map(flip),
@@ -742,6 +787,8 @@ impl Op {
                 outline.distance(q, true)
             }
             Op::Gear(gear) => gear.distance(p),
+            Op::Thread(thread) => thread.distance(p),
+            Op::Coil(coil) => coil.distance(p),
             Op::Union { children, smooth } => joined(children, smooth, Join::Union, p),
             Op::Intersect { children, smooth } => joined(children, smooth, Join::Intersect, p),
             Op::Difference { children, smooth } => joined(children, smooth, Join::Difference, p),
@@ -788,6 +835,8 @@ impl Op {
             Op::Tube(_) => "tube",
             Op::Loft(_) => "loft",
             Op::Gear(_) => "gear",
+            Op::Thread(_) => "thread",
+            Op::Coil(_) => "coil",
             Op::Extrude { .. } => "extrude",
             Op::Revolve { .. } => "revolve",
             Op::Mesh { .. } => "mesh",
@@ -818,6 +867,8 @@ impl Op {
             Op::Tube(tube) => tube.bounds(),
             Op::Loft(loft) => loft.bounds(),
             Op::Gear(gear) => gear.bounds(),
+            Op::Thread(thread) => thread.bounds(),
+            Op::Coil(coil) => coil.bounds(),
             Op::Extrude { outline, half } => {
                 let (lo, hi) = polygon(outline);
                 (lo.extend(-half), hi.extend(*half))
@@ -1238,6 +1289,8 @@ fn parse(
             };
             Op::Gear(Gear::rack(&teeth, back.unwrap_or(2.0 * module)).map_err(fail)?)
         }
+        RawOp::Thread(raw) => Op::Thread(Thread::new(&raw).map_err(fail)?),
+        RawOp::Coil(raw) => Op::Coil(Coil::new(&raw).map_err(fail)?),
         RawOp::Union { children, smooth } => {
             blend(smooth)?;
             let children = list(children)?;

@@ -11,6 +11,7 @@
 mod analyze;
 mod bends;
 mod blend;
+mod coil;
 mod decimate;
 mod expr;
 mod field;
@@ -27,6 +28,7 @@ mod refine;
 mod seam;
 mod shading;
 mod shape;
+mod thread;
 mod tube;
 mod wide;
 

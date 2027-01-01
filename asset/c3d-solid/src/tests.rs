@@ -1357,6 +1357,122 @@ fn gears_mesh_into_closed_solids() {
     assert_eq!(built.report.mesh.shells, 1);
 }
 
+/// A bolt, and a nut somewhere along it.
+fn bolt_and_nut(hole: Value, nut: Value) -> Value {
+    let mut thread = json!({ "op": "thread", "size": "M8", "length": 0.006, "hole": true,
+        "at": [0, 0.0083, 0] });
+    let object = thread.as_object_mut().expect("shape");
+    object.extend(hole.as_object().expect("object").clone());
+    let mut part = json!({ "name": "nut", "shape": { "op": "difference", "children": [
+        { "op": "cylinder", "radius": 0.007, "height": 0.006, "at": [0, 0.0083, 0] }, thread] } });
+    let object = part.as_object_mut().expect("part");
+    object.extend(nut.as_object().expect("object").clone());
+    json!([
+        { "name": "bolt", "joint": { "type": "revolute", "axis": "y" },
+          "shape": { "op": "thread", "size": "M8", "length": 0.02 } },
+        part
+    ])
+}
+
+#[test]
+fn threads_fit_and_lead_what_turns_on_them() {
+    let run = |part: &str| {
+        json!([{ "name": "run", "duration": 1, "tracks": [
+            { "part": part, "keys": [[0, 0], [1, 720]], "ease": "linear" }] }])
+    };
+    let way = |clip: &Clip<String>, part: &str| end(clip, part).to_radians();
+    let screw = json!({ "joint": { "type": "screw", "axis": "y" } });
+    let parts = bolt_and_nut(json!({}), screw.clone());
+    let clips = gears(parts.clone(), run("nut")).expect("nut");
+    assert!((way(&clips[0], "nut_advance") - 0.0025).abs() < 1e-9);
+    assert!((end(&clips[0], "nut") - 720.0).abs() < 1e-6);
+    // A nut that only slides goes the other way when the bolt turns.
+    let slides =
+        json!({ "joint": { "type": "prismatic", "axis": "y" }, "geared": { "to": "bolt" } });
+    let clips = gears(bolt_and_nut(json!({}), slides.clone()), run("bolt")).expect("lead screw");
+    assert!((way(&clips[0], "nut") + 0.0025).abs() < 1e-9);
+    // Lids without a thread say how steep it is.
+    let lid = json!([{ "name": "lid", "shape": { "op": "sphere", "radius": 1 },
+        "joint": { "type": "screw", "axis": "y", "pitch": -0.004 } }]);
+    let clips = gears(lid, run("lid")).expect("lid");
+    assert!((way(&clips[0], "lid_advance") + 0.008).abs() < 1e-9);
+
+    // No material of one is in the other.
+    let recipe = Recipe::from_value(json!({ "name": "t", "parts": parts })).expect("recipe");
+    let parts = recipe.parts(&no_meshes).expect("parts");
+    let [bolt, .., nut] = parts.as_slice() else {
+        panic!("{parts:?}")
+    };
+    assert!(bolt.resolution > 100, "{}", bolt.resolution);
+    let (bolt, nut) = (bolt.shape.as_ref(), nut.shape.as_ref());
+    let (bolt, nut) = (bolt.expect("bolt"), nut.expect("nut"));
+    let mut close = 0;
+    for i in 0..200_000 {
+        let f = |m: i32| f64::from(i % m) / f64::from(m) - 0.5;
+        let p = Vec3::new(f(83) * 0.01, 0.0083 + f(61) * 0.006, f(47) * 0.01);
+        let (a, b) = (bolt.distance(p), nut.distance(p));
+        assert!(a > -1e-9 || b > -1e-9, "{p}");
+        close += i32::from(a.max(b) < 0.0001);
+    }
+    assert!(close > 1000, "{close}");
+
+    let error = |hole: Value, nut: &Value| {
+        let parts = bolt_and_nut(hole, nut.clone());
+        gears(parts, json!([])).expect_err("must fail").to_string()
+    };
+    assert!(error(json!({ "size": "M8x1" }), &screw).contains("pitches"));
+    assert!(error(json!({ "left": true }), &screw).contains("left-handed"));
+    assert!(error(json!({ "starts": 2 }), &screw).contains("`starts`"));
+    assert!(error(json!({ "size": "M9" }), &screw).contains("not known"));
+    assert!(error(json!({ "at": [0.01, 0.0083, 0] }), &screw).contains("give `pitch`"));
+    assert!(error(json!({ "size": "M6" }), &slides).contains("no thread"));
+    let fixed = json!({ "geared": { "to": "bolt" } });
+    assert!(error(json!({}), &fixed).contains("need two joints"));
+}
+
+#[test]
+fn threads_and_coils_mesh_into_closed_solids() {
+    let hole = json!({ "op": "difference", "children": [
+        { "op": "cylinder", "radius": 0.007, "height": 0.006 },
+        { "op": "thread", "size": "M8", "length": 0.006, "hole": true }] });
+    for shape in [
+        json!({ "op": "thread", "size": "M8", "length": 0.012 }),
+        json!({ "op": "thread", "diameter": 0.03, "pitch": 0.004, "depth": 0.001, "length": 0.012 }),
+        json!({ "op": "thread", "diameter": 0.01, "pitch": 0.002, "form": "trapezoid",
+            "starts": 2, "left": true, "length": 0.012 }),
+        hole,
+    ] {
+        let built = build_at(shape.clone(), 32);
+        assert_eq!(built.report.mesh.shells, 1, "{shape}");
+        assert!(built.report.mesh.watertight, "{shape}");
+        assert!(
+            built.report.warnings.is_empty(),
+            "{:?}",
+            built.report.warnings
+        );
+    }
+    let spring = json!({ "op": "coil", "radius": 1, "height": 3, "turns": 4, "wire_radius": 0.15 });
+    let built = build_at(spring, 96);
+    let length = (std::f64::consts::TAU * 4.0).hypot(3.0);
+    let expected = length * std::f64::consts::PI * 0.15 * 0.15;
+    assert_eq!(built.report.mesh.shells, 1);
+    assert!((built.report.mesh.volume / expected - 1.0).abs() < 0.01);
+    let error = |shape: Value| {
+        let recipe = json!({ "name": "t", "parts": [{ "name": "a", "shape": shape }] });
+        let recipe = Recipe::from_value(recipe).expect("recipe");
+        recipe.parts(&no_meshes).expect_err("must fail").to_string()
+    };
+    let coil = |extra: Value| {
+        let mut coil = json!({ "op": "coil", "radius": 1, "height": 3, "turns": 4 });
+        let object = coil.as_object_mut().expect("shape");
+        object.extend(extra.as_object().expect("object").clone());
+        error(coil)
+    };
+    assert!(coil(json!({})).contains("either `wire_radius`"));
+    assert!(coil(json!({ "wire_radius": 0.5 })).contains("apart"));
+    assert!(coil(json!({ "points": [[-2, 0], [0, 0], [0, 1]] })).contains("over the axis"));
+}
+
 #[test]
 fn blends_fill_corners_and_leave_common_faces_flat() {
     let plate = |at: [f64; 3], size: [f64; 3], round: f64| json!({"op": "box", "at": at, "size": size, "round": round});
