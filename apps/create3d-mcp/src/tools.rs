@@ -252,6 +252,10 @@ pub fn definitions() -> Value {
                     size of the parts with everything attached to them, or of the whole scene"),
                 "thickness": objects("{\"part\": name, \"within\": [x, y, z, radius]}, the latter \
                     optional: thinnest wall, straight through from side to side, not at corners"),
+                "smoothness": objects("{\"part\": name, \"apart\": meters, \"box\": [[x, y, z], [x, y, z]]}, \
+                    the latter two optional: the most that the surface `turn`s, in degrees, between places \
+                    that far apart along it, the worst `spots`, and the `edges`, where it jumps. Cuts \
+                    have edges too, so ask about the uncut shape, built as a part of its own"),
                 "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z]}: each part met, with the \
                     distances from the start where it is entered and left, and the `colors` there"),
                 "paths": objects("{\"part\": name, \"point\": [x, y, z] with every joint at 0, \
@@ -891,6 +895,8 @@ struct MeasureArgs {
     #[serde(default)]
     thickness: Vec<ThicknessArgs>,
     #[serde(default)]
+    smoothness: Vec<SmoothnessArgs>,
+    #[serde(default)]
     lines: Vec<LineArgs>,
     #[serde(default)]
     paths: Vec<PathArgs>,
@@ -911,6 +917,15 @@ struct BoxArgs {
 struct ThicknessArgs {
     part: String,
     within: Option<[f64; 4]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SmoothnessArgs {
+    part: String,
+    apart: Option<f64>,
+    #[serde(rename = "box")]
+    within: Option<[[f64; 3]; 2]>,
 }
 
 #[derive(Deserialize)]
@@ -939,11 +954,15 @@ fn measure(args: MeasureArgs) -> ToolResult {
     let asked = args.gaps.len()
         + args.boxes.len()
         + args.thickness.len()
+        + args.smoothness.len()
         + args.lines.len()
         + args.paths.len()
         + args.capacity.len();
     if asked == 0 {
-        return Err("give `gaps`, `boxes`, `thickness`, `lines`, `paths`, or `capacity`".into());
+        return Err(
+            "give `gaps`, `boxes`, `thickness`, `smoothness`, `lines`, `paths`, or `capacity`"
+                .into(),
+        );
     }
     let timed = args.boxes.iter().any(|around| around.time.is_some());
     if args.animation.is_some() && args.gaps.is_empty() && args.paths.is_empty() && !timed {
@@ -994,6 +1013,11 @@ fn measure(args: MeasureArgs) -> ToolResult {
         answer(measure.thickness(&wall.part, within))
     });
     add("thickness", thickness.collect());
+    let smoothness = args.smoothness.iter().map(|surface| {
+        let within = surface.within.map(|corners| corners.map(DVec3::from));
+        answer(measure.smoothness(&surface.part, surface.apart, within))
+    });
+    add("smoothness", smoothness.collect());
     let lines = args.lines.iter();
     add(
         "lines",

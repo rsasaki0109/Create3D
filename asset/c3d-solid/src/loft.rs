@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use c3d_asset_mesh::MeshAssetData;
-use c3d_core::math::{DVec2, Length};
+use c3d_core::math::{DMat3, DVec2, Length};
 use serde::Deserialize;
 
 use crate::field::Curves;
-use crate::outline::{pieces, slopes, trace, turning, End, OutlinePoint};
+use crate::outline::{pieces, slopes, trace, turning, Cap, End, OutlinePoint};
 use crate::{MeshField, Vec3};
 
 /// Largest turn from one facet of the surface to the next, in radians.
@@ -44,19 +44,76 @@ struct Lines {
     steps: Vec<f64>,
     z: Curve,
     points: Vec<[Curve; 2]>,
+    /// By how much the slopes of each point at the first and the last tip change, so that the
+    /// surface is round there, whatever the shape of the outlines is.
+    rounder: [Option<Vec<DVec2>>; 2],
     /// Radius of each point at each section, as a share of [`room`].
     shares: Vec<Vec<f64>>,
 }
 
-/// Values at the sections, and slopes where each span between them starts and ends.
-struct Curve(Vec<f64>, Vec<[f64; 2]>);
+/// Values at the sections, and slopes where each span between them starts and ends. The first
+/// and the last span can be those of a round tip.
+struct Curve(Vec<f64>, Vec<[f64; 2]>, [Option<Cap>; 2]);
 
 impl Curve {
     fn at(&self, steps: &[f64], span: usize, t: f64) -> f64 {
         let (p, q) = (self.0[span], self.0[span + 1]);
         let [from, to] = self.1[span].map(|slope| slope * steps[span]);
+        match self.2 {
+            [Some(cap), _] if span == 0 => return p + cap.at(q - p, to, t),
+            [_, Some(cap)] if span + 1 == steps.len() => {
+                return q + cap.at(p - q, -from, 1.0 - t);
+            }
+            _ => {}
+        }
         p + t * (from + t * ((q - p) * 3.0 - from * 2.0 - to + t * ((p - q) * 2.0 + from + to)))
     }
+
+    /// Slope from a round tip towards the next section, for a step of 1.
+    fn start(&self, steps: &[f64], is_last: bool) -> f64 {
+        let span = if is_last { steps.len() - 1 } else { 0 };
+        let rise = self.0[span + 1] - self.0[span];
+        let [from, to] = self.1[span].map(|slope| slope * steps[span]);
+        let (rise, slope) = if is_last { (-rise, -from) } else { (rise, to) };
+        self.2[usize::from(is_last)].map_or(0.0, |cap| cap.start(rise, slope))
+    }
+}
+
+/// For the ways from a tip to the points of a closed line around it, the changes that put
+/// these on an ellipse with its middle at the tip. None if the line is not at all like one.
+fn to_ellipse(ways: &[DVec2]) -> Option<Vec<DVec2>> {
+    let sides = || ways.iter().zip(ways.iter().cycle().skip(1));
+    let area: f64 = sides().map(|(a, b)| a.perp_dot(*b)).sum();
+    let middle = sides()
+        .map(|(a, b)| (*a + *b) * a.perp_dot(*b))
+        .sum::<DVec2>()
+        / (area * 3.0);
+    if !middle.is_finite() {
+        return None;
+    }
+    let from_tip = ways;
+    let ways: Vec<DVec2> = ways.iter().map(|p| *p - middle).collect();
+    // Least squares for a x^2 + b x y + c y^2 = 1.
+    let (mut left, mut right) = (DMat3::ZERO, Vec3::ZERO);
+    let size = ways.iter().map(|p| p.length()).sum::<f64>() / ways.len() as f64;
+    for p in &ways {
+        let p = *p / size;
+        let row = Vec3::new(p.x * p.x, p.x * p.y, p.y * p.y);
+        left += DMat3::from_cols(row * row.x, row * row.y, row * row.z);
+        right += row;
+    }
+    if left.determinant().abs() < 1e-9 {
+        return None;
+    }
+    let Vec3 { x: a, y: b, z: c } = left.inverse() * right;
+    let change = |(p, from_tip): (&DVec2, &DVec2)| {
+        let q = *p / size;
+        let square = a * q.x * q.x + b * q.x * q.y + c * q.y * q.y;
+        // Not by more than half.
+        let is_near = a > 0.0 && 4.0 * a * c > b * b && (0.44..2.25).contains(&square);
+        is_near.then(|| *p / square.sqrt() - *from_tip)
+    };
+    ways.iter().zip(from_tip).map(change).collect()
 }
 
 /// Largest radius of a corner that leaves half of both sides to its neighbors.
@@ -74,13 +131,20 @@ impl Lines {
             let points = &sections[i].points;
             points[if points.len() == 1 { 0 } else { k }].place()
         };
-        let steps: Vec<f64> = (0..last)
+        let is_round = |i: usize| sections[i].points.len() == 1 && sections[i].points[0].is_curve();
+        let mut steps: Vec<f64> = (0..last)
             .map(|i| {
                 let rise = sections[i + 1].z - sections[i].z;
                 let far = |k| (place(i + 1, k) - place(i, k)).extend(rise).size();
                 ((0..count).map(far).sum::<f64>() / count as f64).sqrt()
             })
             .collect();
+        // The way along a quarter of a circle is longer than that across it.
+        for (tip, span) in [(0, 0), (last, last - 1)] {
+            if is_round(tip) {
+                steps[span] *= std::f64::consts::FRAC_PI_2 / std::f64::consts::SQRT_2;
+            }
+        }
         // Straight between equal sections. The curves before and after start along Z.
         let is_straight = |span: usize| (0..count).all(|k| place(span, k) == place(span + 1, k));
         let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -90,9 +154,12 @@ impl Lines {
                 _ => runs.push((span, span + 1)),
             }
         }
-        let is_round = |i: usize| sections[i].points.len() == 1 && sections[i].points[0].is_curve();
         // How it ends at tips that are round, and next to straight pieces.
-        let curve = |value: &dyn Fn(usize) -> f64, round: End, straight: End| {
+        let curve = |value: &dyn Fn(usize) -> f64, cap: Cap, straight: End| {
+            let round = match cap {
+                Cap::Even => End::EvenCap,
+                Cap::Odd => End::OddCap,
+            };
             let values: Vec<f64> = (0..=last).map(value).collect();
             let mut found = Vec::new();
             for &(start, stop) in &runs {
@@ -105,13 +172,28 @@ impl Lines {
                 let slopes = slopes(steps, values, end(start), end(stop));
                 found.extend(slopes.windows(2).map(|w| [w[0], w[1]]));
             }
-            Curve(values, found)
+            Curve(values, found, [0, last].map(|i| is_round(i).then_some(cap)))
         };
-        let points = (0..count).map(|k| {
-            [
-                curve(&|i| place(i, k).x, End::Odd, End::Even),
-                curve(&|i| place(i, k).y, End::Odd, End::Even),
-            ]
+        let points: Vec<[Curve; 2]> = (0..count)
+            .map(|k| {
+                [
+                    curve(&|i| place(i, k).x, Cap::Odd, End::Even),
+                    curve(&|i| place(i, k).y, Cap::Odd, End::Even),
+                ]
+            })
+            .collect();
+        let is_smooth = sections
+            .iter()
+            .flat_map(|section| &section.points)
+            .all(|point| point.is_curve());
+        let rounder = [(0, false), (last, true)].map(|(i, is_last)| {
+            let way = |[x, y]: &[Curve; 2]| {
+                DVec2::new(x.start(&steps, is_last), y.start(&steps, is_last))
+            };
+            let ways: Vec<DVec2> = points.iter().map(way).collect();
+            (is_smooth && is_round(i))
+                .then(|| to_ellipse(&ways))
+                .flatten()
         });
         let share = |i: usize, k: usize| match sections[i].points.get(k) {
             Some(OutlinePoint::Rounded(_, _, radius)) if sections[i].points.len() > 1 => {
@@ -130,10 +212,12 @@ impl Lines {
             }
             shares
         });
+        let z = curve(&|i| sections[i].z, Cap::Even, End::Free);
         Self {
-            points: points.collect(),
+            points,
+            rounder,
             shares: shares.collect(),
-            z: curve(&|i| sections[i].z, End::Even, End::Free),
+            z,
             steps,
         }
     }
@@ -144,7 +228,15 @@ impl Lines {
 
     fn point(&self, k: usize, span: usize, t: f64) -> DVec2 {
         let [x, y] = &self.points[k];
-        DVec2::new(x.at(&self.steps, span, t), y.at(&self.steps, span, t))
+        let mut place = DVec2::new(x.at(&self.steps, span, t), y.at(&self.steps, span, t));
+        let ends = [(0, t), (self.steps.len() - 1, 1.0 - t)];
+        for (rounder, (end, t)) in self.rounder.iter().zip(ends) {
+            if let Some(change) = rounder.as_ref().filter(|_| span == end) {
+                // Nothing is left of it and its slope at the section.
+                place += change[k] * (t * (1.0 - t * t).powi(2));
+            }
+        }
+        place
     }
 
     /// The outline of the cross-section at a place, in pieces.
@@ -235,7 +327,11 @@ fn evenly(line: &[DVec2], count: usize) -> Vec<DVec2> {
     let steps: Vec<f64> = points.windows(2).map(|w| w[0].distance(w[1])).collect();
     let curve = |values: Vec<f64>| {
         let slopes = slopes(&steps, &values, End::Free, End::Free);
-        Curve(values, slopes.windows(2).map(|w| [w[0], w[1]]).collect())
+        Curve(
+            values,
+            slopes.windows(2).map(|w| [w[0], w[1]]).collect(),
+            [None; 2],
+        )
     };
     let x = curve(points.iter().map(|p| p.x).collect());
     let y = curve(points.iter().map(|p| p.y).collect());
@@ -687,6 +783,79 @@ mod tests {
             .map(|p| format!("[{}, {}, \"curve\"]", p.x, p.y))
             .collect();
         format!(r#"{{"z": {z}, "points": [{}]}}"#, points.join(","))
+    }
+
+    /// Direction of the surface where a line from `from` leaves it, and that place.
+    fn leaving(body: &Loft, from: Vec3, way: Vec3) -> (Vec3, Vec3) {
+        let (mut inside, mut outside) = (0.0, 10.0);
+        for _ in 0..50 {
+            let middle = (inside + outside) * 0.5;
+            if body.distance(from + way * middle) < 0.0 {
+                inside = middle;
+            } else {
+                outside = middle;
+            }
+        }
+        let (p, h) = (from + way * inside, 1e-5);
+        let slope = |axis: Vec3| body.distance(p + axis * h) - body.distance(p - axis * h);
+        let normal = Vec3::new(slope(Vec3::X), slope(Vec3::Y), slope(Vec3::Z));
+        (normal.normalize(), p)
+    }
+
+    #[test]
+    fn one_outline_between_round_tips_makes_an_ellipsoid() {
+        let tip = |z: f64| format!(r#"{{"z": {z}, "points": [[0, 0, "curve"]]}}"#);
+        let body = loft(&format!(
+            "[{},{},{}]",
+            tip(-2.0),
+            circle(0.0, 1.0),
+            tip(2.0)
+        ))
+        .unwrap();
+        for i in 0..200 {
+            let (sin, cos) = (f64::from(i) * 0.031).sin_cos();
+            let p = (DVec2::from_angle(f64::from(i) * 2.4) * cos).extend(sin * 2.0);
+            assert!(body.distance(p).abs() < 0.01, "{p} {}", body.distance(p));
+        }
+    }
+
+    #[test]
+    fn tips_are_round_whatever_the_outlines_are() {
+        // Flat below and high above the tip, with corners that are hardly round.
+        let egg = |z: f64, size: f64| {
+            let places = [[1.0, 0.0], [0.8, 0.9], [0.0, 1.1], [-0.8, 0.9], [-1.0, 0.0]];
+            let below = [[-0.8, -0.4], [0.0, -0.5], [0.8, -0.4]];
+            let points: Vec<String> = (places.iter().chain(&below))
+                .map(|[x, y]| format!("[{}, {}, \"curve\"]", x * size, y * size))
+                .collect();
+            format!(r#"{{"z": {z}, "points": [{}]}}"#, points.join(","))
+        };
+        let tip = |z: f64| format!(r#"{{"z": {z}, "points": [[0, 0, "curve"]]}}"#);
+        let sections = [
+            tip(-2.0),
+            egg(-1.2, 0.8),
+            egg(0.0, 1.0),
+            egg(1.2, 0.8),
+            tip(2.0),
+        ];
+        let body = loft(&format!("[{}]", sections.join(","))).unwrap();
+        for tip in [-2.0, 2.0] {
+            // Around the tip, 0.05 from it, no side is much steeper than the others.
+            let turn = |i: u32| {
+                let way = DVec2::from_angle(f64::from(i) * 0.1) * 0.05;
+                let from = way.extend(tip * 0.5);
+                let (normal, p) = leaving(&body, from, Vec3::Z * f64::signum(tip));
+                let far = p.distance(Vec3::Z * tip);
+                angle(normal, Vec3::Z * tip) / far
+            };
+            let turns: Vec<f64> = (0..63).map(turn).collect();
+            let most = turns.iter().copied().fold(0.0, f64::max);
+            assert!(most < 4.0, "{tip}: {most}");
+            // Nor does it jump from one to the next.
+            for (i, w) in turns.windows(2).enumerate() {
+                assert!((w[0] - w[1]).abs() < 0.3, "{tip} {i}: {w:?}");
+            }
+        }
     }
 
     #[test]

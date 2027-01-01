@@ -27,6 +27,12 @@ const INWARD: f64 = 1.2;
 /// How far such a face may be tilted against them.
 const TILT_COS: f64 = 0.98;
 
+/// Triangles narrower than this, in cells, are slivers, tilted by the least distance of a
+/// corner from the surface.
+const SLIVER: f64 = 0.25;
+/// How far the normal of a sliver may be off.
+const SLIVER_COS: f64 = 0.5;
+
 /// Split vertices along creases and take normals from the exact surface.
 ///
 /// Averaging face normals would leave visible streaks along curved surfaces.
@@ -36,10 +42,10 @@ pub fn render_mesh(
     cell: f64,
     texture: Option<&Texture>,
 ) -> MeshAssetData {
-    let normals = face_normals(mesh);
+    let whole = Local::whole(shape);
+    let normals = steady_normals(mesh, &whole, cell);
     let corners = face_corners(mesh);
     let vertices: Vec<usize> = (0..corners.len()).collect();
-    let whole = Local::whole(shape);
     let planes = planes(mesh, &normals, &corners, &whole, cell);
     let split = parallel_map(&vertices, |v| {
         split_vertex(mesh, &normals, &planes, &corners[*v], *v, &whole, cell)
@@ -96,6 +102,35 @@ fn face_normals(mesh: &Indexed) -> Vec<Vec3> {
     mesh.triangles.iter().map(normal).collect()
 }
 
+/// Distance of a triangle's longest side from its third corner.
+fn width(mesh: &Indexed, face: usize) -> f64 {
+    let [a, b, c] = mesh.triangles[face].map(|v| mesh.positions[v as usize]);
+    let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));
+    (b - a).cross(c - a).size() / longest.max(f64::MIN_POSITIVE)
+}
+
+/// Normals of the faces. Slivers, whose own say little, have that of the surface below them,
+/// unless there is an edge.
+fn steady_normals(mesh: &Indexed, shape: &Local<'_>, cell: f64) -> Vec<Vec3> {
+    let mut normals = face_normals(mesh);
+    let slivers = (0..normals.len()).filter(|face| width(mesh, *face) <= cell * SLIVER);
+    let slivers: Vec<usize> = slivers.collect();
+    let exact = parallel_map(&slivers, |face| {
+        let corners = mesh.triangles[*face].map(|v| mesh.positions[v as usize]);
+        let center = corners.iter().sum::<Vec3>() / 3.0;
+        let at = |p: Vec3| shape.within(p, cell * 0.01).0.normal(p, cell * 1e-3);
+        let normal = at(center);
+        let is_smooth = corners
+            .iter()
+            .all(|corner| at((*corner + center) * 0.5).dot(normal) >= JUMP_COS);
+        (is_smooth && normal.dot(normals[*face]) >= SLIVER_COS).then_some(normal)
+    });
+    for (face, normal) in slivers.into_iter().zip(exact) {
+        normals[face] = normal.unwrap_or(normals[face]);
+    }
+    normals
+}
+
 /// The corners at each vertex.
 fn face_corners(mesh: &Indexed) -> Vec<Vec<Corner>> {
     let mut corners = vec![Vec::new(); mesh.positions.len()];
@@ -137,13 +172,8 @@ fn planes(
     shape: &Local<'_>,
     cell: f64,
 ) -> Vec<Option<Plane>> {
-    let width = |face: usize| {
-        let [a, b, c] = mesh.triangles[face].map(|v| mesh.positions[v as usize]);
-        let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));
-        (b - a).cross(c - a).size() / longest.max(f64::MIN_POSITIVE)
-    };
     let faces: Vec<usize> = (0..mesh.triangles.len()).collect();
-    let widths: Vec<f64> = faces.iter().map(|face| width(*face)).collect();
+    let widths: Vec<f64> = faces.iter().map(|face| width(mesh, *face)).collect();
     let is_wide = |face: usize| widths[face] > cell * 2.0;
     let near = |face: usize| {
         let around = mesh.triangles[face].iter();
@@ -303,6 +333,7 @@ pub(crate) fn corner_normals(mesh: &Indexed, shape: &Local<'_>, cell: f64) -> Ve
     let normals = face_normals(mesh);
     let corners = face_corners(mesh);
     let vertices: Vec<usize> = (0..corners.len()).collect();
+    let steady = steady_normals(mesh, shape, cell);
     let fans = parallel_map(&vertices, |v| {
         let around = &corners[*v];
         let mean = around.iter().map(|(face, _)| normals[*face]).sum::<Vec3>();
@@ -325,7 +356,7 @@ pub(crate) fn corner_normals(mesh: &Indexed, shape: &Local<'_>, cell: f64) -> Ve
         if (closest >= NO_EDGE_COS || smooth()) && exact.dot(mean) >= CREASE_COS {
             return vec![(exact, around.clone())];
         }
-        split_vertex(mesh, &normals, &[], around, *v, shape, cell)
+        split_vertex(mesh, &steady, &[], around, *v, shape, cell)
     });
     let mut out = vec![[Vec3::Y; 3]; mesh.triangles.len()];
     for (normal, users) in fans.into_iter().flatten() {

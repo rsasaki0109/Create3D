@@ -17,6 +17,7 @@ use crate::cloud::{Cloud, Search};
 use crate::error::{ProjectError, ProjectResult};
 use crate::interference::{motions, repeats, steps, Body};
 use crate::model::world_matrix;
+use crate::smoothness::{smoothness, SmoothnessReport};
 use crate::Project;
 
 /// Columns along the longer horizontal side when filling a vessel.
@@ -453,6 +454,35 @@ impl Measure<'_> {
             at: [first.1.to_array(), first.2.to_array()],
             median: median.unwrap_or(first).0,
         })
+    }
+
+    /// How much the surface of a part changes its direction over a distance along it, optionally
+    /// only inside a box given by two corners.
+    pub fn smoothness(
+        &self,
+        part: &str,
+        apart: Option<f64>,
+        within: Option<[DVec3; 2]>,
+    ) -> ProjectResult<SmoothnessReport> {
+        let body = self.find(part)?;
+        let corners = || body.field.corners();
+        let low = corners().fold(DVec3::INFINITY, DVec3::min);
+        let high = corners().fold(DVec3::NEG_INFINITY, DVec3::max);
+        let apart = apart.unwrap_or((high - low).max_element() * 0.02);
+        if apart <= 0.0 || !apart.is_finite() {
+            return Err(fail("`apart` must be greater than 0".into()));
+        }
+        let entity = self.rest.get(body.entity);
+        let Some(mesh) = entity.and_then(|entity| entity.mesh_ref.as_ref()) else {
+            return Err(fail(format!("`{part}` has no mesh")));
+        };
+        let mesh = self.project.mesh_asset(mesh.asset_id)?;
+        let limits = within.map_or((DVec3::NEG_INFINITY, DVec3::INFINITY), |[a, b]| {
+            (a.min(b), a.max(b))
+        });
+        let world = world_matrix(&self.rest, body.entity).as_dmat4();
+        smoothness(&body.name, &mesh, world, apart, limits)
+            .ok_or_else(|| fail(format!("`{part}` has no surface there")))
     }
 
     /// Every piece of material on a straight line.
@@ -1163,6 +1193,47 @@ mod tests {
             .thickness("tray", Some((DVec3::new(0.5, 0.1, 0.0), 0.12)))
             .expect("wall");
         near(side.thinnest, 0.1, 1e-3);
+    }
+
+    #[test]
+    fn smooth_surfaces_and_edges() {
+        let parts = json!([
+            { "name": "ball", "shape": { "op": "sphere", "radius": 0.05 } },
+            { "name": "box", "shape":
+                { "op": "box", "size": [0.1, 0.1, 0.1], "round": 0.01, "at": [0.3, 0, 0] } },
+            { "name": "can", "shape":
+                { "op": "cylinder", "radius": 0.02, "height": 0.1, "at": [0.6, 0, 0] } }
+        ]);
+        let (_temp, project) = build(parts, json!([]));
+        let measure = project.measure().expect("measure");
+        let ball = measure.smoothness("ball", Some(0.005), None).expect("ball");
+        near(ball.turn, 0.1f64.to_degrees(), 0.4);
+        assert!(ball.edges.is_none(), "{ball:?}");
+        // A third of the way around a rounding.
+        let rounded = measure.smoothness("box", Some(0.005), None).expect("box");
+        near(rounded.turn, 0.5f64.to_degrees(), 3.0);
+        assert!(rounded.edges.is_none(), "{rounded:?}");
+        let on_rounding = |at: [f64; 3]| {
+            let far = (DVec3::from(at) - DVec3::new(0.3, 0.0, 0.0)).abs();
+            (far.to_array().iter()).filter(|v| **v > 0.039).count() >= 2
+        };
+        assert!(
+            rounded.spots.iter().all(|s| on_rounding(s.at)),
+            "{rounded:?}"
+        );
+        let side = [DVec3::new(0.2, -0.03, -0.03), DVec3::new(0.3, 0.03, 0.03)];
+        let flat = measure
+            .smoothness("box", Some(0.005), Some(side))
+            .expect("side");
+        near(flat.turn, 0.0, 0.1);
+        let can = measure.smoothness("can", Some(0.005), None).expect("can");
+        near(can.turn, 0.25f64.to_degrees(), 1.0);
+        let edges = can.edges.expect("edges");
+        near(edges.sharpest, 90.0, 1.0);
+        near(edges.length, 2.0 * PI * 0.04, 0.002);
+        assert!(measure.smoothness("can", Some(0.0), None).is_err());
+        let nowhere = [DVec3::splat(5.0), DVec3::splat(6.0)];
+        assert!(measure.smoothness("can", None, Some(nowhere)).is_err());
     }
 
     #[test]

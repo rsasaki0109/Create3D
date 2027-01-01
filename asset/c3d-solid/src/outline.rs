@@ -1,6 +1,8 @@
 //! Outlines of extruded and revolved shapes as written in recipes: corners, rounded corners,
 //! and points that a smooth curve passes through.
 
+use std::f64::consts::FRAC_PI_2;
+
 use c3d_core::math::DVec2;
 use serde::Deserialize;
 
@@ -227,6 +229,68 @@ pub(crate) enum End {
     Even,
     /// The curve goes on turned by half a turn: no bend there.
     Odd,
+    /// Like `Even`, with the last piece made of [`Cap::Even`].
+    EvenCap,
+    /// Like `Odd`, with the last piece made of [`Cap::Odd`].
+    OddCap,
+}
+
+/// Piece of a curve that starts at the tip of something round. It follows a quarter of an
+/// ellipse, which a cubic only comes close to, and differs from it as much as its end needs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Cap {
+    /// The way along the axis of the ellipse.
+    Even,
+    /// The way from the axis.
+    Odd,
+}
+
+impl Cap {
+    /// For a piece of length 1 that rises by `rise` and ends with a `slope`, the amounts of
+    /// the quarter and of what is added to it.
+    fn amounts(self, rise: f64, slope: f64) -> [f64; 2] {
+        let slope = slope / FRAC_PI_2;
+        match self {
+            Self::Even => {
+                let extra = (slope - rise) / (FRAC_PI_2 - FRAC_PI_2 * FRAC_PI_2 / 2.0);
+                [rise - extra * (FRAC_PI_2 * FRAC_PI_2 / 2.0 - 1.0), extra]
+            }
+            Self::Odd => [rise - (FRAC_PI_2 - 1.0) * slope, slope],
+        }
+    }
+
+    /// How far it has risen at `t` of the way from the tip.
+    pub(crate) fn at(self, rise: f64, slope: f64, t: f64) -> f64 {
+        let [quarter, extra] = self.amounts(rise, slope);
+        let turn = t * FRAC_PI_2;
+        match self {
+            Self::Even => {
+                let round = 2.0 * (turn * 0.5).sin().powi(2);
+                quarter * round + extra * (turn * turn * 0.5 - round)
+            }
+            Self::Odd => quarter * turn.sin() + extra * (turn - turn.sin()),
+        }
+    }
+
+    /// Slope at the tip.
+    pub(crate) fn start(self, rise: f64, slope: f64) -> f64 {
+        match self {
+            Self::Even => 0.0,
+            Self::Odd => self.amounts(rise, slope)[0] * FRAC_PI_2,
+        }
+    }
+
+    /// Bend at the end, for a `rise` or a `slope` of 1 and the other 0.
+    fn bends(self) -> [f64; 2] {
+        [[1.0, 0.0], [0.0, 1.0]].map(|[rise, slope]| {
+            let [quarter, extra] = self.amounts(rise, slope);
+            let bend = match self {
+                Self::Even => extra,
+                Self::Odd => extra - quarter,
+            };
+            bend * FRAC_PI_2 * FRAC_PI_2
+        })
+    }
 }
 
 /// Slopes of the curve without jumps in curvature (cubic spline) through values that are
@@ -237,6 +301,8 @@ pub(crate) fn slopes(steps: &[f64], values: &[f64], start: End, end: End) -> Vec
     let end_of = |end: End, rise: f64| match end {
         End::Even => (1.0, 0.0, 0.0),
         End::Odd => (2.0, 1.0, 3.0 * rise),
+        End::EvenCap => (1.0, 0.0, 0.0),
+        End::OddCap => (1.0, FRAC_PI_2 - 1.0, FRAC_PI_2 * rise),
         End::Free => (1.0, 1.0, 2.0 * rise),
     };
     // One equation for each point, linking it to its neighbors.
@@ -250,8 +316,23 @@ pub(crate) fn slopes(steps: &[f64], values: &[f64], start: End, end: End) -> Vec
             (other, own, 0.0, value)
         } else {
             let (h0, h1) = (steps[i - 1], steps[i]);
-            let value = 3.0 * (h1 * rise(i - 1) + h0 * rise(i));
-            (h1, 2.0 * (h0 + h1), h0, value)
+            // How the bends on both sides, times half the step, follow from the slope and the
+            // rise. They have to be the same.
+            let half = |is_end: bool, end: End| match end {
+                End::EvenCap if is_end => Some(Cap::Even.bends().map(|bend| bend * 0.5)),
+                End::OddCap if is_end => Some(Cap::Odd.bends().map(|bend| bend * 0.5)),
+                _ => None,
+            };
+            let (lower, from, before) = match half(i == 1, start) {
+                Some([rise, slope]) => (0.0, slope, -rise),
+                None => (1.0, 2.0, 3.0),
+            };
+            let (above, to, after) = match half(i + 1 == last, end) {
+                Some([rise, slope]) => (0.0, slope, -rise),
+                None => (1.0, 2.0, 3.0),
+            };
+            let value = before * h1 * rise(i - 1) + after * h0 * rise(i);
+            (lower * h1, from * h1 + to * h0, above * h0, value)
         };
         let (above_before, right_before) = match i {
             0 => (0.0, 0.0),

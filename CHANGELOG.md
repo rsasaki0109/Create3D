@@ -31,6 +31,9 @@ AI agents can model without Blender.
 - **Clean reflections on small roundings** — the border between a rounding and the flat face next to it is far less ragged in the light, down to radii of one grid cell, and real edges shallower than 32 degrees stay sharp. The parts of the samples get about a fifth more triangles
 - **Finer gear teeth** — the flanks and fillets of outer gears follow their curve in twice as many, even steps
 - **No notches in thin edges** — rims and wedges that end in a sharp, acute edge follow it in a clean line, where they used to have teeth up to a grid cell deep, and round ones are rounder. Lofts that are hollowed or cut no longer have small faults on the inside
+- **Measured smoothness** — `measure` tells how much a surface turns between places a given distance apart, where it turns the most, and where it has edges
+- **Round ends of lofts** — a `loft` that ends in a single `"curve"` point closes like an ellipsoid, where it used to be pointed and creased unless there were sections close to the end
+- **No specks in the light** — very narrow triangles on smooth surfaces take the direction of the surface below them. Some had a wrong one, up to 40 degrees off
 - **Thinning on all processors** — meshes are thinned in blocks at the same time, which takes about a third of the time for large parts
 - **Faster coloring** — parts with several colors build in about half the time at high resolutions
 - **Less to read for agents** — the recipe reference is about a fifth shorter where it is read for most models, with spouts, vessels, and textures as topics of their own, and the descriptions of the tools are a tenth shorter
