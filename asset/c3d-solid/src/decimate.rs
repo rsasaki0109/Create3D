@@ -11,6 +11,9 @@ use crate::{Indexed, Vec3};
 /// Lines between different labels may move by a quarter of what the surface may.
 const BORDER_WEIGHT: f64 = 16.0;
 
+/// Cosine between the faces at an edge that is sharper than about 70 degrees.
+const ACUTE: f64 = -0.35;
+
 /// Symmetric 4x4 quadric: sum of squared distances to a set of planes.
 #[derive(Clone, Copy, Default)]
 struct Quadric([f64; 10]);
@@ -352,6 +355,7 @@ pub fn decimate(mesh: Indexed, shares: &[f64], tolerance: f64, normals: &[[Vec3;
     }
 
     work.keep_borders(&mesh);
+    work.keep_tips(&mesh);
     work.keep_normals(&mesh, shares, normals);
 
     let limit = tolerance * tolerance;
@@ -650,6 +654,34 @@ impl Work {
                 let across = unit_normal(corners).cross(q - p).normalize_or_zero();
                 let mut quadric = Quadric::plane(across, -across.dot(p));
                 quadric.0.iter_mut().for_each(|v| *v *= BORDER_WEIGHT);
+                self.quadrics[a as usize].add(&quadric);
+                self.quadrics[b as usize].add(&quadric);
+            }
+        }
+    }
+
+    /// Hold acute edges in place as well as the surface. Cutting off much of a thin edge moves
+    /// the faces beside it only little.
+    fn keep_tips(&mut self, mesh: &Indexed) {
+        let normal = |t: &[u32; 3]| unit_normal(t.map(|v| self.positions[v as usize]));
+        let normals: Vec<Vec3> = mesh.triangles.iter().map(normal).collect();
+        let sides = |i: usize| {
+            let t = mesh.triangles[i];
+            [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])].map(|side| (side, i))
+        };
+        let sides: HashMap<(u32, u32), usize> = (0..normals.len()).flat_map(sides).collect();
+        for (i, t) in mesh.triangles.iter().enumerate() {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let Some(other) = sides.get(&(b, a)).filter(|_| a < b) else {
+                    continue;
+                };
+                // Where both are opposite, one is folded over the other, with no tip.
+                let tip = normals[i] + normals[*other];
+                if normals[i].dot(normals[*other]) > ACUTE || tip.length() < 0.05 {
+                    continue;
+                }
+                let tip = tip.normalize();
+                let quadric = Quadric::plane(tip, -tip.dot(self.positions[a as usize]));
                 self.quadrics[a as usize].add(&quadric);
                 self.quadrics[b as usize].add(&quadric);
             }
