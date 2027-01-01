@@ -247,7 +247,7 @@ pub fn definitions() -> Value {
                     "description": "Pairs of parts, each with all that moves with it: smallest `gap`, or 0 and the depth as `overlap`, where, and between which `pieces`; name such a piece to measure it alone" },
                 "facing": objects("{\"part\": name, \"to\": name, ? \"box\": [[x, y, z], [x, y, z]], \"time\": seconds}: \
                     how far the surface of `part` is from `to` where that is in front of it, `farthest` \
-                    and `median`, to see if a fit is too loose somewhere. Put the box around just that fit"),
+                    and `median`, to see if a fit, with a box around it, is too loose somewhere. Flat `ends` that `to` goes through are apart"),
                 "animation": { "type": "string",
                     "description": "For `gaps` (smallest at any time, when, and `largest_gap`), `paths`, and `time`" },
                 "boxes": objects("{? \"parts\": [names], \"time\": seconds}: outer size of the parts \
@@ -263,7 +263,7 @@ pub fn definitions() -> Value {
                     length], the middle two as distances from the start, and the `colors` there unless both \
                     are that of the part. Even series, as in threads, come as `repeat`, `step`, and the `first`"),
                 "paths": objects("{\"part\": name, \"point\": [x, y, z], ? \"times\": [seconds]}: where the \
-                    point is during `animation`, and how the part has `turned`, as axis times degrees"),
+                    point is during `animation`, and how far the part has `turned`, whole turns included, as axis times degrees"),
                 "capacity": objects("{\"parts\": [names], ? \"level\": height}: how much water the parts \
                     hold, such as a pot without its lid, filled up to there")
             }),

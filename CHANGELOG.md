@@ -25,6 +25,7 @@ AI agents can model without Blender.
 - **Closer motion in exported files** — GLB and USD follow waves, eased keys, and linkages within 0.005 degrees, where swift swings used to be up to 0.25 degrees off between keys and pinned parts 0.15 mm apart. Eased keys and waves also follow their formula more closely
 - **Shorter answers** — many marks of one size, such as those of a scale, are reported together, entities go by their names instead of ids, and values that say nothing are left out. The tool list is a fifth shorter
 - **Less to read for agents** — `measure` tells even series on a line, such as the ridges of a thread, once, and leaves out digits of lengths that are smaller than the fifth digit of the size of the model. A build that looks like the last one comes without its image. The reference has its parts on lofts and on robots as topics of their own
+- **Clearer measurements** — `facing` tells the ends of a nut, which look at the screw outside, apart from the fit inside, and `paths` count whole turns
 - **Fix** — the tip of a hand or blade could come off as a piece of its own at some resolutions
 - **Fix** — flat cuts could stand out by up to a tenth of a grid cell along an edge when a grid line ran right next to it
 - **Exact contact** — `check_motion` tells at which angle or distance a joint first makes parts touch each way, which parts, and where
