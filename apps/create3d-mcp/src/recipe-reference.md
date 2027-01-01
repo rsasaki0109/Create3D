@@ -63,6 +63,8 @@ own origin), and `at: [x,y,z]`, applied in this order.
 - **Tubes** are smooth curves through all points, for example 5 for a handle, with bends wider than the
   radius. `"curved": false` makes straight pieces with round corners. Ends are cut flat, or round with
   `"ends": "round"`. `wall` makes a pipe, open at both ends.
+- **Round holes** by `cylinder`, `cone`, or both on one axis in a `union`, as for countersunk screws,
+  are exact in flat faces, however small.
 - **Text** stands on y = 0, reads from +Z, and is centered on x = 0, or has its `"left"` or `"right"`
   end there by `align`. Put half of its `height` into a face to raise it, subtract it to engrave, or use
   it in `paint`. On flat faces it is exact at any `resolution`, even if tiny; do not draw letters
@@ -107,6 +109,8 @@ color. Whatever surface of the part lies in or on such a shape takes its color.
   Areas of the same size are together, with the size of `each`, or length and width as `flat` if they do
   not lie along the axes. `pattern` has the center of the `first`, or the middles of its short sides if
   `flat`, and even steps to `count` places, less those in `without`. Else `centers` or `ends` list them.
+- `texts`: the box around each text that is seen, so on a flat face `min` to `max` has its depth or
+  height, the width of upright strokes, and the smallest `gap` between letters. Do not probe these.
 - Compare `size`, `min`, `max`, `volume` with what you intended. For the rest, prefer `measure` to
   computing. Coordinates are those of the model with every joint at 0.
 

@@ -1,16 +1,20 @@
-//! Text on flat faces, cut into the finished mesh along the exact outlines of its letters.
+//! Text on flat faces and round holes through them, cut into the finished mesh along their
+//! exact outlines.
 //!
-//! Letters are small compared to what they are on. A grid fine enough for them would be far
+//! Letters and screw holes are small compared to what they are on. A grid fine enough for them would be far
 //! too fine for the rest. So the rest is meshed without them where possible. Wherever this is
-//! not sure to give the same solid, the text stays a shape like any other.
+//! not sure to give the same solid, they stay shapes like any other.
 
 use std::collections::{HashMap, HashSet};
 
 use c3d_core::math::DVec2;
+use c3d_core::parallel::parallel_map;
+
+use serde::{Deserialize, Serialize};
 
 use crate::letters::Letters;
 use crate::paint::{self, Area, ColorReport, Look, Paint};
-use crate::shape::{Place, Shape, Text, Use};
+use crate::shape::{Level, Place, Shape, Text, Use};
 use crate::triangulate::triangulate;
 use crate::{analyze, Indexed, Part, Vec3};
 
@@ -21,6 +25,15 @@ const ON: f64 = 1e-7;
 const FLAT: f64 = 0.05;
 /// Sides of letters that turn by less than this angle are one curved side.
 const SMOOTH_COS: f64 = 0.975;
+/// Round holes with a larger radius than this, in cells, are good enough as they are.
+const ROUND: f64 = 12.0;
+/// More texts and holes than this are left alone, as each takes a look at the whole mesh.
+const MANY: usize = 300;
+/// So far apart are the sides of round holes from a circle, compared to the radius.
+const CHORD: f64 = 1.3e-3;
+/// Where to look at the sides, as shares of their height.
+const SIDE: [f64; 7] = [0.03, 0.18, 0.34, 0.5, 0.66, 0.82, 0.97];
+
 /// Share of an area by which sums of its pieces may be off.
 const SAME_AREA: f64 = 1e-6;
 
@@ -41,8 +54,10 @@ struct Stamp {
     purpose: Use,
     paint: Option<Paint>,
     faces: Vec<Face>,
-    /// Height of the flat ends of the letters, if they have any.
-    end: Option<f64>,
+    /// From the first face to the end or the second face.
+    levels: Vec<Level>,
+    /// Whether the letters have flat ends.
+    has_end: bool,
 }
 
 /// A flat face across the letters, at a height along their axis, and where its outside is.
@@ -60,21 +75,28 @@ pub(crate) struct Stamped {
     pub colors: Vec<ColorReport>,
 }
 
-/// Take the text on flat faces out of a part, if there is any. What is found not to fit goes
-/// to `left`, and stays in it.
+/// Take the text on flat faces and round holes out of a part, if there are any. What is found
+/// not to fit goes to `left`, and stays in it.
 pub(crate) fn plan(part: &Part, shape: &Shape, left: &mut HashSet<usize>) -> Option<Plan> {
     loop {
         match plan_without(part, shape, left) {
             Ok(plan) => return plan,
-            Err(number) => left.insert(number),
+            Err(numbers) => left.extend(numbers),
         };
     }
 }
 
-/// The error is the number of a text that does not fit.
-fn plan_without(part: &Part, shape: &Shape, left: &HashSet<usize>) -> Result<Option<Plan>, usize> {
+/// The error has the numbers of what does not fit.
+fn plan_without(
+    part: &Part,
+    shape: &Shape,
+    left: &HashSet<usize>,
+) -> Result<Option<Plan>, Vec<usize>> {
+    let (low, high) = shape.bounds();
+    let size = (high - low).max_element();
+    let round = size / f64::from(part.resolution) * ROUND;
     let (mut texts, mut count) = (Vec::new(), 0);
-    let base = shape.without_texts(left, &mut count, &mut texts);
+    let base = shape.without_texts(left, round, &mut count, &mut texts);
     // With the number of paints before each.
     let mut texts: Vec<(usize, Text, usize)> =
         texts.into_iter().map(|(n, text)| (n, text, 0)).collect();
@@ -93,13 +115,25 @@ fn plan_without(part: &Part, shape: &Shape, left: &HashSet<usize>) -> Result<Opt
     if texts.is_empty() {
         return Ok(None);
     }
+    if texts.len() > MANY {
+        return Err((0..count).collect());
+    }
     let (low, high) = base.bounds();
     let on = (high - low).max_element() * ON;
+    let mut wrong: Vec<usize> = Vec::new();
     let mut stamps: Vec<Stamp> = Vec::new();
+    let mut boxes: Vec<(Vec3, Vec3)> = Vec::new();
     for (number, text, before) in texts {
-        let mut stamp = place(&base, text, number, on).ok_or(number)?;
+        if wrong.contains(&number) {
+            continue;
+        }
+        let Some(mut stamp) = place(&base, text, number, on) else {
+            wrong.push(number);
+            continue;
+        };
+        let corners = stamp.corners();
+        let mut is_wrong = false;
         for (_, area) in free.iter().filter(|(index, _)| *index >= before) {
-            let corners = stamp.corners();
             let far = corners.iter().map(|p| area.shape.distance(*p));
             let (low, high) = far.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), d| {
                 (low.min(d), high.max(d))
@@ -107,18 +141,23 @@ fn plan_without(part: &Part, shape: &Shape, left: &HashSet<usize>) -> Result<Opt
             if high <= on {
                 stamp.paint = Some(area.paint.clone());
             } else if low <= on {
-                return Err(number);
+                is_wrong = true;
             }
         }
         // What one puts on must not be in the way of another.
-        let (low, high) = stamp.bounds();
-        for other in &stamps {
-            let (other_low, other_high) = other.bounds();
-            if low.cmple(other_high).all() && other_low.cmple(high).all() {
-                return Err(number);
-            }
+        let (low, high) = bounds(&corners);
+        is_wrong |= boxes.iter().any(|(other_low, other_high)| {
+            low.cmple(*other_high).all() && other_low.cmple(high).all()
+        });
+        if is_wrong {
+            wrong.push(number);
+            continue;
         }
+        boxes.push((low, high));
         stamps.push(stamp);
+    }
+    if !wrong.is_empty() {
+        return Err(wrong);
     }
     let mut areas = if base.has_paint() {
         base.areas()
@@ -134,20 +173,29 @@ fn plan_without(part: &Part, shape: &Shape, left: &HashSet<usize>) -> Result<Opt
     }))
 }
 
-/// Find the flat faces that a text crosses.
+/// Find the flat faces that a text or hole crosses.
 fn place(base: &Shape, text: Text, number: usize, on: f64) -> Option<Stamp> {
     let Text {
         letters,
-        half,
+        profile,
         place,
         purpose,
         paint,
     } = text;
     let on = on / place.scale;
+    let (low, high) = (profile.first()?.z, profile.last()?.z);
+    // Those at the tip of a cone are not seen if it is not in the solid.
+    let sizes = profile.iter().map(|level| level.size);
+    let least = sizes
+        .filter(|size| *size > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let (middle, half) = ((low + high) * 0.5, (high - low) * 0.5);
     let mut faces: Option<Vec<Face>> = None;
     let points = || letters.letters.iter().flat_map(|l| &l.outlines);
-    for p in points().flat_map(|outline| outline.points()) {
-        let distance = |z: f64| base.distance(place.out(p.extend(z))) / place.scale;
+    let points = || points().flat_map(|outline| outline.points());
+    for p in points() {
+        let p = *p * least;
+        let distance = |z: f64| base.distance(place.out(p.extend(z + middle))) / place.scale;
         let found = crossings(&distance, half, on)?;
         let Some(faces) = &faces else {
             faces = Some(found);
@@ -158,15 +206,57 @@ fn place(base: &Shape, text: Text, number: usize, on: f64) -> Option<Stamp> {
             return None;
         }
     }
-    let faces = faces?;
-    let end = match (purpose, faces.as_slice()) {
-        (Use::Raise, [face]) => Some(if face.up { half } else { -half }),
-        (Use::Cut, [face]) => Some(if face.up { -half } else { half }),
-        (Use::Cut, [Face { up: true, .. }, Face { up: false, .. }]) => None,
-        (Use::Paint, [_] | [Face { up: true, .. }, Face { up: false, .. }]) => None,
+    let mut faces = faces?;
+    for face in &mut faces {
+        face.height += middle;
+    }
+    let has_end = match (purpose, faces.as_slice()) {
+        (Use::Raise | Use::Cut, [_]) => true,
+        (Use::Cut, [Face { up: true, .. }, Face { up: false, .. }]) => false,
+        (Use::Paint, [_] | [Face { up: true, .. }, Face { up: false, .. }]) => false,
         _ => return None,
     };
-    if end.is_some_and(|end| (end - faces[0].height).abs() < on * 100.0) {
+    let start = faces[0].height;
+    // Painted ones are flat on the faces.
+    let goes_up = faces[0].up == (purpose == Use::Raise);
+    let (from, to) = match (faces.get(1), goes_up) {
+        (Some(other), _) => (other.height, start),
+        (None, true) => (start, high),
+        (None, false) => (low, start),
+    };
+    if to - from < on * 100.0 {
+        return None;
+    }
+    let mut levels: Vec<Level> = Vec::new();
+    for pair in profile.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let (lower, upper) = (a.z.max(from), b.z.min(to));
+        if upper - lower > on {
+            let level = |z: f64| Level {
+                z,
+                size: a.size + (b.size - a.size) * (z - a.z) / (b.z - a.z),
+            };
+            let ends = [level(lower), level(upper)];
+            let is_known = levels.last().is_some_and(|last| {
+                (last.size - ends[0].size).abs() < on && (last.z - ends[0].z).abs() < on
+            });
+            levels.extend(&ends[usize::from(is_known)..]);
+        }
+    }
+    if !goes_up {
+        levels.reverse();
+    }
+    // The face has to be there at the size that it is cut with.
+    for (face, level) in faces.iter().zip([levels.first()?, levels.last()?]) {
+        let is_off = |p: &DVec2| {
+            let p = place.out((*p * level.size).extend(face.height));
+            base.distance(p).abs() > on * place.scale * 10.0
+        };
+        if (level.z - face.height).abs() > on * 10.0 || points().any(is_off) {
+            return None;
+        }
+    }
+    if levels.iter().any(|level| level.size < on * 100.0) {
         return None;
     }
     Some(Stamp {
@@ -176,7 +266,8 @@ fn place(base: &Shape, text: Text, number: usize, on: f64) -> Option<Stamp> {
         purpose,
         paint,
         faces,
-        end,
+        levels,
+        has_end,
     })
 }
 
@@ -224,29 +315,127 @@ fn crossings(distance: &dyn Fn(f64) -> f64, half: f64, on: f64) -> Option<Vec<Fa
     None
 }
 
+fn bounds(points: &[Vec3]) -> (Vec3, Vec3) {
+    let none = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    let wider = |(low, high): (Vec3, Vec3), p: &Vec3| (low.min(*p), high.max(*p));
+    points.iter().fold(none, wider)
+}
+
 impl Stamp {
     fn points(&self) -> impl Iterator<Item = DVec2> + '_ {
         let outlines = self.letters.letters.iter().flat_map(|l| &l.outlines);
         outlines.flat_map(|outline| outline.points()).copied()
     }
 
-    fn heights(&self) -> impl Iterator<Item = f64> + '_ {
-        self.faces.iter().map(|face| face.height).chain(self.end)
+    fn ring(&self, level: Level) -> impl Iterator<Item = Vec3> + '_ {
+        self.points()
+            .map(move |p| self.place.out((p * level.size).extend(level.z)))
     }
 
+    /// Of all that will be seen of it.
     fn corners(&self) -> Vec<Vec3> {
-        let at = |z: f64| self.points().map(move |p| self.place.out(p.extend(z)));
-        self.heights().flat_map(at).collect()
+        let count = match (self.purpose, self.faces.len()) {
+            (Use::Paint, 1) => 1,
+            _ => self.levels.len(),
+        };
+        let levels = self.levels[..count].iter();
+        levels.flat_map(|level| self.ring(*level)).collect()
     }
 
-    fn bounds(&self) -> (Vec3, Vec3) {
-        let corners = self.corners();
-        corners
-            .iter()
-            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), p| {
-                (low.min(*p), high.max(*p))
-            })
+    /// Whether the sides are on the surface of the whole `shape`, and nothing is in holes.
+    fn fits(&self, shape: &Shape, on: f64) -> bool {
+        if self.purpose == Use::Paint {
+            return true;
+        }
+        let is_round = self.letters.text.is_empty();
+        let mut sides: Vec<(Vec3, f64)> = Vec::new();
+        let mut lines: Vec<[Vec3; 2]> = Vec::new();
+        for pair in self.levels.windows(2) {
+            let size = pair[0].size.max(pair[1].size) * self.place.scale;
+            let near = on * 10.0 + if is_round { size * CHORD } else { 0.0 };
+            let [from, to]: [Vec<Vec3>; 2] =
+                [pair[0], pair[1]].map(|level| self.ring(level).collect());
+            let mut start = 0;
+            for outline in self.letters.letters.iter().flat_map(|l| &l.outlines) {
+                let count = outline.points().len();
+                for i in 0..count {
+                    let (a, b) = (start + i, start + (i + 1) % count);
+                    let (low, high) = ((from[a] + from[b]) * 0.5, (to[a] + to[b]) * 0.5);
+                    sides.extend(SIDE.map(|share| (low.lerp(high, share), near)));
+                }
+                start += count;
+            }
+            if is_round && pair[0].z != pair[1].z {
+                let center = |level: Level| self.place.out(Vec3::Z * level.z);
+                let (a, b) = (center(pair[0]), center(pair[1]));
+                lines.push([a, b]);
+                let inner = (from.iter().zip(&to)).step_by(4);
+                lines.extend(inner.map(|(c, d)| [a.lerp(*c, 0.95), b.lerp(*d, 0.95)]));
+            }
+        }
+        let is_on = |(p, near): &(Vec3, f64)| shape.distance(*p).abs() <= *near;
+        let is_free = |[a, b]: &[Vec3; 2]| {
+            let mut share = 0.01;
+            while share < 0.99 {
+                let free = shape.distance(a.lerp(*b, share));
+                if free <= 0.0 {
+                    return false;
+                }
+                share += (free / a.distance(*b)).max(0.005);
+            }
+            true
+        };
+        parallel_map(&sides, is_on).into_iter().all(|is| is) && lines.iter().all(is_free)
     }
+}
+
+/// A line of text in the finished solid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextReport {
+    /// What is written.
+    pub text: String,
+    /// Lowest corner of what is seen of it. On a flat face, that is all from there on.
+    pub min: [f64; 3],
+    /// Highest corner.
+    pub max: [f64; 3],
+    /// Width of upright strokes, in meters.
+    pub stroke: f64,
+    /// Smallest distance between two letters, in meters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<f64>,
+}
+
+/// All texts of a part.
+pub(crate) fn texts(part: &Part, shape: &Shape, plan: Option<&Plan>) -> Vec<TextReport> {
+    let mut texts = Vec::new();
+    for shape in std::iter::once(shape).chain(&part.paint) {
+        shape.all_texts(Place::HERE, &mut texts);
+    }
+    let stamps = plan.map_or(&[][..], |plan| &plan.stamps);
+    let report = |text: Text| {
+        let is_it =
+            |stamp: &&Stamp| stamp.place == text.place && stamp.letters.text == text.letters.text;
+        let (low, high) = match stamps.iter().find(is_it) {
+            Some(stamp) => bounds(&stamp.corners()),
+            None => {
+                let points = text.letters.letters.iter().flat_map(|l| &l.outlines);
+                let points = points.flat_map(|outline| outline.points());
+                let out = |p: &DVec2| {
+                    let at = |level: &Level| text.place.out(p.extend(level.z));
+                    text.profile.iter().map(at).collect::<Vec<_>>()
+                };
+                bounds(&points.flat_map(out).collect::<Vec<_>>())
+            }
+        };
+        TextReport {
+            min: low.to_array(),
+            max: high.to_array(),
+            stroke: text.letters.stroke() * text.place.scale,
+            gap: text.letters.gap().map(|gap| gap * text.place.scale),
+            text: text.letters.text,
+        }
+    };
+    texts.into_iter().map(report).collect()
 }
 
 impl Plan {
@@ -277,13 +466,15 @@ impl Plan {
             });
             let (faces, sides) = (mesh.triangles.len(), given.triangles.len());
             let pressed = stamp.press(mesh, &mut given, label, cell);
-            let kept = pressed.ok_or(stamp.number)?;
+            let (kept, ends) = pressed.ok_or(stamp.number)?;
             // Something else may be in what was cut, or cut from what was put on.
-            let is_off = |t: &[u32; 3]| {
+            let center = |t: &[u32; 3]| {
                 let [a, b, c] = t.map(|v| mesh.positions[v as usize]);
-                shape.distance((a + b + c) / 3.0).abs() > self.on * 10.0
+                (a + b + c) / 3.0
             };
-            if given.triangles[sides..].iter().any(is_off) {
+            let ends = &given.triangles[sides..][..ends];
+            let is_off = |t| shape.distance(center(t)).abs() > self.on * 10.0;
+            if ends.iter().any(is_off) || !stamp.fits(shape, self.on) {
                 return Err(stamp.number);
             }
             let Some(paint) = stamp.paint.as_ref().filter(|_| stamp.purpose != Use::Raise) else {
@@ -352,43 +543,53 @@ struct Cut {
 }
 
 impl Stamp {
-    /// Returns where the new triangles of the faces start in the mesh.
+    /// Returns where the new triangles of the faces start in the mesh, and how many of those
+    /// that are `given` are at the end.
     fn press(
         &self,
         mesh: &mut Indexed,
         given: &mut Given,
         label: Option<u32>,
         cell: f64,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         let mut cuts = Vec::new();
         let mut kept = usize::MAX;
-        for face in &self.faces {
-            let (cut, from) = self.cut(mesh, *face, label, cell)?;
+        let sizes = [self.levels.first()?.size, self.levels.last()?.size];
+        for (face, size) in self.faces.iter().zip(sizes) {
+            let letters = self.letters.map(|p| p * size);
+            let (cut, from) = self.cut(&letters, mesh, *face, label, cell)?;
             kept = kept.min(from);
             cuts.push(cut);
         }
         if self.purpose == Use::Paint {
-            return Some(kept);
+            return Some((kept, 0));
         }
         let points: Vec<DVec2> = self.points().collect();
         let up = self.faces[0].up;
         let near = &cuts[0];
-        let far = match (self.end, cuts.get(1)) {
-            (Some(end), _) => {
-                let start = mesh.positions.len() as u32;
-                let place = |p: &DVec2| self.place.out(p.extend(end));
-                mesh.positions.extend(points.iter().map(place));
-                let ring: Vec<u32> = (start..mesh.positions.len() as u32).collect();
-                let normal = self.place.turn(Vec3::Z * if up { 1.0 } else { -1.0 });
-                for (t, below) in &near.inside {
-                    let label = self.label(label, *below);
-                    given.push(!up, t.map(|i| ring[i]), [normal; 3], label);
-                }
-                ring
+        let mut rings = vec![near.ring.clone()];
+        let between = 1..self.levels.len() - usize::from(!self.has_end);
+        for level in &self.levels[between] {
+            let start = mesh.positions.len() as u32;
+            mesh.positions.extend(self.ring(*level));
+            rings.push((start..mesh.positions.len() as u32).collect());
+        }
+        let first = given.triangles.len();
+        if self.has_end {
+            let normal = self.place.turn(Vec3::Z * if up { 1.0 } else { -1.0 });
+            for (t, below) in &near.inside {
+                let label = self.label(label, *below);
+                given.push(
+                    !up,
+                    t.map(|i| rings[rings.len() - 1][i]),
+                    [normal; 3],
+                    label,
+                );
             }
-            (None, Some(other)) => other.ring.clone(),
-            (None, None) => return None,
-        };
+        } else {
+            rings.push(cuts.get(1)?.ring.clone());
+        }
+        let ends = given.triangles.len() - first;
         let label = self.label(label, near.inside.first()?.1);
         // Sides, with the letter to the left of each.
         let edges: HashSet<(usize, usize)> = near
@@ -411,18 +612,23 @@ impl Stamp {
                 along.perp().normalize() * out
             };
             let normals: Vec<DVec2> = (0..count).map(normal).collect();
-            let shared = |i: usize, own: usize| {
+            let shared = |i: usize, own: usize, pair: &[Level]| {
                 let (a, b) = (normals[(i + count - 1) % count], normals[i % count]);
                 let n = if a.dot(b) >= SMOOTH_COS {
                     (a + b).normalize()
                 } else {
                     normals[own]
                 };
-                self.place.turn(n.extend(0.0))
+                // Only holes get wider or narrower.
+                let (rise, grow) = (pair[1].z - pair[0].z, pair[1].size - pair[0].size);
+                let slope = grow * if up { -1.0 } else { 1.0 };
+                let n = (n * rise.abs()).extend(slope).normalize();
+                self.place.turn(n)
             };
-            for i in 0..count {
+            let walls = self.levels.windows(2).zip(rings.windows(2));
+            for (i, (pair, rings)) in (0..count).flat_map(|i| walls.clone().map(move |w| (i, w))) {
                 let (mut a, mut b) = (at(i), at(i + 1));
-                let (mut n, mut m) = (shared(i, i), shared(i + 1, i));
+                let (mut n, mut m) = (shared(i, i, pair), shared(i + 1, i, pair));
                 if !is_left {
                     (a, b) = (b, a);
                     (n, m) = (m, n);
@@ -430,14 +636,14 @@ impl Stamp {
                 if !edges.contains(&(a, b)) {
                     return None;
                 }
-                let [a0, b0] = [a, b].map(|i| near.ring[i]);
-                let [a1, b1] = [a, b].map(|i| far[i]);
+                let [a0, b0] = [a, b].map(|i| rings[0][i]);
+                let [a1, b1] = [a, b].map(|i| rings[1][i]);
                 given.push(!up, [a0, b0, b1], [n, m, m], label);
                 given.push(!up, [a0, b1, a1], [n, m, n], label);
             }
             start += count;
         }
-        Some(kept)
+        Some((kept, ends))
     }
 
     /// What is put on has the look of the part, and what is cut in that of the face there,
@@ -451,13 +657,16 @@ impl Stamp {
     /// unless they are only painted. Also returns where the new ones start.
     fn cut(
         &self,
+        outlines: &Letters,
         mesh: &mut Indexed,
         face: Face,
         label: Option<u32>,
         cell: f64,
     ) -> Option<(Cut, usize)> {
-        let letters: Vec<DVec2> = self.points().collect();
-        let (low, high) = self.letters.bounds();
+        let letters = outlines.letters.iter().flat_map(|l| &l.outlines);
+        let letters = letters.flat_map(|outline| outline.points());
+        let letters: Vec<DVec2> = letters.copied().collect();
+        let (low, high) = outlines.bounds();
         let flat = cell * FLAT / self.place.scale;
         let side = if face.up { 1.0 } else { -1.0 };
         let local: Vec<Vec3> = mesh
@@ -517,7 +726,7 @@ impl Stamp {
         let place = |p: &DVec2| self.place.out(p.extend(face.height));
         vertices.extend(start..start + letters.len() as u32);
         let mut count = first;
-        for outline in self.letters.letters.iter().flat_map(|l| &l.outlines) {
+        for outline in outlines.letters.iter().flat_map(|l| &l.outlines) {
             let n = outline.points().len();
             edges.extend((0..n).map(|i| [count + i, count + (i + 1) % n]));
             count += n;
@@ -534,7 +743,7 @@ impl Stamp {
             let corners = t.map(|i| points[i]);
             let center = (corners[0] + corners[1] + corners[2]) / 3.0;
             let below = patches.iter().find(|(p, _)| holds(p, center));
-            let in_letter = self.letters.distance(center) < 0.0;
+            let in_letter = outlines.distance(center) < 0.0;
             let Some((_, under)) = below else {
                 if in_letter {
                     return None;
@@ -558,7 +767,7 @@ impl Stamp {
         }
         let is = |sum: f64, wanted: f64| (sum - wanted).abs() <= wanted * SAME_AREA;
         let wanted: f64 = patches.iter().map(|(t, _)| area(*t)).sum();
-        if !is(whole, wanted) || !is(written, self.letters.area()) {
+        if !is(whole, wanted) || !is(written, outlines.area()) {
             return None;
         }
         mesh.positions.extend(letters.iter().map(place));

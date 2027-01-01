@@ -2496,3 +2496,105 @@ fn text_has_its_own_color() {
     let both = build_at(json!({"op": "union", "children": [plate, raised]}), 24);
     assert_eq!(both.mesh.areas.len(), 1);
 }
+
+/// Area of the polygon that round holes are cut with.
+fn circle(radius: f64) -> f64 {
+    let sides = 64.0;
+    0.5 * sides * (std::f64::consts::TAU / sides).sin() * radius * radius
+}
+
+fn cut(tools: Vec<Value>) -> Value {
+    let mut children = vec![json!({"op": "box", "size": [4, 0.2, 2]})];
+    children.extend(tools);
+    json!({"op": "difference", "children": children})
+}
+
+fn hole(radius: f64, height: f64, y: f64) -> Value {
+    json!({"op": "cylinder", "radius": radius, "height": height, "at": [0.5, y, 0.3]})
+}
+
+#[test]
+fn small_round_holes_are_exact() {
+    let area = circle(0.05);
+    // A frustum, as a part of the prism over its larger end.
+    let cone = |r: f64, s: f64, h: f64| circle(1.0) * h * (r * r + r * s + s * s) / 3.0;
+    let sink = json!({"op": "cone", "radius_bottom": 0.05, "radius_top": 0.15, "height": 0.1,
+        "at": [0.5, 0.1, 0.3]});
+    let cases = [
+        // Through, from either side only so deep, with a step, and with a countersink.
+        (vec![hole(0.05, 1.0, 0.0)], area * 0.2),
+        (vec![hole(0.05, 0.2, 0.0)], area * 0.2),
+        (vec![hole(0.05, 0.2, 0.15)], area * 0.05),
+        (vec![hole(0.05, 0.2, -0.15)], area * 0.05),
+        (
+            vec![json!({"op": "union", "children": [hole(0.05, 1.0, 0.0), hole(0.1, 0.2, 0.15)]})],
+            area * 0.15 + circle(0.1) * 0.05,
+        ),
+        (
+            vec![json!({"op": "union", "children": [hole(0.05, 1.0, 0.0), sink]})],
+            area * 0.15 + cone(0.05, 0.1, 0.05),
+        ),
+    ];
+    for (tools, volume) in cases {
+        let what = format!("{tools:?}");
+        let part = build_at(cut(tools), 24);
+        let gone = 1.6 - part.report.mesh.volume;
+        assert!(
+            (gone - volume).abs() < volume * 1e-4,
+            "{gone} {volume} {what}"
+        );
+        // All normals are those of a circle around the axis, or flat.
+        for (p, n) in part.mesh.positions.iter().zip(&part.mesh.normals) {
+            let (x, z) = (f64::from(p[0]) - 0.5, f64::from(p[2]) - 0.3);
+            if x.hypot(z) < 0.16 && n[1].abs() < 0.99 {
+                let along = (x * f64::from(n[0]) + z * f64::from(n[2])) / x.hypot(z);
+                assert!(
+                    along < 0.0 && along.hypot(f64::from(n[1])) > 1.0 - 1e-5,
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn holes_that_meet_others_keep_their_shape() {
+    let volume = |tools: Vec<Value>| 1.6 - build_at(cut(tools), 320).report.mesh.volume;
+    let one = volume(vec![hole(0.05, 1.0, 0.0)]);
+    // A thin channel from the side goes through it.
+    let channel = json!({"op": "cylinder", "radius": 0.025, "height": 3, "rotate": [0, 0, 90],
+        "at": [0.5, 0, 0.3]});
+    let alone = volume(vec![channel.clone()]);
+    let both = volume(vec![hole(0.05, 1.0, 0.0), channel]);
+    // Close to a slab through the cylinder as wide as the channel.
+    let common = std::f64::consts::PI * 0.025 * 0.025 * 0.1;
+    assert!(
+        (one + alone - both - common).abs() < common * 0.3,
+        "{one} {alone} {both}"
+    );
+
+    // The lowest part is closed again.
+    let plug = json!({"op": "box", "size": [0.3, 0.02, 0.3], "at": [0.5, -0.09, 0.3]});
+    let closed = json!({"op": "union", "children": [cut(vec![hole(0.05, 1.0, 0.0)]), plug]});
+    let gone = 1.6 - build_at(closed, 320).report.mesh.volume;
+    close(gone, one * 0.9, 0.01);
+}
+
+#[test]
+fn texts_are_measured() {
+    let plate = json!({"op": "box", "size": [4, 1, 0.1]});
+    let shape = json!({"op": "union", "children": [
+        {"op": "difference", "children": [plate, text("il", 0.04, 0.05)]},
+        {"op": "text", "text": "H", "size": 0.2, "bold": true, "height": 0.1, "at": [1, 0, 0.05]}
+    ]});
+    let report = build_at(shape, 24).report;
+    let [low, high] = [&report.texts[0], &report.texts[1]];
+    assert_eq!((low.text.as_str(), high.text.as_str()), ("il", "H"));
+    close(low.min[2], 0.03, 1e-6);
+    close(low.max[2], 0.05, 1e-6);
+    close(high.min[2], 0.05, 1e-6);
+    close(high.max[2], 0.1, 1e-6);
+    close(high.max[1], 0.2, 1e-6);
+    close((high.min[0] + high.max[0]) * 0.5, 1.0, 1e-6);
+    assert!(high.gap.is_none() && low.gap.is_some_and(|gap| (0.01..0.05).contains(&gap)));
+}

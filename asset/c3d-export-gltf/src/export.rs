@@ -518,6 +518,13 @@ impl GlbBuilder {
         mesh: Option<usize>,
         children: Vec<usize>,
     ) -> usize {
+        // Groups often have the name of what is in them, but names should tell nodes apart.
+        let is_taken = |name: &str| self.nodes.iter().any(|node| node["name"] == name);
+        let name = if mesh.is_none() && !children.is_empty() && is_taken(&name) {
+            format!("{name}-group")
+        } else {
+            name
+        };
         let (translation, rotation, scale) = transform_to_trs(transform);
         let mut node = json!({
             "name": name,
@@ -971,5 +978,15 @@ mod tests {
         let json_start = 20;
         let json_end = json_start + json_length;
         Ok(serde_json::from_slice(&bytes[json_start..json_end])?)
+    }
+
+    #[test]
+    fn groups_do_not_share_the_name_of_what_is_in_them() {
+        let mut builder = GlbBuilder::new();
+        let part = builder.add_node("sign".into(), Transform::IDENTITY, Some(0), vec![]);
+        builder.add_node("sign".into(), Transform::IDENTITY, None, vec![part]);
+        builder.add_node("plate".into(), Transform::IDENTITY, None, vec![part]);
+        let names: Vec<_> = builder.nodes.iter().map(|node| &node["name"]).collect();
+        assert_eq!(names, ["sign", "sign-group", "plate"]);
     }
 }

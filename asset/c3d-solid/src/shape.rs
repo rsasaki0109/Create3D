@@ -153,7 +153,7 @@ pub(crate) enum Op {
 }
 
 /// From the space of a shape out to that of the part.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Place {
     at: Vec3,
     rotation: DQuat,
@@ -161,7 +161,7 @@ pub(crate) struct Place {
 }
 
 impl Place {
-    const HERE: Self = Self {
+    pub(crate) const HERE: Self = Self {
         at: Vec3::ZERO,
         rotation: DQuat::IDENTITY,
         scale: 1.0,
@@ -188,6 +188,13 @@ impl Place {
     }
 }
 
+/// A height, and the size there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Level {
+    pub z: f64,
+    pub size: f64,
+}
+
 /// What a text does to the solid.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Use {
@@ -196,20 +203,90 @@ pub(crate) enum Use {
     Paint,
 }
 
-/// A text within a part.
+/// A text within a part, or something round that is cut out.
 #[derive(Debug, Clone)]
 pub(crate) struct Text {
     pub letters: Letters,
-    /// It reaches from `-half` to `half`.
-    pub half: f64,
+    /// How much the letters are enlarged at which height, upwards. Changes at once have the same
+    /// height twice.
+    pub profile: Vec<Level>,
     pub place: Place,
     pub purpose: Use,
     pub paint: Option<Paint>,
 }
 
+/// Sides of the circles that round holes are made of.
+const SIDES: u32 = 64;
+/// Outlines spun around an axis with more points than this are left alone.
+const MOST: usize = 12;
+
+/// The radius of an outline spun around Y, upwards, if there is one at each height.
+fn radii(outline: &Polygon) -> Option<Vec<Level>> {
+    let points = outline.points();
+    let count = points.len();
+    if count > MOST {
+        return None;
+    }
+    // The side on the axis comes first.
+    let on_axis = |i: usize| points[i % count].x == 0.0;
+    let first = (0..count).find(|i| on_axis(*i) && on_axis(i + 1))? + 1;
+    let mut profile: Vec<Level> = (0..count)
+        .map(|i| points[(first + i) % count])
+        .map(|p| Level { z: p.y, size: p.x })
+        .collect();
+    if profile[0].z > profile[count - 1].z {
+        profile.reverse();
+    }
+    profile
+        .windows(2)
+        .all(|pair| pair[0].z <= pair[1].z)
+        .then_some(profile)
+}
+
+/// The largest size at each height. None if there is nothing at one in between.
+fn outermost(pieces: &[Vec<Level>]) -> Option<Vec<Level>> {
+    let slopes = || pieces.iter().flat_map(|piece| piece.windows(2));
+    let slopes: Vec<[Level; 2]> = slopes()
+        .filter(|pair| pair[1].z > pair[0].z)
+        .map(|pair| [pair[0], pair[1]])
+        .collect();
+    let size = |[a, b]: &[Level; 2], z: f64| a.size + (b.size - a.size) * (z - a.z) / (b.z - a.z);
+    let mut heights: Vec<f64> = slopes.iter().flatten().map(|level| level.z).collect();
+    for (i, one) in slopes.iter().enumerate() {
+        for other in &slopes[i + 1..] {
+            let (low, high) = (one[0].z.max(other[0].z), one[1].z.min(other[1].z));
+            if low < high {
+                let [a, b] = [low, high].map(|z| size(one, z) - size(other, z));
+                if a * b < 0.0 {
+                    heights.push(low + (high - low) * a / (a - b));
+                }
+            }
+        }
+    }
+    heights.sort_by(f64::total_cmp);
+    let all = heights.last()? - heights.first()?;
+    heights.dedup_by(|a, b| *a - *b < all * 1e-9);
+    let mut profile: Vec<Level> = Vec::new();
+    for pair in heights.windows(2) {
+        let middle = (pair[0] + pair[1]) * 0.5;
+        let there = slopes
+            .iter()
+            .filter(|slope| slope[0].z < middle && middle < slope[1].z);
+        let top = there.max_by(|a, b| size(a, middle).total_cmp(&size(b, middle)))?;
+        profile.extend([pair[0], pair[1]].map(|z| Level {
+            z,
+            size: size(top, z),
+        }));
+    }
+    profile.dedup_by(|a, b| a.z == b.z && (a.size - b.size).abs() < 1e-9 * all);
+    Some(profile)
+}
+
 /// Takes texts out of a shape, see [`Shape::without_texts`].
 struct Taker<'a> {
     left: &'a HashSet<usize>,
+    /// Largest radius of round holes to take as well.
+    round: f64,
     count: &'a mut usize,
     texts: &'a mut Vec<(usize, Text)>,
 }
@@ -225,8 +302,8 @@ impl Taker<'_> {
                 }
                 let rest = children.iter().filter_map(|child| {
                     if child.is_text() {
-                        return (!self.takes(child, place, Use::Raise, paint))
-                            .then(|| child.clone());
+                        let is_taken = self.takes(child, place, Use::Raise, paint);
+                        return (!is_taken).then(|| child.clone());
                     }
                     Some(self.take(child, place, paint))
                 });
@@ -238,7 +315,7 @@ impl Taker<'_> {
             Op::Difference { children, smooth } if smooth.width == 0.0 => {
                 let mut rest = vec![self.take(&children[0], place, paint)];
                 let cut = children[1..].iter();
-                let cut = cut.filter(|c| !(c.is_text() && self.takes(c, place, Use::Cut, None)));
+                let cut = cut.filter(|c| !self.takes(c, place, Use::Cut, None));
                 rest.extend(cut.cloned());
                 Op::Difference {
                     children: rest,
@@ -253,15 +330,22 @@ impl Taker<'_> {
         }
     }
 
-    /// Take a shape that is only text, unless it has to stay.
-    fn takes(&mut self, text: &Shape, around: Place, purpose: Use, paint: Option<&Paint>) -> bool {
-        let number = *self.count;
-        *self.count += 1;
-        if self.left.contains(&number) {
+    /// Take a shape that is only text or round holes, unless it has to stay.
+    fn takes(&mut self, shape: &Shape, around: Place, purpose: Use, paint: Option<&Paint>) -> bool {
+        let mut found = Vec::new();
+        if !shape.find_texts(around, purpose, paint, &mut found) {
             return false;
         }
-        let mut found = Vec::new();
-        text.find_texts(around, purpose, paint, &mut found);
+        let number = *self.count;
+        *self.count += 1;
+        let radius = |text: &Text| {
+            let sizes = text.profile.iter().map(|level| level.size);
+            sizes.fold(0.0, f64::max) * text.place.scale
+        };
+        let is_large = |text: &Text| text.letters.text.is_empty() && radius(text) > self.round;
+        if self.left.contains(&number) || found.iter().any(is_large) {
+            return false;
+        }
         self.texts
             .extend(found.into_iter().map(|text| (number, text)));
         true
@@ -724,15 +808,22 @@ impl Shape {
         }
     }
 
-    /// The shape without the text that is put on or cut in as it is, which goes to `texts`.
+    /// The shape without the text that is put on or cut in as it is, and without round holes up
+    /// to a radius of `round`, which go to `texts`.
     /// Those with the numbers in `left` stay. All are counted in `count`.
     pub(crate) fn without_texts(
         &self,
         left: &HashSet<usize>,
+        round: f64,
         count: &mut usize,
         texts: &mut Vec<(usize, Text)>,
     ) -> Self {
-        let mut taker = Taker { left, count, texts };
+        let mut taker = Taker {
+            left,
+            round,
+            count,
+            texts,
+        };
         taker.take(self, Place::HERE, None)
     }
 
@@ -762,26 +853,100 @@ impl Shape {
         }
     }
 
+    /// Returns whether there is nothing else in it. What is cut may also be round.
     fn find_texts(
         &self,
         around: Place,
         purpose: Use,
         paint: Option<&Paint>,
         texts: &mut Vec<Text>,
-    ) {
+    ) -> bool {
         let place = around.of(self);
         let paint = self.paint.as_deref().or(paint);
-        if let Op::Text { letters, half } = &self.op {
+        let mut push = |letters, place, profile| {
             texts.push(Text {
-                letters: letters.clone(),
-                half: *half,
+                letters,
+                profile,
                 place,
                 purpose,
                 paint: paint.cloned(),
             });
+        };
+        if let Op::Text { letters, half } = &self.op {
+            let level = |z| Level { z, size: 1.0 };
+            push(letters.clone(), place, vec![level(-half), level(*half)]);
+            return true;
+        }
+        if let Some((place, profile)) = self.round(around).filter(|_| purpose == Use::Cut) {
+            push(Letters::circle(SIDES), place, profile);
+            return true;
+        }
+        match &self.op {
+            Op::Union { children, smooth } if smooth.width == 0.0 => children
+                .iter()
+                .all(|child| child.find_texts(place, purpose, paint, texts)),
+            _ => false,
+        }
+    }
+
+    /// All texts in it, wherever they are.
+    pub(crate) fn all_texts(&self, around: Place, texts: &mut Vec<Text>) {
+        if let Op::Text { .. } = &self.op {
+            self.find_texts(around, Use::Paint, None, texts);
         }
         for child in self.parts() {
-            child.find_texts(place, purpose, paint, texts);
+            child.all_texts(around.of(self), texts);
+        }
+    }
+
+    /// The radius along an axis, which is Z of the place, if that is all there is to the shape.
+    fn round(&self, around: Place) -> Option<(Place, Vec<Level>)> {
+        let place = around.of(self);
+        // Y goes to Z.
+        let turn = DQuat::from_rotation_x(-std::f64::consts::FRAC_PI_2);
+        let upright = Place {
+            rotation: place.rotation * turn,
+            ..place
+        };
+        match &self.op {
+            Op::Cylinder {
+                radius,
+                half,
+                round,
+            } if *round == 0.0 => {
+                let level = |z| Level { z, size: *radius };
+                Some((upright, vec![level(-half), level(*half)]))
+            }
+            Op::Revolve { outline } => Some((upright, radii(outline)?)),
+            Op::Union { children, smooth } if smooth.width == 0.0 => {
+                if children.iter().any(Self::has_paint) {
+                    return None;
+                }
+                let mut all = children.iter().map(|child| child.round(place));
+                let (first, profile) = all.next()??;
+                let mut pieces = vec![profile];
+                for one in all {
+                    let (other, profile) = one?;
+                    let axis = first.turn(Vec3::Z).dot(other.turn(Vec3::Z));
+                    let start = first.enter(other.at);
+                    let size = other.scale / first.scale;
+                    let reach = profile.iter().fold(0.0, |a: f64, l| a.max(l.size)) * size;
+                    if axis.abs() < 1.0 - 1e-12 || start.truncate().length() > reach * 1e-6 {
+                        return None;
+                    }
+                    let level = |level: &Level| Level {
+                        z: start.z + level.z * size * axis.signum(),
+                        size: level.size * size,
+                    };
+                    let mut profile: Vec<Level> = profile.iter().map(level).collect();
+                    if axis < 0.0 {
+                        profile.reverse();
+                    }
+                    pieces.push(profile);
+                }
+                Some((first, outermost(&pieces)?))
+            }
+            _ => None,
         }
     }
 
