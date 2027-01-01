@@ -73,8 +73,8 @@ pub struct BoxReport {
 pub struct FacingReport {
     /// The longest way from a place on the surface to the closest one of the other part.
     pub farthest: f64,
-    /// Both places.
-    pub at: [[f64; 3]; 2],
+    /// That place on the first part.
+    pub at: [f64; 3],
     /// Half of the surface that faces the other part is closer than this.
     pub median: f64,
     /// Size of the surface that faces the other part.
@@ -572,14 +572,14 @@ impl Measure<'_> {
         });
         Ok(FacingReport {
             farthest: last.0,
-            at: [last.1, last.2].map(|p| to_world.transform_point3(p).to_array()),
+            at: to_world.transform_point3(last.1).to_array(),
             median: median.unwrap_or(last).0,
             area: half * 2.0,
         })
     }
 
     /// Diagonal of the box around everything.
-    fn size(&self) -> f64 {
+    pub fn size(&self) -> f64 {
         let (low, high) = self.bounds();
         low.distance(high)
     }
@@ -1400,7 +1400,7 @@ mod tests {
             .facing(["block", "pin"], None, None)
             .expect("facing");
         near(found.farthest, 0.0015, 2e-5);
-        near(found.at[0][0], -0.01, 2e-4);
+        near(found.at[0], -0.01, 2e-4);
         near(found.area, std::f64::consts::TAU * 0.01 * 0.02, 1e-5);
         let clip = project.animations().expect("clips").pop().expect("clip");
         let pose = Some((&clip, 1.0));

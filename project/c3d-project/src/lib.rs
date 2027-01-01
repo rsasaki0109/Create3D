@@ -15,6 +15,7 @@ mod interference;
 mod manifest;
 mod measure;
 mod model;
+mod picture;
 mod pointcloud;
 mod project;
 mod recovery;
@@ -46,6 +47,7 @@ pub use measure::{
     Pool, ThicknessReport,
 };
 pub use model::{ModelBuildReport, ModelPartReport};
+pub use picture::look_alike;
 pub use pointcloud::PointCloudImportReport;
 pub use project::Project;
 pub use recovery::RecoverySnapshot;

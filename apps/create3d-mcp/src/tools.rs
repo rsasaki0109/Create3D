@@ -1,18 +1,20 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use base64::Engine;
 use c3d_core::math::{DVec3, Quat, Vec3};
 use c3d_core::{EntityId, UlidGenerator};
 use c3d_project::{
-    Clip, Focus, Held, Hold, LineSolid, Look, ModelBuildReport, Motion, Project, Reach, Recipe,
-    Track, View,
+    Clip, Focus, Held, Hold, Look, ModelBuildReport, Motion, Project, Reach, Recipe, Track, View,
 };
 use c3d_scene_ops::{apply_operations, SceneOperation};
 use c3d_scene_schema::{RobotJoint, RobotJointType, Transform};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+
+use crate::brief;
 
 const REFERENCE: &str = include_str!("recipe-reference.md");
 
@@ -63,6 +65,9 @@ fn recipe_reference(args: RecipeReference) -> ToolResult {
         .map(|(name, content)| format!("## `{name}`{}\n", content.trim_end()));
     Ok(vec![text(wanted.collect::<Vec<_>>().join("\n"))])
 }
+
+/// For lengths in something of any size: a tenth of a micrometer.
+const ANY: f64 = 1e-7;
 
 pub const INSTRUCTIONS: &str = "\
 Create3D models 3D objects from JSON recipes. Read `recipe_reference`, once without topics and once \
@@ -204,29 +209,22 @@ pub fn definitions() -> Value {
         tool(
             "animation_set",
             "Animate joints that are not from a recipe, such as those of a URDF robot; scene_list \
-             shows them. Replaces an animation of the same name; no tracks deletes it.",
+             shows them. Topic `robots` of recipe_reference tells the `tracks`.",
             false,
             json!({
                 "project": project,
                 "name": { "type": "string" },
                 "duration": { "type": "number", "description": "Seconds" },
-                "tracks": { "type": "array", "items": { "type": "object" }, "description":
-                    "[{\"joint\": name or id, \"keys\": [[seconds, value], ...], \"ease\": \"linear\"}], \
-                     or \"wave\" as in recipes. Or for a point of a link: [{\"link\": name or id, \
-                     \"reach\": {\"point\": [x,y,z] in the link's own coordinates, \"keys\": [[seconds, \
-                     [x,y,z] in the world], ...], \"aim\": {\"axis\": direction in the link, \"toward\": \
-                     direction in the world}}}]. Or to carry it: [{\"link\": name or id, \"held\": \
-                     [{\"by\": name or id, \"from\": seconds, \"to\": seconds}]}]" }
+                "tracks": { "type": "array", "items": { "type": "object" } }
             }),
             &["project", "name", "duration", "tracks"]
         ),
         tool(
             "check_motion",
             "Find parts that run into each other, with depth, place, time, joint values, and a \
-             close-up of the worst case: during `animation`, or else moving each joint alone, with \
-             what is pinned or geared to it, to tell how far it can go and where exactly it first \
-             touches what (`touches`). `overlaps_at_rest` are right only for a pin drawn into its \
-             hole.",
+             close-up of the worst case: during `animation`, or else moving each joint alone to \
+             tell how far it can go and what it first touches. `overlaps_at_rest` are right only \
+             for a pin drawn into its hole.",
             true,
             json!({
                 "project": project,
@@ -240,35 +238,34 @@ pub fn definitions() -> Value {
         tool(
             "measure",
             "Measure what is there instead of computing it, several things at once. World \
-             coordinates with every joint at 0.",
+             coordinates with every joint at 0. Fields after a ? may be left out.",
             true,
             json!({
                 "project": project,
                 "gaps": { "type": "array", "items": {
                     "type": "array", "items": { "type": "string" } },
-                    "description": "Pairs of parts, each with all that is attached to it and does not move against it. Returns the smallest `gap`, or 0 and the depth as `overlap`, where, and between which `pieces`; name such a piece to measure it alone" },
-                "facing": objects("{\"part\": name, \"to\": name, \"box\": [[x, y, z], [x, y, z]], \"time\": seconds}, \
-                    the latter two optional: how far the surface of `part` is from `to` wherever that is in front of it, \
-                    `farthest` and `median`. Shows whether a fit is too loose somewhere, with a box around just that fit"),
+                    "description": "Pairs of parts, each with all that moves with it: smallest `gap`, or 0 and the depth as `overlap`, where, and between which `pieces`; name such a piece to measure it alone" },
+                "facing": objects("{\"part\": name, \"to\": name, ? \"box\": [[x, y, z], [x, y, z]], \"time\": seconds}: \
+                    how far the surface of `part` is from `to` where that is in front of it, `farthest` \
+                    and `median`, to see if a fit is too loose somewhere. Put the box around just that fit"),
                 "animation": { "type": "string",
-                    "description": "For `gaps` (smallest at any time, when, and `largest_gap`), `facing` and `boxes` with `time`, and `paths`" },
-                "boxes": objects("{\"parts\": [names], \"time\": seconds}, both optional: outer \
-                    size of the parts with everything attached to them, or of the whole scene"),
-                "thickness": objects("{\"part\": name, \"within\": [x, y, z, radius]}, the latter \
-                    optional: thinnest wall, straight through from side to side, not at corners"),
-                "smoothness": objects("{\"part\": name, \"apart\": meters, \"box\": [[x, y, z], [x, y, z]]}, \
-                    the latter two optional: the most that the surface `turn`s, in degrees, between places \
-                    that far apart along it, the worst `spots`, and the `edges`, where it jumps. Cuts \
-                    have edges too; \"shape\" instead of \"part\" asks about one of the recipe's `shapes`, uncut"),
-                "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z], \"name\": any}, the latter optional and \
-                    repeated in the answer: each part met as [part, entered, left, length], the middle two as \
-                    distances from the start, and the `colors` there unless both are that of the part. \
-                    With \"shape\": name, only one of the recipe's `shapes`"),
-                "paths": objects("{\"part\": name, \"point\": [x, y, z] with every joint at 0, \
-                    \"times\": [seconds]}, the latter optional: where the point is during `animation`, \
-                    and how the part has `turned`, as axis times degrees"),
-                "capacity": objects("{\"parts\": [names], \"level\": height}, the latter optional: \
-                    how much water the parts hold, such as a pot without its lid, filled up to there")
+                    "description": "For `gaps` (smallest at any time, when, and `largest_gap`), `paths`, and `time`" },
+                "boxes": objects("{? \"parts\": [names], \"time\": seconds}: outer size of the parts \
+                    with everything attached to them, or of the whole scene"),
+                "thickness": objects("{\"part\": name, ? \"within\": [x, y, z, radius]}: thinnest wall, \
+                    straight through from side to side, not at corners"),
+                "smoothness": objects("{\"part\": name, ? \"apart\": meters, \"box\": as above}: the most \
+                    that the surface `turn`s, in degrees, between places that far apart along it, the worst \
+                    `spots`, and the `edges`, where it jumps. \"shape\" instead of \"part\" asks about one \
+                    of the recipe's `shapes`, uncut"),
+                "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z], ? \"name\": any, \"shape\": one of \
+                    the recipe's `shapes` instead of all parts}: each part met as [part, entered, left, \
+                    length], the middle two as distances from the start, and the `colors` there unless both \
+                    are that of the part. Even series, as in threads, come as `repeat`, `step`, and the `first`"),
+                "paths": objects("{\"part\": name, \"point\": [x, y, z], ? \"times\": [seconds]}: where the \
+                    point is during `animation`, and how the part has `turned`, as axis times degrees"),
+                "capacity": objects("{\"parts\": [names], ? \"level\": height}: how much water the parts \
+                    hold, such as a pot without its lid, filled up to there")
             }),
             &["project"]
         ),
@@ -321,7 +318,7 @@ pub fn definitions() -> Value {
                 "project": project, "path": { "type": "string" },
                 "animation": { "type": "string", "description": "For .usda and .gif, default: the first" },
                 "view": { "type": "string", "description": "For .gif, as in render" },
-                "separate": { "type": "boolean", "description": "For .glb and .usda, default true: parts with a joint are beside the part that carries them, both on an empty node `<name>_frame` that moves. With false, they are inside its node" }
+                "separate": { "type": "boolean", "description": "For .glb and .usda, default true: parts with a joint are beside the part that carries them, on empty nodes that move. With false, they are inside its node" }
             }),
             &["project", "path"]
         )
@@ -501,10 +498,41 @@ fn build(project: &mut Project, recipe: &Recipe, camera: &Camera) -> ToolResult 
     }
     content.extend(nested(recipe).map(text));
     match camera.shoot(project) {
+        Ok(images) if seen(project, &images) => content.push(text(
+            "The image would be the same as of the last build, so it is left out.",
+        )),
         Ok(images) => content.extend(images),
         Err(message) => content.push(text(format!("Built, but not rendered: {message}"))),
     }
     Ok(content)
+}
+
+/// Whether this is what the reader got with the last build. If not, it is now.
+fn seen(project: &Project, images: &[Value]) -> bool {
+    /// Project, views, and image.
+    static LAST: Mutex<Option<(PathBuf, Vec<Value>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let png = |image: &Value| {
+        let data = image["data"].as_str()?;
+        base64::engine::general_purpose::STANDARD.decode(data).ok()
+    };
+    let same = last.as_ref().is_some_and(|(path, before)| {
+        path == project.root()
+            && before[0] == images[0]
+            && png(&before[1])
+                .zip(png(&images[1]))
+                .is_some_and(|(a, b)| c3d_project::look_alike(&a, &b))
+    });
+    if !same {
+        *last = Some((project.root().to_path_buf(), images.to_vec()));
+    }
+    same
+}
+
+/// Longest side of the largest part.
+fn extent(report: &ModelBuildReport) -> f64 {
+    let sizes = report.parts.iter().flat_map(|part| part.report.mesh.size);
+    sizes.fold(0.0, f64::max)
 }
 
 /// What to know about parts that will be inside others in exported files.
@@ -542,33 +570,8 @@ fn summary(report: &ModelBuildReport) -> Result<String, String> {
             _ => true,
         });
     }
-    round(&mut value);
+    brief::round(&mut value, brief::finest(extent(report)));
     Ok(value.to_string())
-}
-
-/// Five significant digits are plenty for a reader and save tokens. In a list, as of
-/// coordinates, less than a tenth of a micrometer is noise.
-fn round(value: &mut Value) {
-    match value {
-        Value::Number(number) if number.is_f64() => {
-            if let Some(short) = number
-                .as_f64()
-                .and_then(|n| format!("{n:.4e}").parse::<f64>().ok())
-            {
-                *value = json!(short);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                round(item);
-                if item.as_f64().is_some_and(|n| n.abs() < 1e-7) {
-                    *item = json!(0);
-                }
-            }
-        }
-        Value::Object(map) => map.values_mut().for_each(round),
-        _ => {}
-    }
 }
 
 #[derive(Deserialize)]
@@ -676,7 +679,7 @@ fn scene_list(args: ProjectArgs) -> ToolResult {
         .map(|clip| json!({ "name": clip.name, "duration": clip.duration }))
         .collect();
     let mut value = json!({ "models": models, "animations": animations, "meshes": project.solid_names(), "images": project.image_names(), "entities": entities });
-    round(&mut value);
+    brief::round(&mut value, ANY);
     Ok(vec![text(value.to_string())])
 }
 
@@ -851,7 +854,7 @@ fn check_motion(args: CheckArgs) -> ToolResult {
     let total = report.collisions.len();
     report.collisions.truncate(LISTED);
     let mut value = serde_json::to_value(&report).map_err(|err| err.to_string())?;
-    round(&mut value);
+    brief::round(&mut value, ANY);
     let deep = format!("{:.2} mm", report.tolerance * 1000.0);
     let mut content = vec![text(match total {
         0 if !report.overlaps_at_rest.is_empty() => {
@@ -996,16 +999,6 @@ struct CapacityArgs {
     level: Option<f64>,
 }
 
-/// A piece of material on a line, without names for its numbers, as there are many of them.
-fn short(solid: LineSolid) -> Value {
-    let [from, to] = solid.from_to;
-    let mut piece = json!([solid.part, from, to, solid.length]);
-    if let (Some(colors), Value::Array(piece)) = (solid.colors, &mut piece) {
-        piece.push(json!({ "colors": colors }));
-    }
-    piece
-}
-
 fn measure(args: MeasureArgs) -> ToolResult {
     let asked = args.gaps.len()
         + args.facing.len()
@@ -1042,6 +1035,7 @@ fn measure(args: MeasureArgs) -> ToolResult {
         .transpose()
         .map_err(|err| err.to_string())?;
     let measure = project.measure().map_err(|err| err.to_string())?;
+    let finest = brief::finest(measure.size());
     // One question that has no answer should not cost the others.
     fn answer<T: serde::Serialize>(result: c3d_project::ProjectResult<T>) -> Value {
         match result {
@@ -1100,7 +1094,7 @@ fn measure(args: MeasureArgs) -> ToolResult {
                     None => measure.line(from, to),
                 };
                 let pieces = match found {
-                    Ok(found) => found.solid.into_iter().map(short).collect(),
+                    Ok(found) => brief::line(&found.solid, finest * 2.0),
                     Err(err) => json!({ "error": err.to_string() }),
                 };
                 match &line.name {
@@ -1126,7 +1120,7 @@ fn measure(args: MeasureArgs) -> ToolResult {
     });
     add("capacity", capacity.collect());
     let mut value = Value::Object(value);
-    round(&mut value);
+    brief::round(&mut value, finest);
     Ok(vec![text(value.to_string())])
 }
 
@@ -1277,7 +1271,7 @@ fn mesh_import(args: MeshImportArgs) -> ToolResult {
     }
     .map_err(|err| err.to_string())?;
     let mut value = serde_json::to_value(&report).map_err(|err| err.to_string())?;
-    round(&mut value);
+    brief::round(&mut value, ANY);
     let mut content = vec![text(value.to_string())];
     if !report.watertight {
         content.push(text(
@@ -1402,7 +1396,7 @@ fn export(args: ExportArgs) -> ToolResult {
         if !boxes.is_empty() {
             let size = |size: [f64; 3]| {
                 let mut size = json!(size);
-                round(&mut size);
+                brief::round(&mut size, ANY);
                 size
             };
             let lines = boxes.iter().take(LISTED).map(|node| {

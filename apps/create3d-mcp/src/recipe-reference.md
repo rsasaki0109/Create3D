@@ -17,13 +17,10 @@ Meters and degrees. +Y is up, +Z faces the viewer in the `front` view.
 - `resolution`: grid cells along the part's longest side, 8..320, default 96. Flat faces, sharp edges,
   and points are exact at any; small holes, thin walls, and fine curves need at least 2 cells, roundings 1.
   Small details on a large part are better as a part of their own.
-- `shapes` names shapes, and the name then goes wherever a shape does, in any part. So write what
-  several parts are cut from, such as the body of a housing, only once:
-  `"shapes": { "body": { "op": "loft", ... }, "wall": { "op": "difference", "children": ["body",
-  { "op": "offset", "child": "body", "distance": -0.002 }] } }`, then
-  `"shape": { "op": "intersect", "children": ["wall", { "op": "box", ... }] }`.
-  `{ "op": "shape", "name": "body" }` takes `at`, `rotate`, `scale`, `color`. `measure` takes the
-  names, too, for the `smoothness` of a shape before it is cut and for `lines` through it.
+- `shapes` names shapes that several parts are cut from, such as the body of a housing. The name then
+  goes wherever a shape does: `"shapes": { "body": {...}, "wall": { "op": "difference", "children":
+  ["body", { "op": "offset", "child": "body", "distance": -0.002 }] } }`, or as
+  `{ "op": "shape", "name": "body" }` with `at`, `rotate`, `scale`, `color`.
 - `"repeat": 4` builds a part four times, `leg_0` to `leg_3`, with `i` = 0..3 in expressions.
 - Any number may be an expression starting with `=`: parameters, `+ - * / ( )`, `pi`, `sin cos tan
   asin acos atan atan2(y, x)` (degrees), `sqrt abs floor ceil round min max`.
@@ -44,7 +41,7 @@ own origin), and `at: [x,y,z]`, applied in this order.
 | `tube` | `points: [[x,y,z],...]` on its center line, `radius` or a list with one per point, `wall`, `ends`, `curved` |
 | `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
 | `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
-| `loft` | `sections: [{"z": z, "points": [[x,y],...]}, ...]`: a smooth surface through cross-sections |
+| `loft` | a smooth surface through cross-sections, for bodies such as mice, bottles, hulls: see topic `lofts` |
 | `gear`, `rack` | see topic `gears`; do not draw teeth yourself |
 | `thread`, `coil` | screw threads, springs, augers, see topic `threads` |
 | `mesh` | an imported file, see topic `meshes` |
@@ -56,22 +53,12 @@ own origin), and `at: [x,y,z]`, applied in this order.
 | `linear_array` | `child`, `count`, `step: [x,y,z]` |
 | `polar_array` | `child`, `count`, `axis` (default `"y"`), `angle` (default 360, copies evenly around) |
 
-- `smooth` is a blend width in meters that fills or rounds the corners where children cross and bridges
-  those that come close; without it edges are hard. Flush and coplanar cutters are fine.
+- `smooth` is a blend width in meters that fills or rounds the corners where children cross; without it
+  edges are hard. Flush and coplanar cutters are fine.
 - **Outline points**: `[x, y]` is a sharp corner, `[x, y, 0.002]` one rounded with that radius,
   `[x, y, "curve"]` one that a smooth curve passes through, from the last corner to the next. One per 45
   degrees of turn is enough; many make it wavy. With all points `"curve"`, the outline is a smooth
   loop. A `revolve` point `[0, y, "curve"]` closes a dome or bowl smoothly at the axis.
-- **Lofts** suit bodies such as mice, bottles, handles, hulls, and ducts. Give the outline at each `z` where
-  you know it, in rising order, all with as many points of the same kinds, starting on the same side.
-  Corners are joined to those of the same number; if all points are `"curve"`, they need not be at
-  matching places. Outlines work as above, radii may differ. The surface passes through every point; few
-  sections make it smoothest. Two sections make straight sides, and between two equal ones it stays
-  straight. Ends are flat; `{"z": z, "round": true}` as the first or last section closes it round like an
-  ellipsoid up to there, with the tip where it is smoothest. Put no sections close to it. A single point
-  `[x, y, "curve"]` does the same with a tip you choose, `[x, y]` makes it pointed. For a flat side along
-  Z, such as the bottom of a mouse, let the sections go about as far below the widest place as above it,
-  and `intersect` with a box: outlines that are low there have sharp sides.
 - **Tubes** are smooth curves through all points, for example 5 for a handle, with bends wider than the
   radius. `"curved": false` makes straight pieces with round corners. Ends are cut flat, or round with
   `"ends": "round"`. `wall` makes a pipe, open at both ends.
@@ -107,21 +94,38 @@ color. Whatever surface of the part lies in or on such a shape takes its color.
 
 ## Reading the result
 
-- Every part is one closed (watertight) surface, close to its exact shape, unless the result says
-  otherwise: `shells` counts several surfaces, such as floating pieces or sealed cavities,
-  `watertight` is `false`, or `max_deviation` tells how far the mesh is off.
+- Every part is one closed (watertight) surface, close to its exact shape, unless `shells` counts
+  several, such as floating pieces or sealed cavities, `watertight` is `false`, or `max_deviation`
+  tells how far the mesh is off.
 - `colors`: what each `paint` and colored cut covers on the finished surface, so do not probe it again.
   Areas of the same size are together, with the size of `each`, or length and width as `flat` if they do
-  not lie along the axes. `pattern` places them in even steps: number 0 at `first`, its center or for
-  `flat` ones the middles of both short sides, then `count` places, less those in `without`. Else
-  `centers` or `ends` list them.
-- Compare `size`, `min`, `max`, `volume` with what you intended, in coordinates of the model with
-  every joint at 0. For anything else, prefer `measure` to computing.
+  not lie along the axes. `pattern` has the center of the `first`, or the middles of its short sides if
+  `flat`, and even steps to `count` places, less those in `without`. Else `centers` or `ends` list them.
+- Compare `size`, `min`, `max`, `volume` with what you intended. For the rest, prefer `measure` to
+  computing. Coordinates are those of the model with every joint at 0.
 
 ## Moving parts
 
 Model everything assembled; that pose is 0 for every joint. `parent` names the part that carries this
 one, and `joint` says how it moves on it. The topics tell the rest.
+
+## Topic `lofts`: smooth bodies through cross-sections
+
+Bodies such as mice, bottles, handles, hulls, and ducts.
+
+`{ "op": "loft", "sections": [{ "z": -0.05, "round": true }, { "z": 0, "points": [[x, y], ...] }, ...] }`
+
+- Give the outline at each `z` where you know it, in rising order, all with as many points of the same
+  kinds, starting on the same side. Corners are joined to those of the same number; if all points are
+  `"curve"`, they need not be at matching places. Radii may differ.
+- The surface passes through every point; few sections make it smoothest. Two sections make straight
+  sides, and between two equal ones it stays straight.
+- Ends are flat. `{ "z": z, "round": true }` as the first or last section closes it round like an
+  ellipsoid up to there, with the tip where it is smoothest; put no sections close to it. A single point
+  `[x, y, "curve"]` does the same with a tip you choose, `[x, y]` makes it pointed.
+- For a flat side along Z, such as the bottom of a mouse, let the sections go about as far below the
+  widest place as above it, and `intersect` with a box: outlines that are low there have sharp sides.
+- `measure` tells the `smoothness`, also of a shape from `shapes` before it is cut.
 
 ## Topic `motion`: joints and animation
 
@@ -296,10 +300,11 @@ Bolts, nuts, screw caps, lead screws, springs, augers.
   stick out of the material, or a thin skin can stay.
 - Ridges of a rod are turned to fit its hole in another part on the same axis, wherever both are. Threads
   that cannot fit are an error.
-- `"form": "trapezoid"` is for lead screws and vises. `depth` is the height of the
-  ridges, half of outer minus core diameter: give it if the core diameter matters. By default it is
-  0.55 pitches, and 0.613 for metric threads. Bottles and jars have lower ones: 0.0012 at a `pitch` of 0.004. `starts` is the number of ridges side by side, and the way per
-  turn is `pitch * starts`. `"left": true` for left-hand threads.
+- `"form": "trapezoid"` is for lead screws and vises. `depth` is the height of the ridges, half of outer
+  minus core diameter: give it if the core diameter matters. By default it is 0.55 pitches, and 0.613
+  for metric threads. Bottles and jars have lower ones: 0.0012 at a `pitch` of 0.004.
+- `starts` is the number of ridges side by side, and the way per turn is `pitch * starts`.
+  `"left": true` for left-hand threads.
 - Parts with threads get the `resolution` they need by themselves. On parts over 0.1 m with small
   threads that takes some seconds. `measure` tells with `facing` how loose a fit is at most.
 - A `screw` joint turns and advances at once: keys and `limits` are degrees, and it finds the way per
@@ -375,3 +380,15 @@ anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `r
   from the result; start at `resolution` 160 or more for detailed meshes.
 - Materials, colors and UVs are not carried over. Leaky meshes work, but holes get capped.
 - To modify only one area, `intersect` and `difference` with boxes to split the mesh into parts.
+
+## Topic `robots`: animate what is not from a recipe
+
+Joints of an imported URDF robot, with `animation_set`. It replaces an animation of the same name; no
+`tracks` deletes it. Names or ids are those of `scene_list`.
+
+- `{ "joint": name, "keys": [[seconds, value], ...], "ease": "linear" }`, or `wave` as in topic `motion`.
+- `{ "link": name, "reach": { "point": [x,y,z], "keys": [[seconds, [x,y,z]], ...],
+  "aim": { "axis": [x,y,z], "toward": [x,y,z] } } }` moves a point of a link as in topic `reach`. `point`
+  and `axis` are in the link's own coordinates, `keys` and `toward` in the world.
+- `{ "link": name, "held": [{ "by": name, "from": seconds, "to": seconds }] }` carries it as in topic
+  `held`.
