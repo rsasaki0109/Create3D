@@ -458,6 +458,11 @@ impl Project {
         Ok(self.model_document(name)?.recipe)
     }
 
+    /// The entity that groups the parts of a model.
+    pub(crate) fn model_root(&self, name: &str) -> ProjectResult<EntityId> {
+        Ok(self.model_document(name)?.root)
+    }
+
     /// Names of the models stored in the project.
     pub fn model_names(&self) -> ProjectResult<Vec<String>> {
         let dir = self.root().join("models");

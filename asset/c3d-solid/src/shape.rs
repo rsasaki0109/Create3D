@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use c3d_core::math::{DQuat, DVec2, Length};
@@ -12,10 +13,57 @@ use crate::paint::{Area, Look, Paint};
 use crate::polygon::Polygon;
 use crate::seam::{Face, Seam};
 use crate::tube::Tube;
-use crate::{MeshField, SolidError, Vec3};
+use crate::{expr, MeshField, SolidError, Vec3};
 
 /// Finds an imported mesh by name; the error explains what is available.
 pub type MeshSource<'a> = dyn Fn(&str) -> Result<Arc<MeshField>, String> + 'a;
+
+/// Shapes that a recipe gives names to, as written there.
+pub(crate) struct Named<'a> {
+    shapes: &'a Map<String, Value>,
+    /// What expressions in them may use.
+    parameters: BTreeMap<String, f64>,
+    /// Evaluated ones that were asked for.
+    used: BTreeMap<String, Value>,
+    /// Those around the one that is read right now.
+    around: Vec<String>,
+}
+
+impl<'a> Named<'a> {
+    pub(crate) fn new(shapes: &'a Map<String, Value>, parameters: BTreeMap<String, f64>) -> Self {
+        Self {
+            shapes,
+            parameters,
+            used: BTreeMap::new(),
+            around: Vec::new(),
+        }
+    }
+
+    /// All that were used, evaluated, as text.
+    pub(crate) fn source(&self) -> String {
+        let used = self.used.iter();
+        used.map(|(name, shape)| format!("\n{name}: {shape}"))
+            .collect()
+    }
+
+    fn get(&mut self, name: &str) -> Result<Value, SolidError> {
+        if let Some(shape) = self.used.get(name) {
+            return Ok(shape.clone());
+        }
+        let Some(shape) = self.shapes.get(name) else {
+            let known: Vec<_> = self.shapes.keys().map(String::as_str).collect();
+            let message = match known.as_slice() {
+                [] => format!("no shape `{name}`: the recipe has no `shapes`"),
+                known => format!("no shape `{name}`; `shapes` has {}", known.join(", ")),
+            };
+            return Err(SolidError::new("", message));
+        };
+        let mut shape = shape.clone();
+        expr::substitute(&mut shape, &self.parameters, &format!("shapes.{name}"))?;
+        self.used.insert(name.into(), shape.clone());
+        Ok(shape)
+    }
+}
 
 const MAX_DEPTH: usize = 64;
 const MAX_COPIES: u32 = 1024;
@@ -191,6 +239,9 @@ enum RawOp {
     Mesh {
         name: String,
     },
+    Shape {
+        name: String,
+    },
     Mirror {
         child: Value,
         axis: Axis,
@@ -256,9 +307,21 @@ impl Axis {
 impl Shape {
     /// Parse and validate a shape; `path` prefixes error locations.
     pub fn parse(value: Value, path: &str, meshes: &MeshSource<'_>) -> Result<Self, SolidError> {
+        let none = Map::new();
+        Self::parse_named(value, path, meshes, &mut Named::new(&none, BTreeMap::new()))
+    }
+
+    /// Parse a shape that may use named ones.
+    pub(crate) fn parse_named(
+        value: Value,
+        path: &str,
+        meshes: &MeshSource<'_>,
+        named: &mut Named<'_>,
+    ) -> Result<Self, SolidError> {
         let mut context = Context {
             budget: MAX_NODES,
             meshes,
+            named,
         };
         parse(value, path, 0, &mut context)
     }
@@ -921,25 +984,31 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
     blend
 }
 
-struct Context<'a> {
+struct Context<'a, 'n> {
     /// Shapes left before the part counts as too complex.
     budget: usize,
     meshes: &'a MeshSource<'a>,
+    named: &'a mut Named<'n>,
 }
 
 fn parse(
     mut value: Value,
     path: &str,
     depth: usize,
-    context: &mut Context<'_>,
+    context: &mut Context<'_, '_>,
 ) -> Result<Shape, SolidError> {
     let fail = |message: String| SolidError::new(path, message);
+    if let Value::String(name) = &value {
+        return parse_by_name(name, path, depth, context);
+    }
     if depth > MAX_DEPTH {
         return Err(fail(format!("shapes are nested deeper than {MAX_DEPTH}")));
     }
     spend(context, 1, path)?;
     let Some(object) = value.as_object_mut() else {
-        return Err(fail("expected a shape object with an `op` field".into()));
+        return Err(fail(
+            "expected a shape object with an `op` field, or the name of one in `shapes`".into(),
+        ));
     };
     let vector = |raw: Option<Value>, key: &str| -> Result<Vec3, SolidError> {
         match raw {
@@ -1207,6 +1276,10 @@ fn parse(
             field: (context.meshes)(&name).map_err(fail)?,
             flip: Vec3::ONE,
         },
+        RawOp::Shape { name } => Op::Union {
+            children: vec![parse_by_name(&name, path, depth, context)?],
+            smooth: Blend::default(),
+        },
         RawOp::Mirror { child, axis } => {
             let before = context.budget;
             let child = parse(child, &format!("{path}.child"), depth + 1, context)?;
@@ -1252,6 +1325,32 @@ fn parse(
         paint,
         ..Shape::placed(op).with_rotation(rotation)
     })
+}
+
+/// Parse a shape of the recipe's `shapes`.
+fn parse_by_name(
+    name: &str,
+    path: &str,
+    depth: usize,
+    context: &mut Context<'_, '_>,
+) -> Result<Shape, SolidError> {
+    if context.named.around.iter().any(|other| other == name) {
+        let way = context.named.around.join("` -> `");
+        return Err(SolidError::new(
+            path,
+            format!("a shape cannot be made of itself: `{way}` -> `{name}`"),
+        ));
+    }
+    let shape = context.named.get(name).map_err(|mut err| {
+        if err.path.is_empty() {
+            err.path = path.into();
+        }
+        err
+    })?;
+    context.named.around.push(name.into());
+    let shape = parse(shape, &format!("shapes.{name}"), depth + 1, context);
+    context.named.around.pop();
+    shape
 }
 
 /// Take the look of a shape out of its description.
@@ -1304,7 +1403,7 @@ fn copies(
     count: u32,
     path: &str,
     depth: usize,
-    context: &mut Context<'_>,
+    context: &mut Context<'_, '_>,
     place: impl Fn(u32) -> Shape,
 ) -> Result<Op, SolidError> {
     if !(1..=MAX_COPIES).contains(&count) {
@@ -1335,7 +1434,7 @@ fn copies(
     })
 }
 
-fn spend(context: &mut Context<'_>, amount: usize, path: &str) -> Result<(), SolidError> {
+fn spend(context: &mut Context<'_, '_>, amount: usize, path: &str) -> Result<(), SolidError> {
     context.budget = context.budget.checked_sub(amount).ok_or_else(|| {
         SolidError::new(
             path,

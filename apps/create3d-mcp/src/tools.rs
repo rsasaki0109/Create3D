@@ -255,9 +255,9 @@ pub fn definitions() -> Value {
                 "smoothness": objects("{\"part\": name, \"apart\": meters, \"box\": [[x, y, z], [x, y, z]]}, \
                     the latter two optional: the most that the surface `turn`s, in degrees, between places \
                     that far apart along it, the worst `spots`, and the `edges`, where it jumps. Cuts \
-                    have edges too, so ask about the uncut shape, built as a part of its own"),
+                    have edges too; \"shape\" instead of \"part\" asks about one of the recipe's `shapes`, uncut"),
                 "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z]}: each part met, with the \
-                    distances from the start where it is entered and left, and the `colors` there"),
+                    distances from the start where it is entered and left, and the `colors` there. With \"shape\": name, only one of the recipe's `shapes`"),
                 "paths": objects("{\"part\": name, \"point\": [x, y, z] with every joint at 0, \
                     \"times\": [seconds]}, the latter optional: where the point is during `animation`, \
                     and how the part has `turned`, as axis times degrees"),
@@ -922,7 +922,8 @@ struct ThicknessArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SmoothnessArgs {
-    part: String,
+    part: Option<String>,
+    shape: Option<String>,
     apart: Option<f64>,
     #[serde(rename = "box")]
     within: Option<[[f64; 3]; 2]>,
@@ -931,6 +932,7 @@ struct SmoothnessArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LineArgs {
+    shape: Option<String>,
     from: [f64; 3],
     to: [f64; 3],
 }
@@ -1015,14 +1017,24 @@ fn measure(args: MeasureArgs) -> ToolResult {
     add("thickness", thickness.collect());
     let smoothness = args.smoothness.iter().map(|surface| {
         let within = surface.within.map(|corners| corners.map(DVec3::from));
-        answer(measure.smoothness(&surface.part, surface.apart, within))
+        match (&surface.part, &surface.shape) {
+            (Some(part), None) => answer(measure.smoothness(part, surface.apart, within)),
+            (None, Some(shape)) => answer(measure.shape_smoothness(shape, surface.apart, within)),
+            _ => json!({ "error": "give either `part` or `shape`" }),
+        }
     });
     add("smoothness", smoothness.collect());
     let lines = args.lines.iter();
     add(
         "lines",
         lines
-            .map(|line| answer(measure.line(line.from.into(), line.to.into())))
+            .map(|line| {
+                let [from, to] = [line.from, line.to].map(DVec3::from);
+                answer(match &line.shape {
+                    Some(shape) => measure.shape_line(shape, from, to),
+                    None => measure.line(from, to),
+                })
+            })
             .collect(),
     );
     if let Some(clip) = &clip {

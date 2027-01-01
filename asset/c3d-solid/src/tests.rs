@@ -2170,3 +2170,89 @@ fn thin_edges_have_no_notches() {
         }
     }
 }
+
+#[test]
+fn shapes_with_names_are_like_written_out() {
+    let ball = json!({ "op": "sphere", "radius": "=r * (1 + 0.1 * i)", "at": [0, 0.1, 0] });
+    let pad = json!({ "op": "offset", "child": "ball", "distance": 0.05 });
+    let recipe = |shapes: Value, shape: Value| {
+        let recipe = Recipe::from_value(json!({
+            "name": "t", "resolution": 32, "parameters": { "r": 0.5 }, "shapes": shapes,
+            "parts": [{ "name": "a", "repeat": 2, "shape": shape }]
+        }));
+        recipe.expect("recipe")
+    };
+    let parts = |recipe: &Recipe| {
+        let built = build_recipe(recipe, &no_meshes).expect("build");
+        let parts = built.parts.into_iter();
+        parts.map(|p| p.solid.expect("solid")).collect::<Vec<_>>()
+    };
+    let named = recipe(
+        json!({ "ball": ball, "pad": pad, "unused": { "op": "box", "size": [1, 1, 1] } }),
+        json!({ "op": "difference", "children": [
+            "pad", { "op": "shape", "name": "ball", "at": [0.3, 0, 0], "color": [1, 0, 0] }] }),
+    );
+    let moved = json!({ "op": "sphere", "radius": "=r * (1 + 0.1 * i)", "at": [0.3, 0.1, 0],
+        "color": [1, 0, 0] });
+    let whole = recipe(
+        json!({}),
+        json!({ "op": "difference", "children": [
+            { "op": "offset", "child": ball, "distance": 0.05 }, moved] }),
+    );
+    let (named_parts, whole_parts) = (parts(&named), parts(&whole));
+    for (a, b) in named_parts.iter().zip(&whole_parts) {
+        let (a, b) = (&a.report, &b.report);
+        assert!((a.mesh.volume - b.mesh.volume).abs() < 1e-6, "{a:?} {b:?}");
+        assert_eq!(a.colors.len(), 1, "{a:?}");
+    }
+    let volume = |solid: &BuiltSolid| solid.report.mesh.volume;
+    assert!(volume(&named_parts[1]) > volume(&named_parts[0]) * 1.05);
+
+    // Another shape of the same name makes another mesh, one that is not used does not.
+    let keys = |recipe: &Recipe| {
+        let parts = recipe.parts(&no_meshes).expect("parts");
+        parts.iter().map(Part::key).collect::<Vec<_>>()
+    };
+    let before = keys(&named);
+    let mut other = named.clone();
+    other.shapes["unused"]["size"] = json!([2, 1, 1]);
+    assert_eq!(keys(&other), before);
+    other.shapes["ball"]["at"] = json!([0, 0.2, 0]);
+    assert_ne!(keys(&other)[0], before[0]);
+    assert_ne!(keys(&other)[1], before[1]);
+}
+
+#[test]
+fn mistakes_in_shapes_with_names_are_explained() {
+    let with = |shapes: Value, shape: Value| {
+        error(json!({ "name": "t", "shapes": shapes, "parts": [{ "name": "a", "shape": shape }] }))
+    };
+    let ball = json!({ "op": "sphere", "radius": 1 });
+    let message = with(json!({ "ball": ball, "rod": ball }), json!("bal"));
+    assert!(
+        message.contains("no shape `bal`; `shapes` has ball, rod"),
+        "{message}"
+    );
+    assert!(message.contains("parts[0].shape"), "{message}");
+    let message = with(json!({}), json!("ball"));
+    assert!(message.contains("the recipe has no `shapes`"), "{message}");
+    let round = json!({ "a": { "op": "offset", "child": "b", "distance": 1 },
+        "b": { "op": "union", "children": [ball, "a"] } });
+    let message = with(round, json!("a"));
+    assert!(
+        message.contains("made of itself: `a` -> `b` -> `a`"),
+        "{message}"
+    );
+    let message = with(
+        json!({ "ball": { "op": "sphere", "radius": -1 } }),
+        json!("ball"),
+    );
+    assert!(message.contains("shapes.ball"), "{message}");
+    let message = with(
+        json!({ "ball": { "op": "sphere", "radius": "=i" } }),
+        json!("ball"),
+    );
+    assert!(message.contains("shapes.ball.radius"), "{message}");
+    let message = with(json!({ "my ball": ball }), json!("my ball"));
+    assert!(message.contains("`my ball` is no name"), "{message}");
+}

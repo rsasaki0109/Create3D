@@ -448,14 +448,15 @@ fn measures_a_cup() {
     let temp = tempfile::tempdir().expect("tempdir");
     let project = temp.path().join("cup.c3d");
     let mut client = Client::start();
-    let cup = json!({ "project": project, "size": 64, "recipe": { "name": "cup", "parts": [
+    let cup = json!({ "project": project, "size": 64, "recipe": { "name": "cup",
+        "shapes": { "round": { "op": "sphere", "radius": 0.01, "at": [0.1, 0, 0] } }, "parts": [
         { "name": "cup", "shape": { "op": "union", "children": [
             { "op": "difference", "children": [
                 { "op": "cylinder", "radius": 0.04, "height": 0.1 },
                 { "op": "cylinder", "radius": 0.036, "height": 0.1, "at": [0, 0.005, 0] }] },
             { "op": "tube", "points": [[0.038, 0.03, 0], [0.065, 0.02, 0], [0.065, -0.02, 0], [0.038, -0.03, 0]],
               "radius": [0.006, 0.004, 0.004, 0.006] }] } },
-        { "name": "ball", "shape": { "op": "sphere", "radius": 0.01, "at": [0.1, 0, 0] } }] } });
+        { "name": "ball", "shape": "round" }] } });
     client.call("model_build", cup).expect("build");
     let found = client
         .call(
@@ -463,8 +464,10 @@ fn measures_a_cup() {
             json!({ "project": project, "gaps": [["cup", "ball"], ["cup", "saucer"]],
                 "thickness": [{ "part": "cup", "within": [0, -0.05, 0, 0.02] }],
                 "smoothness": [{ "part": "ball", "apart": 0.001,
-                    "box": [[0.09, 0, -0.01], [0.11, 0.01, 0.01]] }],
-                "lines": [{ "from": [-0.1, 0, 0], "to": [0, 0, 0] }],
+                    "box": [[0.09, 0, -0.01], [0.11, 0.01, 0.01]] },
+                    { "shape": "round", "apart": 0.001 }, {}],
+                "lines": [{ "from": [-0.1, 0, 0], "to": [0, 0, 0] },
+                    { "shape": "round", "from": [0, 0, 0], "to": [1, 0, 0] }],
                 "boxes": [{}, { "parts": ["ball"] }],
                 "capacity": [{ "parts": ["cup"] }] }),
         )
@@ -480,7 +483,10 @@ fn measures_a_cup() {
     };
     near(&found["thickness"][0]["thinnest"], 0.005, 0.02);
     near(&found["smoothness"][0]["turn"], 5.73, 0.1);
+    near(&found["smoothness"][1]["turn"], 5.73, 0.05);
+    assert!(found["smoothness"][2]["error"].is_string(), "{found}");
     near(&found["lines"][0]["solid"][0]["length"], 0.004, 0.05);
+    near(&found["lines"][1]["solid"][0]["length"], 0.02, 1e-4);
     near(&found["capacity"][0]["volume"], 0.0003868, 0.02);
     near(&found["boxes"][0]["size"][0], 0.15, 0.01);
     near(&found["boxes"][1]["size"][1], 0.02, 0.01);

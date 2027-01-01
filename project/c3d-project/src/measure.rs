@@ -1,7 +1,9 @@
 //! Measures gaps between parts, walls, and how much a vessel holds.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
+use std::rc::Rc;
 
 use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;
@@ -10,8 +12,9 @@ use c3d_core::parallel::parallel_map;
 use c3d_core::EntityId;
 use c3d_render_cpu::Surface;
 use c3d_scene_doc::SceneDoc;
-use c3d_solid::MeshField;
+use c3d_solid::{build_recipe, MeshField, Shape, SolidError};
 use serde::Serialize;
+use serde_json::json;
 
 use crate::cloud::{Cloud, Search};
 use crate::error::{ProjectError, ProjectResult};
@@ -28,6 +31,8 @@ const POOLS: usize = 5;
 const STARTS: usize = 12;
 /// Moments checked between the two next to the closest one.
 const FINER: usize = 16;
+/// Resolution of a shape that is measured without being a part.
+const SHAPE_CELLS: u32 = 192;
 
 /// Smallest distance between two parts, each with everything attached to it.
 #[derive(Debug, Clone, Serialize)]
@@ -142,6 +147,38 @@ fn fail(message: String) -> ProjectError {
     ProjectError::Animation(message)
 }
 
+/// Length of a line.
+fn length(from: DVec3, to: DVec3) -> ProjectResult<f64> {
+    let length = from.distance(to);
+    if length > 0.0 && length.is_finite() {
+        Ok(length)
+    } else {
+        Err(fail("a line needs two different points".into()))
+    }
+}
+
+fn smoothness_of(
+    name: &str,
+    mesh: &MeshAssetData,
+    world: DMat4,
+    apart: Option<f64>,
+    within: Option<[DVec3; 2]>,
+) -> ProjectResult<SmoothnessReport> {
+    let places = mesh.positions.iter();
+    let places = places.map(|p| world.transform_point3(Vec3::from(*p).as_dvec3()));
+    let ends = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+    let (low, high) = places.fold(ends, |(low, high), p| (low.min(p), high.max(p)));
+    let apart = apart.unwrap_or((high - low).max_element() * 0.02);
+    if apart <= 0.0 || !apart.is_finite() {
+        return Err(fail("`apart` must be greater than 0".into()));
+    }
+    let limits = within.map_or((DVec3::NEG_INFINITY, DVec3::INFINITY), |[a, b]| {
+        (a.min(b), a.max(b))
+    });
+    smoothness(name, mesh, world, apart, limits)
+        .ok_or_else(|| fail(format!("`{name}` has no surface there")))
+}
+
 fn find<'a>(bodies: &'a [Body], skipped: &[String], name: &str) -> ProjectResult<&'a Body> {
     bodies
         .iter()
@@ -162,6 +199,16 @@ pub struct Measure<'a> {
     rest: SceneDoc,
     bodies: Vec<Body>,
     skipped: Vec<String>,
+    /// Those that were asked for.
+    shapes: RefCell<HashMap<String, Rc<NamedShape>>>,
+}
+
+/// One of the `shapes` of a recipe.
+struct NamedShape {
+    exact: Shape,
+    mesh: MeshAssetData,
+    field: MeshField,
+    world: DMat4,
 }
 
 /// Color where a line crosses a surface at a distance from its start.
@@ -236,6 +283,7 @@ impl Project {
             rest,
             bodies,
             skipped,
+            shapes: RefCell::default(),
         })
     }
 }
@@ -465,32 +513,126 @@ impl Measure<'_> {
         within: Option<[DVec3; 2]>,
     ) -> ProjectResult<SmoothnessReport> {
         let body = self.find(part)?;
-        let corners = || body.field.corners();
-        let low = corners().fold(DVec3::INFINITY, DVec3::min);
-        let high = corners().fold(DVec3::NEG_INFINITY, DVec3::max);
-        let apart = apart.unwrap_or((high - low).max_element() * 0.02);
-        if apart <= 0.0 || !apart.is_finite() {
-            return Err(fail("`apart` must be greater than 0".into()));
-        }
         let entity = self.rest.get(body.entity);
         let Some(mesh) = entity.and_then(|entity| entity.mesh_ref.as_ref()) else {
             return Err(fail(format!("`{part}` has no mesh")));
         };
         let mesh = self.project.mesh_asset(mesh.asset_id)?;
-        let limits = within.map_or((DVec3::NEG_INFINITY, DVec3::INFINITY), |[a, b]| {
-            (a.min(b), a.max(b))
-        });
         let world = world_matrix(&self.rest, body.entity).as_dmat4();
-        smoothness(&body.name, &mesh, world, apart, limits)
-            .ok_or_else(|| fail(format!("`{part}` has no surface there")))
+        smoothness_of(&body.name, &mesh, world, apart, within)
+    }
+
+    /// The same for one of the `shapes` of a recipe, where it is in its model.
+    pub fn shape_smoothness(
+        &self,
+        name: &str,
+        apart: Option<f64>,
+        within: Option<[DVec3; 2]>,
+    ) -> ProjectResult<SmoothnessReport> {
+        let shape = self.shape(name)?;
+        smoothness_of(name, &shape.mesh, shape.world, apart, within)
+    }
+
+    /// One of the `shapes` of a recipe, built as a part of its own.
+    fn shape(&self, name: &str) -> ProjectResult<Rc<NamedShape>> {
+        if let Some(shape) = self.shapes.borrow().get(name) {
+            return Ok(shape.clone());
+        }
+        let (model, short) = name.split_once('.').unzip();
+        let (short, mut known) = (short.unwrap_or(name), Vec::new());
+        let mut found = Vec::new();
+        for other in self.project.model_names()? {
+            let recipe = self.project.model_recipe(&other)?;
+            known.extend(recipe.shapes.keys().cloned());
+            if model.is_none_or(|model| model == other) && recipe.shapes.contains_key(short) {
+                found.push((other, recipe));
+            }
+        }
+        if found.len() > 1 {
+            let names: Vec<_> = (found.iter())
+                .map(|(model, _)| format!("`{model}.{short}`"))
+                .collect();
+            let message = format!(
+                "several models have `{short}`; ask for {}",
+                names.join(", ")
+            );
+            return Err(fail(message));
+        }
+        let Some((model, mut recipe)) = found.pop() else {
+            return Err(fail(match known.as_slice() {
+                [] => format!("no shape `{name}`: no recipe has `shapes`"),
+                known => format!("no shape `{name}`; `shapes` has {}", known.join(", ")),
+            }));
+        };
+        recipe.parts = vec![json!({ "name": short, "shape": short, "resolution": SHAPE_CELLS })];
+        recipe.animations.clear();
+        let wrong = |err: SolidError| ProjectError::Recipe(err.to_string());
+        let source = self.project.solid_source();
+        let exact = recipe.parts(&source).map_err(wrong)?.pop();
+        let exact = exact.and_then(|part| part.shape);
+        let built = build_recipe(&recipe, &source).map_err(wrong)?.parts.pop();
+        let mesh = built.and_then(|part| part.solid?.mesh);
+        let (Some(exact), Some(mesh)) = (exact, mesh) else {
+            return Err(fail(format!("`{name}` is not solid")));
+        };
+        let root = self.project.model_root(&model)?;
+        let shape = Rc::new(NamedShape {
+            exact,
+            field: MeshField::new(&mesh).map_err(fail)?,
+            mesh,
+            world: world_matrix(&self.rest, root).as_dmat4(),
+        });
+        let mut shapes = self.shapes.borrow_mut();
+        shapes.insert(name.into(), shape.clone());
+        Ok(shape)
+    }
+
+    /// Where a straight line is inside one of the `shapes` of a recipe.
+    pub fn shape_line(&self, name: &str, from: DVec3, to: DVec3) -> ProjectResult<LineReport> {
+        let length = length(from, to)?;
+        let shape = self.shape(name)?;
+        let back = shape.world.inverse();
+        let [from, to] = [from, to].map(|p| back.transform_point3(p));
+        let inner = from.distance(to);
+        let along = (to - from) / inner;
+        // The mesh is almost right; the shape itself says where exactly.
+        let outside = |at: f64| shape.exact.distance(from + along * at);
+        let exactly = |at: f64, way: f64| {
+            let near = shape.field.report().size.into_iter().fold(0.0, f64::max) / 200.0;
+            let (mut low, mut high) = (at - near * way, at + near * way);
+            if outside(low) <= 0.0 || outside(high) >= 0.0 {
+                return at;
+            }
+            for _ in 0..40 {
+                let middle = (low + high) * 0.5;
+                if outside(middle) > 0.0 {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            high
+        };
+        let solid = shape.field.solid_along(from, along).into_iter();
+        let solid = solid.filter_map(|[enter, leave]| {
+            let enter = exactly(enter, 1.0).max(0.0);
+            let leave = exactly(leave, -1.0).min(inner);
+            let from_to = [enter, leave].map(|at| at / inner * length);
+            (leave > enter).then(|| LineSolid {
+                part: name.into(),
+                from_to,
+                length: from_to[1] - from_to[0],
+                colors: [None; 2],
+            })
+        });
+        Ok(LineReport {
+            solid: solid.collect(),
+        })
     }
 
     /// Every piece of material on a straight line.
     pub fn line(&self, from: DVec3, to: DVec3) -> ProjectResult<LineReport> {
-        let length = from.distance(to);
-        if !(length > 0.0 && length.is_finite()) {
-            return Err(fail("a line needs two different points".into()));
-        }
+        let length = length(from, to)?;
         let along = (to - from) / length;
         let mut solid: Vec<LineSolid> = Vec::new();
         for body in &self.bodies {
@@ -1059,8 +1201,10 @@ impl Ord for Height {
 mod tests {
     use super::*;
     use c3d_core::UlidGenerator;
+    use c3d_scene_ops::{apply_operations, SceneOperation};
+    use c3d_scene_schema::Transform;
     use c3d_solid::Recipe;
-    use serde_json::{json, Value};
+    use serde_json::Value;
     use std::f64::consts::PI;
 
     fn build(parts: Value, animations: Value) -> (tempfile::TempDir, Project) {
@@ -1234,6 +1378,63 @@ mod tests {
         assert!(measure.smoothness("can", Some(0.0), None).is_err());
         let nowhere = [DVec3::splat(5.0), DVec3::splat(6.0)];
         assert!(measure.smoothness("can", None, Some(nowhere)).is_err());
+    }
+
+    #[test]
+    fn named_shapes_are_measured_uncut_and_in_place() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        let mut ids = UlidGenerator::new();
+        let model = |name: &str, at: f64| {
+            Recipe::from_value(json!({
+                "name": name, "resolution": 32, "parameters": { "r": 0.05 },
+                "shapes": { "ball": { "op": "sphere", "radius": "=r", "at": [at, 0, 0] } },
+                "parts": [{ "name": "half", "shape": { "op": "intersect", "children": [
+                    "ball", { "op": "box", "size": [1, 0.04, 1], "at": [0, 0.02, 0] }] } }]
+            }))
+            .expect("recipe")
+        };
+        let built = project.build_model(&mut ids, &model("m", 0.1));
+        let root = built.expect("build").root;
+        let moved = SceneOperation::SetTransform {
+            entity_id: root,
+            transform: Transform {
+                translation: Vec3::new(0.0, 1.0, 0.0),
+                scale: Vec3::splat(2.0),
+                ..Transform::IDENTITY
+            },
+        };
+        apply_operations(project.scene_mut(), &[moved]).expect("moved");
+        let measure = project.measure().expect("measure");
+        // Twice as large as in the recipe.
+        let ball = measure.shape_smoothness("ball", Some(0.01), None);
+        let ball = ball.expect("ball");
+        near(ball.turn, 0.1f64.to_degrees(), 0.4);
+        assert!(ball.edges.is_none(), "{ball:?}");
+        let cut = measure.smoothness("half", Some(0.01), None).expect("cut");
+        assert!(cut.edges.is_some());
+        let line = |x: f64| {
+            let ends = [DVec3::new(0.2 + x, 2.0, 0.0), DVec3::new(0.2 + x, 0.0, 0.0)];
+            measure.shape_line("ball", ends[0], ends[1]).expect("line")
+        };
+        let [from, to] = line(0.06).solid[0].from_to;
+        near(from, 0.92, 1e-9);
+        near(to, 1.08, 1e-9);
+        assert!(line(0.2).solid.is_empty());
+        let message = |name: &str, measure: &Measure| {
+            let asked = measure.shape_smoothness(name, None, None);
+            asked.expect_err("unknown").to_string()
+        };
+        let unknown = message("bal", &measure);
+        assert!(unknown.contains("`shapes` has ball"), "{unknown}");
+        drop(measure);
+        let other = project.build_model(&mut ids, &model("n", 0.5));
+        other.expect("build");
+        let measure = project.measure().expect("measure");
+        let several = message("ball", &measure);
+        assert!(several.contains("`m.ball`, `n.ball`"), "{several}");
+        let far = measure.shape_smoothness("n.ball", None, None).expect("n");
+        near(far.spots[0].at[0], 0.5, 0.05);
     }
 
     #[test]
