@@ -25,6 +25,17 @@ pub struct Motion {
     pub ease: Option<Interpolation>,
 }
 
+impl Motion {
+    /// Straight lines between many keys.
+    pub fn dense(keys: Vec<[f64; 2]>) -> Self {
+        Self {
+            keys: Some(keys),
+            wave: None,
+            ease: Some(Interpolation::Linear),
+        }
+    }
+}
+
 /// `center + swing * sin(360 * cycles * t / duration + phase)`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,7 +110,7 @@ impl Motion {
                 }
                 (Interpolation::Smooth, wave.keys(duration))
             }
-            _ => return Err("give either `keys` or `wave`".into()),
+            _ => return Err("give one of `keys`, `wave`, and `formula`".into()),
         };
         if keys.is_empty() || keys.len() > MAX_KEYS {
             return Err(format!("expected 1 to {MAX_KEYS} keys"));
@@ -179,7 +190,7 @@ mod tests {
     #[test]
     fn mistakes_are_explained() {
         let error = |json: &str| keys(json, Some([-1.0, 1.0])).expect_err("must fail");
-        assert!(error(r#"{}"#).contains("either"));
+        assert!(error(r#"{}"#).contains("one of"));
         assert!(error(r#"{"keys":[[0,0],[3,0]]}"#).contains("outside the clip"));
         assert!(error(r#"{"keys":[[1,0],[1,1]]}"#).contains("increase"));
         assert!(error(r#"{"keys":[[0,0],[1,1.5]]}"#).contains("limits"));

@@ -40,7 +40,9 @@ fn resolve(
     }
     let value = match raw.get(name) {
         None => {
-            let known: Vec<_> = raw.keys().map(String::as_str).collect();
+            let mut known: Vec<_> = raw.keys().chain(done.keys()).map(String::as_str).collect();
+            known.sort_unstable();
+            known.dedup();
             return Err(format!(
                 "unknown parameter `{name}`; defined: {}",
                 known.join(", ")
@@ -62,6 +64,33 @@ fn resolve(
     }
     done.insert(name.to_string(), value);
     Ok(value)
+}
+
+/// Value of a number or expression that may use what is `known` and `raw` parameters, which
+/// become known as far as they are needed.
+pub fn formula(
+    value: &Value,
+    known: &mut BTreeMap<String, f64>,
+    raw: &serde_json::Map<String, Value>,
+) -> Result<f64, String> {
+    match value {
+        Value::Number(number) => Ok(number.as_f64().unwrap_or(f64::NAN)),
+        Value::String(text) if text.starts_with('=') => evaluate(&text[1..], &mut |name| {
+            let found = resolve(name, raw, known, &mut Vec::new());
+            found.map_err(|message| {
+                if raw.contains_key(name) {
+                    format!("parameter `{name}`: {message}")
+                } else {
+                    message
+                }
+            })
+        })
+        .map_err(|message| format!("in `{text}`: {message}")),
+        _ => Err(
+            "expected a number or an expression such as \"=90 * t\", with the time `t` in seconds"
+                .into(),
+        ),
+    }
 }
 
 /// Replace every string starting with `=` by its numeric value.
@@ -251,10 +280,12 @@ fn call(name: &str, args: &[f64]) -> Result<f64, String> {
         ("round", [x]) => x.round(),
         ("min", [first, rest @ ..]) => rest.iter().fold(*first, |a, b| a.min(*b)),
         ("max", [first, rest @ ..]) => rest.iter().fold(*first, |a, b| a.max(*b)),
+        ("clamp", [x, low, high]) => x.min(*high).max(*low),
         _ => {
             return Err(format!(
                 "no function `{name}` with {} argument(s); available: sin, cos, tan, \
-                 asin, acos, atan, atan2(y, x) (degrees), sqrt, abs, floor, ceil, round, min, max",
+                 asin, acos, atan, atan2(y, x) (degrees), sqrt, abs, floor, ceil, round, min, max, \
+                 clamp(x, low, high)",
                 args.len()
             ))
         }

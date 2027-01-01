@@ -2598,3 +2598,227 @@ fn texts_are_measured() {
     close((high.min[0] + high.max[0]) * 0.5, 1.0, 1e-6);
     assert!(high.gap.is_none() && low.gap.is_some_and(|gap| (0.01..0.05).contains(&gap)));
 }
+
+/// Where a point of an unjointed part is at a time of the first clip.
+fn led(model: &BuiltModel, part: &str, point: DVec3, time: f64) -> DVec3 {
+    let mut transform = c3d_scene_schema::Transform::IDENTITY;
+    let paths = model.animations[0].paths.iter();
+    let paths: Vec<_> = paths.filter(|path| path.entity == part).collect();
+    assert_eq!(paths.len(), 2, "{part}");
+    paths.iter().for_each(|p| p.apply(time, &mut transform));
+    let pivot = model
+        .parts
+        .iter()
+        .find(|p| p.name == part)
+        .expect("part")
+        .pivot;
+    transform.rotation.as_dquat() * (point - pivot) + transform.translation.as_dvec3()
+}
+
+#[test]
+fn parts_follow_formulas_and_lines() {
+    let ball = json!([
+        { "name": "ball", "repeat": 2, "shape": { "op": "sphere", "radius": 0.01, "at": [0.1, 0, "=i"] } },
+        { "name": "car", "shape": { "op": "box", "size": [0.02, 0.01, 0.01] } },
+        { "name": "wheel", "parent": "car", "joint": { "type": "revolute", "axis": "z" },
+          "shape": { "op": "cylinder", "radius": 0.01, "height": 0.01, "rotate": [90, 0, 0] } }
+    ]);
+    let circle: Vec<Value> = (0..9)
+        .map(|k| {
+            let angle = f64::from(k % 8) * std::f64::consts::FRAC_PI_4;
+            json!([0.1 - 0.1 * angle.cos(), 0, -0.1 * angle.sin()])
+        })
+        .collect();
+    let model = jointed(
+        ball.clone(),
+        json!([{ "name": "go", "duration": 4,
+            "parameters": { "angle": "=turn + 90 * i", "turn": "=speed * t" },
+            "tracks": [
+                { "part": "ball", "move": { "point": [0.1, 0, "=i"],
+                    "to": ["=0.1 * cos(angle)", "=0.01 * t", "=-0.1 * sin(angle)"], "rotate": [0, "=angle", 0] } },
+                { "part": "car", "move": { "point": [0, 0, 0], "ahead": [1, 0, 0],
+                    "along": circle } },
+                { "part": "wheel", "formula": "=-720 * t * t" }
+            ] }]),
+    )
+    .expect("model");
+    for i in 0..=50 {
+        let time = f64::from(i) * 0.08;
+        for copy in [0.0, 1.0] {
+            let angle = (90.0 * time + 90.0 * copy).to_radians();
+            let name = format!("ball_{copy}");
+            let center = led(&model, &name, DVec3::new(0.1, 0.0, copy), time);
+            let expected = DVec3::new(0.1 * angle.cos(), 0.01 * time, -0.1 * angle.sin());
+            assert!(center.distance(expected) < 1e-5, "{center} at {time}");
+            // The point behind it is turned about it.
+            let behind = led(&model, &name, DVec3::new(0.09, 0.0, copy), time);
+            let way = DVec3::new(0.01 * angle.cos(), 0.0, -0.01 * angle.sin());
+            assert!(behind.distance(expected - way) < 1e-5, "{behind} at {time}");
+        }
+        // The front of the car is ahead on the line, which is about a circle.
+        let middle = DVec3::new(0.1, 0.0, 0.0);
+        let [back, front] = [-0.005, 0.005].map(|x| led(&model, "car", DVec3::X * x, time));
+        let out = (front + back) * 0.5 - middle;
+        assert!((out.length() - 0.1).abs() < 0.002, "{out}");
+        assert!((front - back).normalize().dot(out.normalize()).abs() < 0.05);
+        assert!((front - back).cross(out).y > 0.0, "backwards at {time}");
+    }
+    let wheel = &model.animations[0].tracks[0];
+    let at = wheel.sample(1.5, 4.0).to_degrees();
+    assert!((at + 1620.0).abs() < 0.1, "{at}");
+
+    let error = |track: Value, parameters: Value| {
+        let clip =
+            json!([{ "name": "go", "duration": 4, "parameters": parameters, "tracks": [track] }]);
+        jointed(ball.clone(), clip)
+            .expect_err("must fail")
+            .to_string()
+    };
+    let message = error(
+        json!({ "part": "wheel", "move": { "point": [0, 0, 0] } }),
+        json!({}),
+    );
+    assert!(message.contains("without a `joint`"), "{message}");
+    let message = error(
+        json!({ "part": "car", "move": { "point": [0, 0, 0] } }),
+        json!({}),
+    );
+    assert!(
+        message.contains("`to`") && message.contains("`along`"),
+        "{message}"
+    );
+    let message = error(
+        json!({ "part": "car", "move": { "to": ["=t", 0, 0] } }),
+        json!({}),
+    );
+    assert!(message.contains("`point`"), "{message}");
+    let message = error(
+        json!({ "part": "wheel", "formula": "=u" }),
+        json!({ "u": "=1 / (t - 4)" }),
+    );
+    assert!(
+        message.contains("parameter `u`") && message.contains("t = 4"),
+        "{message}"
+    );
+    let message = error(
+        json!({ "part": "wheel", "formula": "=t" }),
+        json!({ "speed": 1 }),
+    );
+    assert!(message.contains("taken"), "{message}");
+    let message = error(
+        json!({ "part": "car", "move": { "point": [0, 0, 0], "along": [[0, 0, 0], [1, 0, 0]],
+            "distance": "=t" } }),
+        json!({}),
+    );
+    assert!(message.contains("1.00000 m long"), "{message}");
+    let message = error(json!({ "part": "wheel", "formula": "=x" }), json!({}));
+    assert!(
+        message.contains("unknown parameter `x`") && message.contains("t"),
+        "{message}"
+    );
+}
+
+#[test]
+fn moves_take_linkages_along_but_do_not_tear_them() {
+    let parts = json!([
+        { "name": "cart", "shape": { "op": "box", "size": [0.3, 0.01, 0.1], "at": [0, -0.05, 0] } },
+        { "name": "crank", "parent": "cart", "joint": { "type": "revolute", "axis": "z" },
+          "shape": { "op": "box", "size": [0.01, 0.02, 0.01], "at": [0, 0.01, 0] } },
+        { "name": "rod", "parent": "crank", "joint": { "type": "revolute", "axis": "z", "at": [0, 0.02, 0] },
+          "pin": { "to": "slider", "at": [0.09, 0, 0] },
+          "shape": { "op": "capsule", "from": [0, 0.02, 0], "to": [0.09, 0, 0], "radius": 0.002 } },
+        { "name": "slider", "parent": "cart", "joint": { "type": "prismatic", "axis": "x" },
+          "shape": { "op": "box", "size": [0.01, 0.01, 0.01], "at": [0.09, 0, 0] } }
+    ]);
+    let clip = |part: &str| {
+        json!([{ "name": "go", "duration": 2, "tracks": [
+            { "part": part, "move": { "point": [0, 0, 0], "to": ["=t", 0, 0] } },
+            { "part": "crank", "keys": [[0, 0], [2, 360]], "ease": "linear" }] }])
+    };
+    let model = jointed(parts.clone(), clip("cart")).expect("engine on wheels");
+    assert_eq!(model.animations[0].tracks.len(), 3);
+    let mut apart = parts;
+    apart[3]["parent"] = json!("other");
+    let other = json!({ "name": "other", "shape": { "op": "sphere", "radius": 0.01 } });
+    apart.as_array_mut().expect("parts").push(other);
+    let message = jointed(apart, clip("cart")).expect_err("torn").to_string();
+    assert!(message.contains("tear apart"), "{message}");
+}
+
+#[test]
+fn inflated_bodies_are_built_cut_and_joined() {
+    let body = json!({ "op": "inflate", "thickness": [[0.0, 0.03, 0.02], [0.04, 0.05, 0.012]],
+        "points": [[-0.02, -0.01], [0.02, -0.01], [0.015, 0.03, "curve"], [0.03, 0.04, "curve"],
+            [0.055, 0.045, "curve"], [0.05, 0.06, "curve"], [0, 0.07, "curve"], [-0.02, 0.05, "curve"]] });
+    let built = build(json!({ "op": "intersect", "children": [body,
+        { "op": "box", "size": [1, 1, 1], "at": [0, 0.5, 0] }] }));
+    assert!(built.report.mesh.watertight);
+    assert!(built.report.mesh.min[1].abs() < 1e-5);
+    assert!((built.report.mesh.max[2] + built.report.mesh.min[2]).abs() < 1e-4);
+    assert!(
+        built.report.warnings.is_empty(),
+        "{:?}",
+        built.report.warnings
+    );
+}
+
+#[test]
+fn round_loft_ends_by_hollow_outlines_point_to_inflate() {
+    let horse: Vec<Value> = [
+        [8, 14],
+        [5, 30],
+        [7, 36],
+        [15, 33],
+        [18, 39],
+        [6, 53],
+        [0, 57],
+        [-8, 51],
+        [-11, 36],
+        [-9, 14],
+    ]
+    .iter()
+    .map(|[x, y]| json!([f64::from(*x) * 1e-3, f64::from(*y) * 1e-3, "curve"]))
+    .collect();
+    let built = build(
+        json!({ "op": "loft", "sections": [{ "z": -0.008, "round": true },
+        { "z": 0, "points": horse }, { "z": 0.008, "round": true }] }),
+    );
+    let warnings = built.report.warnings.join(" ");
+    assert!(warnings.contains("`inflate`"), "{warnings}");
+}
+
+#[test]
+fn blends_with_curved_profiles_are_smooth() {
+    let recipe = Recipe::from_value(json!({ "name": "m", "parts": [{ "name": "k", "shape":
+        { "op": "union", "smooth": 0.0015, "children": [
+            { "op": "cylinder", "radius": 0.008, "height": 0.03, "at": [0, 0.025, 0] },
+            { "op": "revolve", "points": [[0, 0.001], [0.0152, 0.001], [0.016, 0.003, "curve"],
+                [0.0135, 0.007, "curve"], [0.011, 0.01, "curve"], [0.0125, 0.013, "curve"],
+                [0.011, 0.016, "curve"], [0.008, 0.0176, "curve"], [0, 0.0182]] }] } }] }))
+    .expect("recipe");
+    let parts = recipe.parts(&|_| unreachable!()).expect("parts");
+    let shape = parts[0].shape.as_ref().expect("shape");
+    // Heights of the surface along a line outward through the blend.
+    let heights: Vec<f64> = (0..80)
+        .map(|n| {
+            let r = 0.0083 + 0.00002 * f64::from(n);
+            let (mut low, mut high) = (0.0165, 0.0200);
+            for _ in 0..50 {
+                let y = (low + high) * 0.5;
+                if shape.distance(crate::Vec3::new(r, y, 0.0)) < 0.0 {
+                    low = y;
+                } else {
+                    high = y;
+                }
+            }
+            low
+        })
+        .collect();
+    let slopes: Vec<f64> = heights
+        .windows(2)
+        .map(|h| (h[1] - h[0]) / 0.00002)
+        .collect();
+    let bend = slopes.windows(2).map(|s| (s[1] - s[0]).abs());
+    let most = bend.fold(0.0, f64::max);
+    assert!(most < 0.06, "{most}");
+}

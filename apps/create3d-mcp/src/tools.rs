@@ -259,7 +259,10 @@ pub fn definitions() -> Value {
                     `spots`, and the `edges`, where it jumps. \"shape\" instead of \"part\" asks about one \
                     of the recipe's `shapes`, uncut"),
                 "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z], ? \"name\": any, \"shape\": one of \
-                    the recipe's `shapes` instead of all parts}: each part met as [part, entered, left, \
+                    the recipe's `shapes` instead of all parts, \"expect\": [distances from the start of the \
+                    first surfaces that it should go through], \"within\": 0.0001}: lines that are as you \
+                    `expect` are only counted, with how far the worst is off; do that whenever you know the numbers. \
+                    For others each part met as [part, entered, left, \
                     length], the middle two as distances from the start, and the `colors` there unless both \
                     are that of the part. Even series, as in threads, come as `repeat`, `step`, and the `first`"),
                 "paths": objects("{\"part\": name, \"point\": [x, y, z], ? \"times\": [seconds]}: where the \
@@ -488,7 +491,7 @@ fn build(project: &mut Project, recipe: &Recipe, camera: &Camera) -> ToolResult 
     let report = project
         .build_model(&mut UlidGenerator::new(), recipe)
         .map_err(|err| err.to_string())?;
-    let mut content = vec![text(summary(&report)?)];
+    let mut content = vec![text(summary(&report, project.root())?)];
     // The build is saved at this point, so a bad camera must not read as a failed build.
     if let Some(name) = report.animations.first() {
         content.push(text(format!(
@@ -550,7 +553,31 @@ fn nested(recipe: &Recipe) -> Option<String> {
     })
 }
 
-fn summary(report: &ModelBuildReport) -> Result<String, String> {
+/// Reports on the parts of models by project and model, as last told.
+type Told = HashMap<(PathBuf, String), HashMap<String, Value>>;
+
+/// Leave out parts that the reader knows from the last build, except for those with a warning,
+/// and tell parts of the same size together.
+fn shorten(parts: &mut Value, told: Option<&HashMap<String, Value>>) -> Vec<Value> {
+    let Some(list) = parts.as_array_mut() else {
+        return Vec::new();
+    };
+    let name = |part: &Value| part["name"].as_str().unwrap_or_default().to_string();
+    let mut unchanged = Vec::new();
+    list.retain(|part| {
+        let same = part.get("warnings").is_none()
+            && told.is_some_and(|told| told.get(&name(part)) == Some(part));
+        if same {
+            unchanged.push(part["name"].clone());
+        }
+        !same
+    });
+    brief::group(list);
+    unchanged
+}
+
+fn summary(report: &ModelBuildReport, root: &Path) -> Result<String, String> {
+    static LAST: Mutex<Option<Told>> = Mutex::new(None);
     let mut value = serde_json::to_value(report).map_err(|err| err.to_string())?;
     // Entities go by their names, and what is as it should be needs no words.
     value.as_object_mut().map(|report| report.remove("root"));
@@ -571,6 +598,17 @@ fn summary(report: &ModelBuildReport) -> Result<String, String> {
         });
     }
     brief::round(&mut value, brief::finest(extent(report)));
+    let now = value["parts"].as_array().into_iter().flatten();
+    let now = now.filter_map(|part| Some((part["name"].as_str()?.to_string(), part.clone())));
+    let now: HashMap<String, Value> = now.collect();
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let last = last.get_or_insert_default();
+    let key = (root.to_path_buf(), report.model.clone());
+    let unchanged = shorten(&mut value["parts"], last.get(&key));
+    last.insert(key, now);
+    if !unchanged.is_empty() {
+        value["unchanged"] = unchanged.into();
+    }
     Ok(value.to_string())
 }
 
@@ -982,7 +1020,13 @@ struct LineArgs {
     shape: Option<String>,
     from: [f64; 3],
     to: [f64; 3],
+    /// Distances from the start at which it should go through surfaces.
+    expect: Option<Vec<f64>>,
+    within: Option<f64>,
 }
+
+/// How far surfaces may be from where they are expected, if that is not told.
+const WITHIN: f64 = 1e-4;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1083,24 +1127,37 @@ fn measure(args: MeasureArgs) -> ToolResult {
         }
     });
     add("smoothness", smoothness.collect());
+    let mut met = brief::Met::default();
     let lines = args.lines.iter();
     add(
         "lines",
         lines
-            .map(|line| {
+            .filter_map(|line| {
                 let [from, to] = [line.from, line.to].map(DVec3::from);
                 let found = match &line.shape {
                     Some(shape) => measure.shape_line(shape, from, to),
                     None => measure.line(from, to),
                 };
-                let pieces = match found {
-                    Ok(found) => brief::line(&found.solid, finest * 2.0),
-                    Err(err) => json!({ "error": err.to_string() }),
+                let found = match found {
+                    Ok(found) => found.solid,
+                    Err(err) => return Some(json!({ "error": err.to_string() })),
                 };
-                match &line.name {
-                    Some(name) => json!({ "name": name, "solid": pieces }),
-                    None => pieces,
+                if let Some(expected) = &line.expect {
+                    let within = line.within.unwrap_or(WITHIN);
+                    if met.is_met(&found, expected, from.distance(to), within) {
+                        return None;
+                    }
                 }
+                let pieces = brief::line(&found, finest * 2.0);
+                let mut answer = match &line.name {
+                    Some(name) => json!({ "name": name, "solid": pieces }),
+                    None if line.expect.is_none() => pieces,
+                    None => json!({ "solid": pieces }),
+                };
+                if let Some(expected) = &line.expect {
+                    answer["expected"] = json!(expected);
+                }
+                Some(answer)
             })
             .collect(),
     );
@@ -1119,6 +1176,9 @@ fn measure(args: MeasureArgs) -> ToolResult {
         answer(measure.capacity(&parts, vessel.level))
     });
     add("capacity", capacity.collect());
+    if let Some(met) = met.told() {
+        value.insert("lines_as_expected".into(), met);
+    }
     let mut value = Value::Object(value);
     brief::round(&mut value, finest);
     Ok(vec![text(value.to_string())])

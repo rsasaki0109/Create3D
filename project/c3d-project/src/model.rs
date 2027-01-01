@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use c3d_animation::{Clip, Hold, Track};
+use c3d_animation::{Channel, Clip, Hold, Track};
 use c3d_asset_db::{AssetKind, ContentHash};
 use c3d_asset_material::{MaterialAsset, MaterialAssetData, MaterialGraphData};
 use c3d_asset_mesh::MeshAsset;
@@ -71,6 +71,9 @@ struct ModelDocument {
     pins: Vec<StoredPin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     gearings: Vec<StoredGearing>,
+    /// Where parts without a joint are that have a pivot of their own, against what carries them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    offsets: BTreeMap<String, [f32; 3]>,
 }
 
 /// Joints of a model that move in a fixed ratio.
@@ -158,7 +161,9 @@ impl Project {
                 operations.push(create(id, None, &recipe.name, None));
                 id
             });
-        let old_parts = previous.map(|doc| doc.parts).unwrap_or_default();
+        let (old_parts, old_offsets) = previous
+            .map(|doc| (doc.parts, doc.offsets))
+            .unwrap_or_default();
         let kept = |name: &str| {
             old_parts
                 .get(name)
@@ -203,6 +208,7 @@ impl Project {
 
         let mut changes = Vec::new();
         let mut meshes = BTreeMap::new();
+        let mut offsets = BTreeMap::new();
         for part in parents_first(&built, &by_name) {
             let entity_id = ids_by_name[&part.name];
             let entity = self.scene().get(entity_id);
@@ -248,9 +254,9 @@ impl Project {
                 }
             }
 
+            let carrier = part.parent.as_deref().map(|name| by_name[name]);
+            let origin = pivot - carrier.map_or(Vec3::ZERO, |p| p.pivot.as_vec3());
             if let Some(joint) = &part.joint {
-                let carrier = part.parent.as_deref().map(|name| by_name[name]);
-                let origin = pivot - carrier.map_or(Vec3::ZERO, |p| p.pivot.as_vec3());
                 let robot_joint =
                     robot_joint(&recipe.name, part, joint, origin, old_joint.as_ref());
                 changes.push(SceneOperation::SetTransform {
@@ -261,15 +267,26 @@ impl Project {
                     entity_id,
                     robot_joint,
                 });
-            } else if old_joint.is_some() {
-                changes.push(SceneOperation::RestoreRobotJoint {
-                    entity_id,
-                    robot_joint: None,
-                });
-                changes.push(SceneOperation::SetTransform {
-                    entity_id,
-                    transform: Transform::IDENTITY,
-                });
+            } else {
+                let offset = (origin != Vec3::ZERO).then(|| origin.to_array());
+                // Otherwise it stays where the user may have put it.
+                let moved = offset.as_ref() != old_offsets.get(&part.name);
+                if old_joint.is_some() {
+                    changes.push(SceneOperation::RestoreRobotJoint {
+                        entity_id,
+                        robot_joint: None,
+                    });
+                }
+                if old_joint.is_some() || moved || (is_new && offset.is_some()) {
+                    changes.push(SceneOperation::SetTransform {
+                        entity_id,
+                        transform: Transform {
+                            translation: origin,
+                            ..Transform::IDENTITY
+                        },
+                    });
+                }
+                offsets.extend(offset.map(|offset| (part.name.clone(), offset)));
             }
         }
         if rearranged {
@@ -332,7 +349,16 @@ impl Project {
                         to: hold.to,
                     })
                     .collect(),
-                paths: Vec::new(),
+                paths: clip
+                    .paths
+                    .into_iter()
+                    .map(|path| Channel {
+                        entity: ids_by_name[&path.entity],
+                        times: path.times,
+                        values: path.values,
+                        step: path.step,
+                    })
+                    .collect(),
             })
             .collect();
         let clip_names = clips.iter().map(|clip| clip.name.clone()).collect();
@@ -378,6 +404,7 @@ impl Project {
             meshes,
             pins,
             gearings,
+            offsets,
         };
         let json = serde_json::to_string_pretty(&document)
             .map_err(|err| ProjectError::Recipe(err.to_string()))?;
@@ -912,6 +939,51 @@ mod tests {
 
     fn project_document(file: &std::path::Path) -> ModelDocument {
         serde_json::from_str(&fs::read_to_string(file).expect("read")).expect("document")
+    }
+
+    #[test]
+    fn led_parts_turn_about_the_point_that_is_led() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut ids = UlidGenerator::new();
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        let recipe = |animated: bool| {
+            let clips = json!([{ "name": "roll", "duration": 1, "tracks": [
+                { "part": "ball", "move": { "point": [3, 1, 0],
+                    "to": ["=3 + sin(360 * t)", 1, 0], "rotate": [0, 0, "=-7200 * t * t"] } }] }]);
+            Recipe::from_value(json!({ "name": "toy", "resolution": 16,
+                "animations": if animated { clips } else { json!([]) },
+                "parts": [
+                    { "name": "ball", "shape": { "op": "sphere", "radius": 1, "at": [3, 1, 0] } },
+                    { "name": "cap", "parent": "ball",
+                      "shape": { "op": "sphere", "radius": 0.2, "at": [3, 2, 0] } }] }))
+            .expect("recipe")
+        };
+        let built = project.build_model(&mut ids, &recipe(true)).expect("build");
+        let [ball, cap] = [0, 1].map(|i| built.parts[i].entity_id);
+        let place = |project: &Project, id| project.scene().get(id).expect("part").transform;
+        assert_eq!(place(&project, ball).translation, Vec3::new(3.0, 1.0, 0.0));
+        assert_eq!(place(&project, cap), Transform::IDENTITY);
+        let center = |project: &Project| {
+            let around = project.measure().expect("measure");
+            let around = around.around(&["cap"], None).expect("box");
+            (around.min[0] + around.max[0]) * 0.5
+        };
+        assert!((center(&project) - 3.0).abs() < 1e-3);
+        // However fast it turns, the point stays on its way between the samples.
+        let clip = project.animation("toy.roll").expect("clip");
+        for i in 0..=997 {
+            let time = f64::from(i) / 997.0;
+            let scene = project.posed_scene(&clip, time).expect("pose");
+            let at = scene.get(ball).expect("ball").transform.translation;
+            let expected = 3.0 + (time * std::f64::consts::TAU).sin();
+            assert!((f64::from(at.x) - expected).abs() < 1e-4, "{at} at {time}");
+        }
+        // Without the animation, it goes back to turning about the origin.
+        project
+            .build_model(&mut ids, &recipe(false))
+            .expect("rebuild");
+        assert_eq!(place(&project, ball), Transform::IDENTITY);
+        assert!((center(&project) - 3.0).abs() < 1e-3);
     }
 
     #[test]

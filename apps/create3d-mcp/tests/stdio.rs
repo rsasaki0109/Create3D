@@ -159,6 +159,20 @@ fn model_measure_adjust_export() {
         )
         .expect("set");
     assert_eq!(body(&changed)["parts"][0]["size"][0], 0.2);
+    // A part that did not change is only named.
+    let again = client
+        .call(
+            "model_set_parameters",
+            json!({
+                "project": project, "model": "plate", "parameters": { "width": 0.2 }, "size": 64
+            }),
+        )
+        .expect("set");
+    assert_eq!(body(&again)["parts"], json!([]));
+    assert_eq!(
+        body(&again)["unchanged"],
+        json!([body(&changed)["parts"][0]["name"]])
+    );
     let saved = client
         .call("model_get", json!({ "project": project, "model": "plate" }))
         .expect("get");
@@ -468,7 +482,9 @@ fn measures_a_cup() {
                     "box": [[0.09, 0, -0.01], [0.11, 0.01, 0.01]] },
                     { "shape": "round", "apart": 0.001 }, {}],
                 "lines": [{ "from": [-0.1, 0, 0], "to": [0, 0, 0] },
-                    { "shape": "round", "from": [0, 0, 0], "to": [1, 0, 0] }],
+                    { "shape": "round", "from": [0, 0, 0], "to": [1, 0, 0] },
+                    { "shape": "round", "from": [-1, 0, 0], "to": [1, 0, 0], "expect": [0.0], "name": "off" },
+                    { "from": [-0.1, 1, 0], "to": [0.1, 1, 0], "expect": [] }],
                 "boxes": [{}, { "parts": ["ball"] }],
                 "capacity": [{ "parts": ["cup"] }] }),
         )
@@ -489,6 +505,10 @@ fn measures_a_cup() {
     assert!(found["lines"][0][0].get(4).is_none(), "{found}");
     near(&found["lines"][0][0][3], 0.004, 0.05);
     near(&found["lines"][1][0][3], 0.02, 1e-4);
+    assert_eq!(found["lines"][2]["name"], "off");
+    assert_eq!(found["lines"][2]["expected"], json!([0]));
+    assert_eq!(found["lines"].as_array().map(Vec::len), Some(3));
+    assert_eq!(found["lines_as_expected"]["count"], 1);
     near(&found["capacity"][0]["volume"], 0.0003868, 0.02);
     near(&found["boxes"][0]["size"][0], 0.15, 0.01);
     near(&found["boxes"][1]["size"][1], 0.02, 0.01);

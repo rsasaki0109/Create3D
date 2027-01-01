@@ -3,17 +3,20 @@
 //! A clip moves joints, not free transforms: every track is a single number over
 //! time, in radians or meters along the joint's axis. That keeps clips editable,
 //! checkable against joint limits, and usable for recipes and URDF robots alike.
-//! Only clips from files that know no joints move transforms, along `paths`.
+//! Things without a joint move along `paths` of transforms: those of clips from files, and
+//! those that recipes give as a function of time.
 
 #![warn(missing_docs)]
 
 mod bake;
+mod formula;
 mod gearing;
 mod hold;
 mod motion;
 mod reach;
 
 pub use bake::{bake, Channel, NodeAnimation, Values};
+pub use formula::{formula_keys, placed, Place};
 pub use gearing::Gearing;
 pub use hold::{check_holds, Held, Hold};
 pub use motion::{Motion, Wave};
@@ -54,7 +57,7 @@ pub struct Clip<T = EntityId> {
     /// What is picked up and put down.
     #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<Hold<T>>,
-    /// Movements read from a file, of things without a joint.
+    /// Movements of things without a joint.
     #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<Channel<T>>,
 }

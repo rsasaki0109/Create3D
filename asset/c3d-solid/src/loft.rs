@@ -59,6 +59,8 @@ struct Bend {
     is_last: bool,
     /// Whether the place of the tip is a given one.
     is_given: bool,
+    /// Whether not all of the outline can be seen from the tip.
+    is_hollow: bool,
 }
 
 /// How many times sharper than expected a round end is, if that is told: one with a given
@@ -632,11 +634,14 @@ impl Loft {
             })
             .collect();
         let around: usize = counts.iter().sum();
-        if around * outlines.len() * 2 > MOST_FACETS {
+        let facets = around * outlines.len() * 2;
+        if facets > MOST_FACETS {
             return Err(format!(
-                "{} sections of {} points are too many; a smooth shape needs few",
+                "{} sections of {} points are too many, as the surface bends between them; about \
+                 {} points each would do, or fewer sections. A smooth shape needs few of both",
                 sections.len(),
-                kinds.len()
+                kinds.len(),
+                kinds.len() * MOST_FACETS / facets
             ));
         }
 
@@ -685,7 +690,14 @@ impl Loft {
             for (tip, is_last) in [(0, false), (last, true)] {
                 if is_tip(tip) && sections[tip].points[0].is_curve() {
                     let most = SHARP[usize::from(sections[tip].round)];
-                    sharp.extend(sides.sharp_end(is_last, most));
+                    let bends = sides.sharp_end(is_last, most);
+                    let beside = if is_last { last - 1 } else { 1 };
+                    let is_hollow = is_hollow(
+                        sections[tip].points[0].place(),
+                        &sections[beside].points,
+                        given,
+                    );
+                    sharp.extend(bends.into_iter().map(|bend| Bend { is_hollow, ..bend }));
                 }
             }
         }
@@ -706,6 +718,15 @@ impl Loft {
             let mut bends = self.sharp.iter().filter(|bend| bend.is_last == is_last);
             let bend = bends.find(|bend| visible(bend.at * self.flip, bend.radius * 0.1))?;
             let [x, y, z] = bend.at.to_array();
+            if bend.is_hollow {
+                return Some(format!(
+                    "a loft has a crease at its {} round end, at [{x:.4}, {y:.4}, {z:.4}] of its \
+                     `sections`: the outline next to it is hollow, so it cannot be drawn together \
+                     to one tip. Use `inflate` instead, which is smooth for any outline, with \
+                     this outline and the `thickness`, or end the loft flat.",
+                    if is_last { "last" } else { "first" },
+                ));
+            }
             Some(format!(
                 "a loft is sharp at its {} round end: at [{x:.4}, {y:.4}, {z:.4}] of its \
                  `sections` it bends with a radius of {:.5} m, the outline next to it with at \
@@ -749,6 +770,25 @@ impl Loft {
             ..self.clone()
         }
     }
+}
+
+/// Whether an outline hides a part of itself from a point in it.
+fn is_hollow(tip: DVec2, points: &[OutlinePoint], way: f64) -> bool {
+    let Ok(outline) = trace(points, false) else {
+        return false;
+    };
+    let points = outline.points();
+    let back = |i: usize| {
+        let (a, b) = (points[i] - tip, points[(i + 1) % points.len()] - tip);
+        -a.angle_to(b) * way
+    };
+    // Back and forth a little does not fold it.
+    let (mut total, mut most) = (0.0f64, 0.0f64);
+    for i in 0..points.len() * 2 {
+        total = (total + back(i % points.len())).max(0.0);
+        most = most.max(total);
+    }
+    most > 0.02
 }
 
 /// Look for mistakes; returns a section that is no tip.
@@ -933,6 +973,7 @@ impl Sides {
             beside: 1.0 / beside,
             is_last,
             is_given: most == SHARP[0],
+            is_hollow: false,
         };
         sharp.map(bend).collect()
     }
