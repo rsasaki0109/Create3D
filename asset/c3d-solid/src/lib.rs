@@ -17,8 +17,10 @@ mod expr;
 mod field;
 mod flat;
 mod gear;
+mod letters;
 mod local;
 mod loft;
+mod mend;
 mod mesher;
 mod outline;
 mod paint;
@@ -29,9 +31,13 @@ mod refine;
 mod seam;
 mod shading;
 mod shape;
+mod stamp;
 mod thread;
+mod triangulate;
 mod tube;
 mod wide;
+
+use std::collections::HashSet;
 
 use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;
@@ -206,15 +212,37 @@ fn build_part(part: &Part, key: &str, known: Option<&PartReport>) -> Result<Buil
 }
 
 fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport), SolidError> {
+    // Texts that have to go the usual way.
+    let mut left = HashSet::new();
+    loop {
+        let plan = stamp::plan(part, shape, &mut left);
+        let built = match &plan {
+            Some(plan) => mesh_solid(part, &plan.base, &plan.areas, Some((plan, shape)))?,
+            None => mesh_solid(part, shape, &part.areas().collect::<Vec<_>>(), None)?,
+        };
+        match built {
+            Ok(built) => return Ok(built),
+            Err(number) => left.insert(number),
+        };
+    }
+}
+
+/// What `stamps` puts on gives the shape next to it. The inner error is the number of a text
+/// that does not fit.
+fn mesh_solid(
+    part: &Part,
+    shape: &Shape,
+    areas: &[paint::Area],
+    stamps: Option<(&stamp::Plan, &Shape)>,
+) -> Result<Result<(MeshAssetData, PartReport), usize>, SolidError> {
     let solid = mesher::polygonize(shape, part.resolution)
         .map_err(|message| SolidError::new(&part.path, message))?;
     let cell_size = solid.cell_size;
     let mut warnings = Vec::new();
     let mut fine = solid.mesh;
-    let areas: Vec<_> = part.areas().collect();
     let (mut looks, mut colors) = (Vec::new(), Vec::new());
     if !areas.is_empty() {
-        let (found, seen, unseen) = paint::apply(&mut fine, shape, &areas, cell_size);
+        let (found, seen, unseen) = paint::apply(&mut fine, shape, areas, cell_size);
         (looks, colors) = (found, seen);
         warnings.extend(unseen.into_iter().map(|path| {
             format!("the color of `{path}` is not seen: it is on no surface of the part")
@@ -254,6 +282,18 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         ));
     }
     separate(&mut indexed, cell_size);
+    let count = indexed.triangles.len();
+    mend::mend(&mut indexed, count, cell_size);
+    let mut normals = Vec::new();
+    if let Some((stamps, whole)) = stamps {
+        let stamped = match stamps.apply(&mut indexed, &mut looks, whole, cell_size) {
+            Ok(stamped) => stamped,
+            Err(number) => return Ok(Err(number)),
+        };
+        normals = stamped.normals;
+        colors.extend(stamped.colors);
+        mend::mend(&mut indexed, stamped.first, cell_size);
+    }
     let report = analyze::analyze_indexed(&indexed);
 
     warnings.extend(shape.folds(&|p, size| whole.distance(p).abs() < size));
@@ -284,7 +324,13 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         .into_iter()
         .filter(|p| shape.distance(*p).abs() < cell_size * 1e-3)
         .collect();
-    let mut mesh = shading::render_mesh(&indexed, shape, cell_size, part.surface.texture.as_ref());
+    let mut mesh = shading::render_mesh(
+        &indexed,
+        shape,
+        cell_size,
+        part.surface.texture.as_ref(),
+        &normals,
+    );
     mesh.areas = shading::areas(&indexed, &looks, &part.surface);
     if let Some((at, off)) = missing(&solid.lost, &mesh, cell_size) {
         warnings.push(format!(
@@ -323,7 +369,7 @@ fn build_solid(part: &Part, shape: &Shape) -> Result<(MeshAssetData, PartReport)
         colors,
         warnings,
     };
-    Ok((mesh, report))
+    Ok(Ok((mesh, report)))
 }
 
 fn place(at: Vec3) -> String {

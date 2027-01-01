@@ -12,6 +12,7 @@ mkdir -p "$out/recipes"
 (cd apps/create3d-web && node_modules/.bin/esbuild @anthropic-ai/sdk --bundle --minify \
   --format=esm --platform=browser --log-level=warning) > "$out/anthropic.js"
 cp apps/create3d-web/node_modules/@anthropic-ai/sdk/LICENSE "$out/anthropic.LICENSE.txt"
+cp asset/c3d-solid/fonts/OFL.txt "$out/Inter.LICENSE.txt"
 cp apps/create3d-mcp/src/recipe-reference.md "$out/"
 cp apps/create3d-web/site/* "$out/"
 cp samples/recipes/*.json "$out/recipes/"

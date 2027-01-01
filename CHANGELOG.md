@@ -18,6 +18,7 @@ AI agents can model without Blender.
 - **Tubes** — the `tube` shape follows a smooth curve through a few points, with a radius that may change along it, for handles, spouts, and pipes
 - **Curved outlines** — points of `revolve` and `extrude` outlines can be rounded corners or lie on a smooth curve, so that a pot takes 7 points instead of 100. Outlines that cross themselves are refused, with the place
 - **Lofts** — the `loft` shape makes a smooth surface through cross-sections given as outlines, for bodies such as mice, bottles, handles, and ducts. Ends are flat, round, or pointed
+- **Text** — the `text` shape writes raised, engraved, cut out, or painted lines in regular or bold letters that come along, Latin, Greek, and Cyrillic. On flat faces it follows the exact outlines at any resolution, so that small letters no longer need a part of their own
 - **Blends stay local** — `smooth` changes only the surroundings of where shapes cross. It used to thin floors and raise faces that merely had another surface close behind them. It fills corners only: faces that shapes share stay flat, also with rounded rims, while an L of two plates used to come out a third too thick
 - **Fewer refusals** — booleans take a single child, `geared` takes joint names without `ratio`, tips on the axis of `revolve` can be rounded, expressions know `asin`, `acos`, `atan`, and `atan2`, and errors in a shape name the part
 - **Thin things come out whole** — the points of needles, hands, and blades reach their exact end instead of stopping up to a few grid cells short or breaking into pieces, and sheets and wires thinner than a grid cell have no holes. What is still too thin is reported, with the place
@@ -27,6 +28,7 @@ AI agents can model without Blender.
 - **Less to read for agents** — `measure` tells even series on a line, such as the ridges of a thread, once, and leaves out digits of lengths that are smaller than the fifth digit of the size of the model. A build that looks like the last one comes without its image. The reference has its parts on lofts and on robots as topics of their own
 - **Clearer measurements** — `facing` tells the ends of a nut, which look at the screw outside, apart from the fit inside, and `paths` count whole turns
 - **Fix** — the tip of a hand or blade could come off as a piece of its own at some resolutions
+- **Fix** — small details could make a build fail with "face has zero area"
 - **Fix** — flat cuts could stand out by up to a tenth of a grid cell along an edge when a grid line ran right next to it
 - **Exact contact** — `check_motion` tells at which angle or distance a joint first makes parts touch each way, which parts, and where
 - **Smooth small roundings** — roundings about as small as a grid cell no longer have wavy edges, and no longer leave streaks on the faces next to them. Meshes follow curves more closely where they bend a lot

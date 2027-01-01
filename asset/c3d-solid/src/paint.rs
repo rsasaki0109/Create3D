@@ -161,6 +161,12 @@ pub(crate) fn apply(
     (looks, seen, unseen)
 }
 
+/// Measure what paints cover, label 1 being the first.
+pub(crate) fn measure(mesh: &Indexed, paints: &[&Paint], cell: f64) -> Vec<ColorReport> {
+    let (seen, _) = reports(mesh, paints, &vec![true; paints.len()]);
+    together(seen, cell)
+}
+
 /// Measure what each paint covers, if it is one of the `marks`, and find those that cover
 /// nothing.
 fn reports(mesh: &Indexed, paints: &[&Paint], marks: &[bool]) -> (Vec<Seen>, Vec<String>) {

@@ -35,21 +35,46 @@ const SLIVER_COS: f64 = 0.5;
 
 /// Split vertices along creases and take normals from the exact surface.
 ///
-/// Averaging face normals would leave visible streaks along curved surfaces.
+/// Averaging face normals would leave visible streaks along curved surfaces. The last
+/// triangles have `given` normals.
 pub fn render_mesh(
     mesh: &Indexed,
     shape: &Shape,
     cell: f64,
     texture: Option<&Texture>,
+    given: &[[Vec3; 3]],
 ) -> MeshAssetData {
     let whole = Local::whole(shape);
-    let normals = steady_normals(mesh, &whole, cell);
-    let corners = face_corners(mesh);
+    let measured = mesh.triangles.len() - given.len();
+    let found = Indexed {
+        positions: mesh.positions.clone(),
+        triangles: mesh.triangles[..measured].to_vec(),
+        labels: Vec::new(),
+    };
+    let mut normals = steady_normals(&found, &whole, cell);
+    let corners = face_corners(&found);
     let vertices: Vec<usize> = (0..corners.len()).collect();
-    let planes = planes(mesh, &normals, &corners, &whole, cell);
+    let planes = planes(&found, &normals, &corners, &whole, cell);
     let split = parallel_map(&vertices, |v| {
-        split_vertex(mesh, &normals, &planes, &corners[*v], *v, &whole, cell)
+        split_vertex(&found, &normals, &planes, &corners[*v], *v, &whole, cell)
     });
+
+    let mut split = split;
+    normals.extend(
+        given
+            .iter()
+            .map(|[a, b, c]| (*a + *b + *c).unit_or(Vec3::Y)),
+    );
+    for (face, known) in (measured..).zip(given) {
+        for (slot, normal) in known.iter().enumerate() {
+            let copies: &mut Vec<(Vec3, Vec<Corner>)> =
+                &mut split[mesh.triangles[face][slot] as usize];
+            match copies.iter_mut().find(|(other, _)| other == normal) {
+                Some((_, users)) => users.push((face, slot)),
+                None => copies.push((*normal, vec![(face, slot)])),
+            }
+        }
+    }
 
     // Triangles of the same look go together, those of the part first.
     let mut order: Vec<usize> = (0..mesh.triangles.len()).collect();

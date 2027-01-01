@@ -3,10 +3,13 @@
 use std::fs;
 
 fn main() -> std::io::Result<()> {
-    println!("cargo:rerun-if-changed=src");
-    let mut files: Vec<_> = fs::read_dir("src")?
-        .map(|entry| Ok(entry?.path()))
-        .collect::<std::io::Result<_>>()?;
+    let mut files = Vec::new();
+    for folder in ["src", "fonts"] {
+        println!("cargo:rerun-if-changed={folder}");
+        for entry in fs::read_dir(folder)? {
+            files.push(entry?.path());
+        }
+    }
     files.sort();
     // FNV-1a. Nobody has a reason to make these collide.
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
