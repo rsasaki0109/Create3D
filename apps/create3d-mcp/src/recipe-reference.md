@@ -292,11 +292,13 @@ Bolts, nuts, screw caps, lead screws, springs, augers.
   one: room is added, `gap` wide, by default 0.04 pitches; for 3D printing about 0.0002.
 - Ends are cut off at 45 degrees, and those of holes widened. So make a hole exactly as long as the
   material is thick. `chamfer` says where: `both` (default), `top`, `bottom`, `none`. An end in solid
-  material, such as the bottom of a blind hole, needs none.
+  material, such as the bottom of a blind hole, needs none. Where an open end has none, let the hole
+  stick out of the material, or a thin skin can stay.
 - Ridges of a rod are turned to fit its hole in another part on the same axis, wherever both are. Threads
   that cannot fit are an error.
-- `"form": "trapezoid"` is for lead screws and vises. `depth` makes lower ridges, as on bottles and
-  jars: 0.0012 at a `pitch` of 0.004. `starts` is the number of ridges side by side, and the way per
+- `"form": "trapezoid"` is for lead screws and vises. `depth` is the height of the
+  ridges, half of outer minus core diameter: give it if the core diameter matters. By default it is
+  0.55 pitches, and 0.613 for metric threads. Bottles and jars have lower ones: 0.0012 at a `pitch` of 0.004. `starts` is the number of ridges side by side, and the way per
   turn is `pitch * starts`. `"left": true` for left-hand threads.
 - Parts with threads get the `resolution` they need by themselves. On parts over 0.1 m with small
   threads that takes some seconds. `measure` tells with `facing` how loose a fit is at most.
