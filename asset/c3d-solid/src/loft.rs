@@ -232,8 +232,8 @@ impl Lines {
         let ends = [(0, t), (self.steps.len() - 1, 1.0 - t)];
         for (rounder, (end, t)) in self.rounder.iter().zip(ends) {
             if let Some(change) = rounder.as_ref().filter(|_| span == end) {
-                // Nothing is left of it, its slope, and its bend at the section.
-                place += change[k] * (t * (1.0 - t * t).powi(3));
+                // Nothing is left of it and its slope at the section.
+                place += change[k] * (t * (1.0 - t * t).powi(2));
             }
         }
         place

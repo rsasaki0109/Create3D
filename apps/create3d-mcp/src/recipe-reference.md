@@ -60,7 +60,8 @@ own origin), and `at: [x,y,z]`, applied in this order.
   passes through every point; few sections make it smoothest. Two sections make straight sides, and
   between two equal ones it stays straight. Ends are flat; a first or last section with the single point
   `[x, y, "curve"]` closes it round like an ellipsoid, without any sections close to the end; `[x, y]`
-  closes it to a tip. `measure` tells the `smoothness`. For a flat side along Z, such as the bottom of a
+  closes it to a tip. Roundest with the point in the middle of the outline next to it. `measure`
+  tells the `smoothness`. For a flat side along Z, such as the bottom of a
   mouse, let the sections go below it and `intersect` with a box.
 - **Tubes** are smooth curves through all points, for example 5 for a handle, with bends wider than the
   radius. `"curved": false` makes straight pieces with round corners. Ends are cut flat, or round with
