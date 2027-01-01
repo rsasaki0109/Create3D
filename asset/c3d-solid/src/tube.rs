@@ -50,7 +50,7 @@ impl Tube {
     ) -> Self {
         let curved = curved && points.len() > 2;
         let line = if curved {
-            curve(points, radii)
+            curve(points, radii, false)
         } else {
             points.iter().copied().zip(radii.iter().copied()).collect()
         };
@@ -245,10 +245,19 @@ impl Tube {
     }
 }
 
+/// The center line of a curved tube. If it ends where it starts, it is smooth there, too.
+pub(crate) fn way(points: &[Vec3]) -> Vec<Vec3> {
+    let closed = points.len() > 3 && points[0] == points[points.len() - 1];
+    let line = curve(points, &vec![1.0; points.len()], closed);
+    line.into_iter().map(|(p, _)| p).collect()
+}
+
 /// A smooth curve through all points (centripetal Catmull-Rom, which makes no loops).
-fn curve(points: &[Vec3], radii: &[f64]) -> Vec<(Vec3, f64)> {
+fn curve(points: &[Vec3], radii: &[f64], closed: bool) -> Vec<(Vec3, f64)> {
     let count = points.len();
     let at = |i: isize| match i {
+        -1 if closed => points[count - 2],
+        i if closed && i as usize == count => points[1],
         // Go on beyond the ends as if mirrored there.
         -1 => points[0] * 2.0 - points[1],
         i if i as usize == count => points[count - 1] * 2.0 - points[count - 2],

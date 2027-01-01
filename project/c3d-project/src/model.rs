@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use c3d_animation::{Clip, Hold, Track};
+use c3d_animation::{Channel, Clip, Hold, Track};
 use c3d_asset_db::{AssetKind, ContentHash};
 use c3d_asset_material::{MaterialAsset, MaterialAssetData, MaterialGraphData};
 use c3d_asset_mesh::MeshAsset;
@@ -332,7 +332,16 @@ impl Project {
                         to: hold.to,
                     })
                     .collect(),
-                paths: Vec::new(),
+                paths: clip
+                    .paths
+                    .into_iter()
+                    .map(|path| Channel {
+                        entity: ids_by_name[&path.entity],
+                        times: path.times,
+                        values: path.values,
+                        step: path.step,
+                    })
+                    .collect(),
             })
             .collect();
         let clip_names = clips.iter().map(|clip| clip.name.clone()).collect();

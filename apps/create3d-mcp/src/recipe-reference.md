@@ -23,7 +23,7 @@ Meters and degrees. +Y is up, +Z faces the viewer in the `front` view.
   `{ "op": "shape", "name": "body" }` with `at`, `rotate`, `scale`, `color`.
 - `"repeat": 4` builds a part four times, `leg_0` to `leg_3`, with `i` = 0..3 in expressions.
 - Any number may be an expression starting with `=`: parameters, `+ - * / ( )`, `pi`, `sin cos tan
-  asin acos atan atan2(y, x)` (degrees), `sqrt abs floor ceil round min max`.
+  asin acos atan atan2(y, x)` (degrees), `sqrt abs floor ceil round min max clamp(x, low, high)`.
 
 ## Shapes
 
@@ -43,8 +43,9 @@ own origin), and `at: [x,y,z]`, applied in this order.
 | `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
 | `text` | `text`, `size` (height of capitals), `height` along Z, centered; `bold`, `align`, `spacing`: see below |
 | `loft` | a smooth surface through cross-sections, for bodies such as mice, bottles, hulls: see topic `lofts` |
+| `inflate` | `points: [[x,y],...]` closed outline, `thickness`: swells from it, for animals, heads, cushions, leaves: see below |
 | `gear`, `rack` | see topic `gears`; do not draw teeth yourself |
-| `thread`, `coil` | screw threads, springs, augers, see topic `threads` |
+| `thread`, `coil` | screw threads, springs, augers, turning gutters and ramps, see topic `threads` |
 | `mesh` | an imported file, see topic `meshes` |
 | `union`, `intersect` | `children`, `smooth` |
 | `difference` | `children`: first minus all others, `smooth` |
@@ -63,6 +64,10 @@ own origin), and `at: [x,y,z]`, applied in this order.
 - **Tubes** are smooth curves through all points, for example 5 for a handle, with bends wider than the
   radius. `"curved": false` makes straight pieces with round corners. Ends are cut flat, or round with
   `"ends": "round"`. `wall` makes a pipe, open at both ends.
+- **Inflate** makes a rounded body from its side view: smooth for any outline, also hollow ones, round at
+  the outline, symmetric about z = 0. `thickness` is the largest one, or a list `[[x, y, thickness],
+  ...]` of the full thickness along Z at places inside, a few of which are enough; between them it
+  changes smoothly. Where it joins something or is cut flat, let the outline go on beyond that.
 - **Round holes** by `cylinder`, `cone`, or both on one axis in a `union`, as for countersunk screws,
   are exact in flat faces, however small.
 - **Text** stands on y = 0, reads from +Z, and is centered on x = 0, or has its `"left"` or `"right"`
@@ -105,6 +110,8 @@ color. Whatever surface of the part lies in or on such a shape takes its color.
 - Every part is one closed (watertight) surface, close to its exact shape, unless `shells` counts
   several, such as floating pieces or sealed cavities, `watertight` is `false`, or `max_deviation`
   tells how far the mesh is off.
+- Parts of the same size are told together, with the `centers` of their boxes. `unchanged` lists parts that are as
+  in the last build.
 - `colors`: what each `paint` and colored cut covers on the finished surface, so do not probe it again.
   Areas of the same size are together, with the size of `each`, or length and width as `flat` if they do
   not lie along the axes. `pattern` has the center of the `first`, or the middles of its short sides if
@@ -132,7 +139,8 @@ Bodies such as mice, bottles, handles, hulls, and ducts.
   sides, and between two equal ones it stays straight.
 - Ends are flat. `{ "z": z, "round": true }` as the first or last section closes it round like an
   ellipsoid up to there, with the tip where it is smoothest; put no sections close to it. A single point
-  `[x, y, "curve"]` does the same with a tip you choose, `[x, y]` makes it pointed.
+  `[x, y, "curve"]` does the same with a tip you choose, `[x, y]` makes it pointed. A round end next to an
+  outline with a hollow, as of a horse's head, has a crease: `inflate` such outlines instead.
 - For a flat side along Z, such as the bottom of a mouse, let the sections go about as far below the
   widest place as above it, and `intersect` with a box: outlines that are low there have sharp sides.
 - `measure` tells the `smoothness`, also of a shape from `shapes` before it is cut.
@@ -169,6 +177,16 @@ For anything that moves; the other topics on moving parts build on it.
   and release that follows sin² is `[[0, 0], [0.5, 2], [1, 0]]`), `step` (jumps). To loop, end in the starting pose or on whole turns.
 - `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
   as `center + swing * sin(...)`, with whole `cycles` per clip.
+- **Formulas** of the time `t`, in seconds, instead of keys: `"formula": "=90 * sin(180 * t)"` is the value of a
+  joint. A part without a `joint` is led with its `point` to a place, in model coordinates, and takes
+  along what it carries:
+  `{ "part": "ball", "move": { "point": [0, 0.01, 0], "to": ["=0.1 * cos(90 * t)", 0.01, "=0.1 * sin(90 * t)"] } }`,
+  also with `rotate: [x, y, z]` about that point, or
+  `{ "part": "car", "move": { "point": [0, 0, 0], "along": [[0, 0, 0], [0.2, 0, 0.1], ...], "ahead": [1, 0, 0] } }` on a
+  smooth curve through points, closed if it ends where it starts, at constant speed or with the way gone in meters as
+  `distance: "=..."`. `ahead` is the direction of the part that points along the curve; it stays upright.
+- `parameters` next to `tracks` may depend on `t` and each other: `"parameters": { "s": "=0.2 * t", "a": "=clamp(s
+  / 0.05 * 180 / pi, 0, 180)" }` for a way made of pieces.
 - Do not compute keys that follow from others: `reach` moves a point and works out the joints,
   `pin` makes linkages follow, `geared` gears and belts, a `screw` joint advances as it turns;
   see the topics.

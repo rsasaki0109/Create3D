@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::blend::{smooth_min, Blend};
 use crate::coil::{Coil, RawCoil};
 use crate::gear::{Gear, Placed, Teeth};
+use crate::inflate::{Inflate, Thickness};
 use crate::letters::{Align, Letters};
 use crate::loft::{Loft, Section};
 use crate::outline::{trace, OutlinePoint};
@@ -122,6 +123,7 @@ pub(crate) enum Op {
         half: f64,
     },
     Loft(Loft),
+    Inflate(Inflate),
     Gear(Gear),
     Thread(Thread),
     Coil(Coil),
@@ -421,6 +423,10 @@ enum RawOp {
         #[serde(default)]
         spacing: f64,
     },
+    Inflate {
+        points: Vec<OutlinePoint>,
+        thickness: Thickness,
+    },
     Loft {
         sections: Vec<Section>,
     },
@@ -611,7 +617,7 @@ impl Shape {
             Op::Thread(thread) => thread.smallest_feature(),
             Op::Coil(coil) => coil.smallest_feature(),
             // Lost mesh detail is measured after the build instead.
-            Op::Revolve { .. } | Op::Loft(_) | Op::Mesh { .. } => f64::INFINITY,
+            Op::Revolve { .. } | Op::Loft(_) | Op::Inflate(_) | Op::Mesh { .. } => f64::INFINITY,
             Op::Union { children, .. }
             | Op::Difference { children, .. }
             | Op::Intersect { children, .. } => children
@@ -1049,6 +1055,7 @@ impl Shape {
             },
             Op::Tube(tube) => Op::Tube(tube.map(flip)),
             Op::Loft(loft) => Op::Loft(loft.mirrored(flip(Vec3::ONE))),
+            Op::Inflate(body) => Op::Inflate(body.mirrored(flip(Vec3::ONE))),
             Op::Extrude { outline, half } => Op::Extrude {
                 outline: outline.map(|p| {
                     let f = flip(Vec3::new(p.x, p.y, 0.0));
@@ -1141,6 +1148,7 @@ impl Op {
             }
             Op::Tube(tube) => tube.distance(p),
             Op::Loft(loft) => loft.distance(p),
+            Op::Inflate(body) => body.distance(p),
             Op::Extrude { outline, half } => {
                 let q = DVec2::new(
                     outline.distance(DVec2::new(p.x, p.y), false),
@@ -1204,6 +1212,7 @@ impl Op {
             Op::Capsule { .. } => "capsule",
             Op::Tube(_) => "tube",
             Op::Loft(_) => "loft",
+            Op::Inflate(_) => "inflate",
             Op::Gear(_) => "gear",
             Op::Thread(_) => "thread",
             Op::Coil(_) => "coil",
@@ -1237,6 +1246,7 @@ impl Op {
             ),
             Op::Tube(tube) => tube.bounds(),
             Op::Loft(loft) => loft.bounds(),
+            Op::Inflate(body) => body.bounds(),
             Op::Gear(gear) => gear.bounds(),
             Op::Thread(thread) => thread.bounds(),
             Op::Coil(coil) => coil.bounds(),
@@ -1634,6 +1644,10 @@ fn parse(
                 letters: Letters::new(&text, size, bold, align, spacing).map_err(fail)?,
                 half: height * 0.5,
             }
+        }
+        RawOp::Inflate { points, thickness } => {
+            spend(context, points.len(), path)?;
+            Op::Inflate(Inflate::new(&points, &thickness).map_err(fail)?)
         }
         RawOp::Loft { sections } => {
             let points = sections.iter().map(|s| s.points.len()).sum();

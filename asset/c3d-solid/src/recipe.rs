@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use c3d_animation::{
-    check_holds, solve, Clip, Gearing, Goal, Held, Hold, Link, LinkJoint, Motion, Pin, Reach, Track,
+    check_holds, formula_keys, placed, solve, Channel, Clip, Gearing, Goal, Held, Hold, Link,
+    LinkJoint, Motion, Pin, Reach, Track,
 };
 use c3d_core::math::DMat4;
 use c3d_texture::Pattern;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::along::{Clock, Led};
 use crate::gear::Contact;
 use crate::paint::Area;
 use crate::shape::Named;
@@ -528,6 +530,16 @@ impl Recipe {
             let mut goals: Vec<Goal> = Vec::new();
             let mut holds: Vec<Hold<usize>> = Vec::new();
             let mut reaching: BTreeSet<usize> = BTreeSet::new();
+            let mut paths: Vec<Channel<usize>> = Vec::new();
+            let clock = Clock {
+                known: &parameters,
+                raw: &raw.parameters,
+                duration,
+                path: format!("{path}.parameters"),
+            };
+            if !raw.parameters.is_empty() {
+                clock.check()?;
+            }
             for (index, mut value) in raw.tracks.into_iter().enumerate() {
                 let path = format!("{path}.tracks[{index}]");
                 let fail = |message: String| SolidError::new(&path, message);
@@ -549,7 +561,9 @@ impl Recipe {
                 if targets.is_empty() {
                     return Err(fail(format!("there is no part `{name}`")));
                 }
-                let moves = value.get("held").is_none() && value.get("reach").is_none();
+                let moves = ["held", "reach", "move"]
+                    .iter()
+                    .all(|k| value.get(k).is_none());
                 if moves {
                     for (index, part) in &mut targets {
                         *index = part
@@ -558,7 +572,9 @@ impl Recipe {
                         *part = &parts[*index];
                     }
                 } else if wanted.is_some() {
-                    return Err(fail("`joint` only goes with `keys` or `wave`".into()));
+                    return Err(fail(
+                        "`joint` only goes with `keys`, `wave`, or `formula`".into(),
+                    ));
                 }
                 let held = value.as_object_mut().and_then(|track| track.remove("held"));
                 if let Some(held) = held {
@@ -588,6 +604,48 @@ impl Recipe {
                                 from: held.from,
                                 to: held.to.unwrap_or(duration),
                             });
+                        }
+                    }
+                    continue;
+                }
+                let led = value.as_object_mut().and_then(|track| track.remove("move"));
+                if let Some(led) = led {
+                    if value.as_object().is_some_and(|rest| !rest.is_empty()) {
+                        return Err(fail(
+                            "a track with `move` takes only `part`; put the rest inside `move`"
+                                .into(),
+                        ));
+                    }
+                    clock.check()?;
+                    for (index, part) in targets {
+                        let fail =
+                            |message: String| fail(format!("part `{}`: {message}", part.name));
+                        if part.joint.is_some() {
+                            return Err(fail(
+                                "`move` is for parts without a `joint`; remove the joint, or use \
+                                 `formula` to give its value"
+                                    .into(),
+                            ));
+                        }
+                        if paths.iter().any(|path| path.entity == index) {
+                            return Err(fail("already has a `move`".into()));
+                        }
+                        let copy = part.copy.as_ref().map(|c| c.1);
+                        let path = format!("{path}.move");
+                        let led = Led::new(led.clone(), &clock, copy, &path)?;
+                        let point = led.point - pivot(parts, part);
+                        let origin = pivot(parts, part);
+                        let mut wrong = None;
+                        let mut place = |time: f64| {
+                            let (at, turn) = led.at(time, &clock, copy, &path).map_err(|err| {
+                                wrong = Some(err);
+                                String::new()
+                            })?;
+                            Ok((at - origin, turn))
+                        };
+                        match placed(index, duration, point, &mut place) {
+                            Ok(channels) => paths.extend(channels),
+                            Err(message) => return Err(wrong.unwrap_or_else(|| fail(message))),
                         }
                     }
                     continue;
@@ -629,9 +687,30 @@ impl Recipe {
                     }
                     let mut value = value.clone();
                     let copy = part.copy.as_ref().map(|c| c.1);
-                    substitute_copy(&mut value, &parameters, copy, &path)?;
-                    let motion: Motion =
-                        serde_json::from_value(value).map_err(|err| fail(err.to_string()))?;
+                    let formula = value.as_object_mut().and_then(|t| t.remove("formula"));
+                    let motion: Motion = if let Some(formula) = formula {
+                        if value.as_object().is_some_and(|rest| !rest.is_empty()) {
+                            return Err(fail(
+                                "`formula` goes without `keys`, `wave`, `ease`".into(),
+                            ));
+                        }
+                        clock.check()?;
+                        let path = format!("{path}.formula");
+                        let mut wrong = None;
+                        let keys = formula_keys(duration, &mut |time| {
+                            let value = clock.value(&formula, time, copy, &path);
+                            value.map_err(|err| {
+                                wrong = Some(err);
+                                String::new()
+                            })
+                        });
+                        let keys =
+                            keys.map_err(|message| wrong.unwrap_or_else(|| fail(message)))?;
+                        Motion::dense(keys)
+                    } else {
+                        substitute_copy(&mut value, &parameters, copy, &path)?;
+                        serde_json::from_value(value).map_err(|err| fail(err.to_string()))?
+                    };
                     let (interpolation, keys) = motion
                         .keys(duration, joint.kind.unit(), joint.limits)
                         .map_err(|message| fail(format!("part `{}`: {message}", part.name)))?;
@@ -652,6 +731,31 @@ impl Recipe {
                 |part| links[*part].parent,
             )
             .map_err(|message| fail(".tracks", message))?;
+            if let Some(hold) = (holds.iter()).find(|h| paths.iter().any(|p| p.entity == h.target))
+            {
+                let name = &parts[hold.target].name;
+                return Err(fail(
+                    ".tracks",
+                    format!("`{name}` cannot have both `held` and `move`"),
+                ));
+            }
+            // What is led along carries its parts with it, whose joints do not notice that.
+            let leader = |part: usize| {
+                let mut next = Some(part);
+                while let Some(part) = next.filter(|n| !paths.iter().any(|p| p.entity == *n)) {
+                    next = links[part].parent;
+                }
+                next
+            };
+            if let Some(pin) =
+                (pins.iter()).find(|pin| leader(pin.links[0]) != leader(pin.links[1]))
+            {
+                let [a, b] = pin.links.map(|part| &parts[part].name);
+                return Err(fail(
+                    ".tracks",
+                    format!("`move` would tear apart `{a}` and `{b}`, which a `pin` ties"),
+                ));
+            }
             let held = |part: usize| {
                 let mut next = Some(part);
                 while let Some(part) = next {
@@ -688,7 +792,7 @@ impl Recipe {
             let solved = solve(&links, &tracks, &goals, &pins, &gearings, duration)
                 .map_err(|message| fail(".tracks", message))?;
             tracks.extend(solved);
-            if tracks.is_empty() && holds.is_empty() {
+            if tracks.is_empty() && holds.is_empty() && paths.is_empty() {
                 return Err(fail(".tracks", "must not be empty".into()));
             }
             let tracks = tracks
@@ -712,7 +816,15 @@ impl Recipe {
                         to: hold.to,
                     })
                     .collect(),
-                paths: Vec::new(),
+                paths: paths
+                    .into_iter()
+                    .map(|path| Channel {
+                        entity: parts[path.entity].name.clone(),
+                        times: path.times,
+                        values: path.values,
+                        step: path.step,
+                    })
+                    .collect(),
             });
         }
         Ok(clips)
@@ -951,6 +1063,9 @@ fn reach_goal(parts: &[Part], index: usize, reach: Value, duration: f64) -> Resu
 struct RawClip {
     name: String,
     duration: Value,
+    /// Helpers for what is a function of time.
+    #[serde(default)]
+    parameters: Map<String, Value>,
     tracks: Vec<Value>,
 }
 

@@ -8,6 +8,7 @@
 
 #![warn(missing_docs)]
 
+mod along;
 mod analyze;
 mod bends;
 mod blend;
@@ -17,6 +18,7 @@ mod expr;
 mod field;
 mod flat;
 mod gear;
+mod inflate;
 mod letters;
 mod local;
 mod loft;

@@ -1061,6 +1061,7 @@ dependencies = [
  "c3d-animation",
  "c3d-asset-mesh",
  "c3d-core",
+ "c3d-scene-schema",
  "c3d-texture",
  "serde",
  "serde_json",
