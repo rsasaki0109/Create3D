@@ -462,6 +462,8 @@ fn measures_a_cup() {
             "measure",
             json!({ "project": project, "gaps": [["cup", "ball"], ["cup", "saucer"]],
                 "thickness": [{ "part": "cup", "within": [0, -0.05, 0, 0.02] }],
+                "smoothness": [{ "part": "ball", "apart": 0.001,
+                    "box": [[0.09, 0, -0.01], [0.11, 0.01, 0.01]] }],
                 "lines": [{ "from": [-0.1, 0, 0], "to": [0, 0, 0] }],
                 "boxes": [{}, { "parts": ["ball"] }],
                 "capacity": [{ "parts": ["cup"] }] }),
@@ -477,6 +479,7 @@ fn measures_a_cup() {
         );
     };
     near(&found["thickness"][0]["thinnest"], 0.005, 0.02);
+    near(&found["smoothness"][0]["turn"], 5.73, 0.1);
     near(&found["lines"][0]["solid"][0]["length"], 0.004, 0.05);
     near(&found["capacity"][0]["volume"], 0.0003868, 0.02);
     near(&found["boxes"][0]["size"][0], 0.15, 0.01);
