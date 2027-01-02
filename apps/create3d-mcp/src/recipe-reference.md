@@ -31,10 +31,8 @@ Centered on the origin. All also take `scale: s`, `rotate: [x,y,z]` (about X, th
 own origin), and `at: [x,y,z]`, applied in this order.
 
 `"on": { "shape": "body", "from": [x,y,z], "to": [x,y,z] }` puts any shape onto the surface of another
-one, where the line first meets it, for eyes, pits, knobs, and rivets on slanted or round bodies. Its
-origin is then that place and +Y points away from the surface, and `at` and `rotate` count from there.
-An eye that stands out 0.9 mm: `{ "op": "sphere", "radius": 0.0015, "at": [0, -0.0006, 0], "on":
-{ "shape": "head", "from": [0.008, 0.047, 0.02], "to": [0.008, 0.047, 0] } }`. With `"up": "line"` in `on`,
+one, where the line first meets it, for knobs, rivets, and labels on slanted or round bodies. Its
+origin is then that place and +Y points away from the surface, and `at` and `rotate` count from there. With `"up": "line"` in `on`,
 +Y points back along the line instead, which overhangs on slanted surfaces. On walls, -Z points up: text and
 `extrude` stand upright there with `"rotate": [-90, 0, 0]`. Wrap it in `mirror` for both sides.
 
@@ -52,6 +50,8 @@ An eye that stands out 0.9 mm: `{ "op": "sphere", "radius": 0.0015, "at": [0, -0
 | `text` | `text`, `size` (height of capitals), `height` along Z, centered; `bold`, `align`, `spacing`: see below |
 | `loft` | a smooth surface through cross-sections, for bodies such as mice, bottles, hulls: see topic `lofts` |
 | `inflate` | `points: [[x,y],...]` closed outline, `thickness`: swells from it, for animals, heads, cushions, leaves: see below |
+| `strip` | `surface`, `points: [[x,y,z],...]`, `width`, `height`: a band along a line on a surface, for grooves and ridges: see below |
+| `dome` | `surface`, `from`, `to`, `width`, `height` or `depth`: an eye or pit, round as seen along the line: see below |
 | `gear`, `rack` | see topic `gears`; do not draw teeth yourself |
 | `thread`, `coil` | screw threads, springs, augers, turning gutters and ramps, see topic `threads` |
 | `mesh` | an imported file, see topic `meshes` |
@@ -80,6 +80,17 @@ An eye that stands out 0.9 mm: `{ "op": "sphere", "radius": 0.0015, "at": [0, -0
   the outline, symmetric about z = 0. `thickness` is the largest one, or a list `[[x, y, thickness],
   ...]` of the full thickness along Z at places inside, a few of which are enough; between them it
   changes smoothly. Where it joins something or is cut flat, let the outline go on beyond that.
+- **Strips and domes** follow a `surface`, which is another shape, mostly one of `shapes`; do not offset copies
+  of a body for that. Wrap them in `mirror` for both sides. Two cells of `resolution` across are enough.
+  - `{ "op": "strip", "surface": "head", "points": [[0.005, 0.06, 0.01], [-0.002, 0.05, 0.012], [0, 0.04, 0.01]],
+    "width": 0.0015, "height": 0.001 }` runs smoothly through the points, which only have to be near the
+    surface, and reaches `height` out of it and as deep into it: subtract it for a groove as deep all
+    along, as of a mane, mouth, or panel seam, or add it for a ridge. `ends` are `"round"` or `"flat"`;
+    `round` rounds the long edges. Points at the outline of a side view lead it around the edge.
+  - `{ "op": "dome", "surface": "head", "from": [0.008, 0.047, 0.05], "to": [0.008, 0.047, 0], "width": 0.003,
+    "height": 0.0009 }` is an eye, where the line first meets the surface: a circle of `width` as seen
+    along the line, also on a slant, that stands out `height` in the middle. Add it. With `depth`
+    instead of `height` it is a pit to subtract.
 - **Round holes** by `cylinder`, `cone`, or both on one axis in a `union`, as for countersunk screws,
   are exact in flat faces, however small.
 - **Text** stands on y = 0, reads from +Z, and is centered on x = 0, or has its `"left"` or `"right"`

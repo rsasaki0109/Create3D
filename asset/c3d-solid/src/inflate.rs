@@ -6,7 +6,7 @@
 //! elliptic cylinder. `m` is a smooth function that makes the thickness right.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use c3d_asset_mesh::MeshAssetData;
 use c3d_core::math::{DVec2, Length};
@@ -28,7 +28,7 @@ const SNAP: f64 = 0.3;
 const REACH: f64 = 0.4;
 const MOST_PLACES: usize = 200;
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(
     untagged,
     expecting = "expected the largest thickness, or a list of [x, y, thickness]"
@@ -37,6 +37,16 @@ pub(crate) enum Thickness {
     Most(f64),
     Places(Vec<[f64; 3]>),
 }
+
+/// So many bodies are kept, as a recipe is read again for every step of the work on it.
+const MOST_KEPT: usize = 8;
+
+/// A body, and which of its points moved how far.
+type Bent = (Inflate, Vec<(usize, f64)>);
+type Made = Result<Bent, String>;
+
+/// What was made lately, by the description, the latest last.
+static KEPT: Mutex<Vec<(String, Bent)>> = Mutex::new(Vec::new());
 
 #[derive(Debug, Clone)]
 pub(crate) struct Inflate {
@@ -48,11 +58,24 @@ pub(crate) struct Inflate {
 
 impl Inflate {
     /// Tells as well which points moved how far to keep to `bend`, see `trace_eased`.
-    pub(crate) fn new(
-        points: &[OutlinePoint],
-        thickness: &Thickness,
-        bend: Option<f64>,
-    ) -> Result<(Self, Vec<(usize, f64)>), String> {
+    pub(crate) fn new(points: &[OutlinePoint], thickness: &Thickness, bend: Option<f64>) -> Made {
+        let key = format!("{points:?} {thickness:?} {bend:?}");
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(place) = kept.iter().position(|(other, _)| *other == key) {
+            // The latest is the last one.
+            kept[place..].rotate_left(1);
+            return Ok(kept[kept.len() - 1].1.clone());
+        }
+        drop(kept);
+        let made = Self::make(points, thickness, bend)?;
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.push((key, made.clone()));
+        let old = kept.len().saturating_sub(MOST_KEPT);
+        kept.drain(..old);
+        Ok(made)
+    }
+
+    fn make(points: &[OutlinePoint], thickness: &Thickness, bend: Option<f64>) -> Made {
         let (outline, moved) = trace_eased(points, false, bend)?;
         let heights = Heights::new(&outline, thickness)?;
         let (surface, top) = heights.surface()?;

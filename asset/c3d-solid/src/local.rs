@@ -3,6 +3,11 @@
 //! Most of a part is far from any one place on its surface. Values stay exactly the same,
 //! as only children are left out that cannot have a say there.
 
+use std::collections::HashMap;
+use std::ops::Deref;
+
+use c3d_core::parallel::parallel_map;
+
 use crate::blend::{smooth_min, Blend};
 use crate::shape::{Join, Op, Shape};
 use crate::Vec3;
@@ -83,6 +88,24 @@ impl<'a> Local<'a> {
         self.normal(p, step * 0.01)
     }
 
+    /// Whether there is only one thing left.
+    fn is_single(&self) -> bool {
+        match &self.parts {
+            Parts::All => true,
+            Parts::One(child) => child.is_single(),
+            Parts::Some(children) => children.len() == 1 && children[0].1.is_single(),
+        }
+    }
+
+    /// The shape within `reach` of `p`, as `within`, if there is anything to leave out.
+    pub(crate) fn closer(&self, p: Vec3, reach: f64) -> At<'_, 'a> {
+        if self.is_single() {
+            At::Kept(self)
+        } else {
+            At::New(self.within(p, reach).0)
+        }
+    }
+
     /// Leave out what cannot matter within `radius` of `center`, which must be inside the
     /// ball so far. Also returns `Shape::range` at the center.
     pub(crate) fn within(&self, center: Vec3, radius: f64) -> (Local<'a>, (f64, f64)) {
@@ -110,6 +133,94 @@ impl<'a> Local<'a> {
         };
         let shape = self.shape;
         (Self { shape, parts }, (low * scale, high * scale))
+    }
+}
+
+/// Size of the cubes that `Nearby` keeps a shape for, in cells.
+const CUBE: f64 = 4.0;
+/// How far beyond a cube what is kept for it holds, in cells.
+const BEYOND: f64 = 1.5;
+/// So many cubes go into a larger one along each side, to look at less for each of them.
+const GROUP: i64 = 4;
+
+/// A shape reduced to what matters around many places on its surface, worked out once.
+pub(crate) struct Nearby<'a> {
+    whole: Local<'a>,
+    cubes: HashMap<[i64; 3], Local<'a>>,
+    size: f64,
+    /// Of the balls around the centers of the cubes in which their shapes hold.
+    radius: f64,
+}
+
+impl<'a> Nearby<'a> {
+    pub(crate) fn new(shape: &'a Shape, places: &[Vec3], cell: f64) -> Self {
+        let whole = Local::whole(shape);
+        let size = cell * CUBE;
+        let radius = (CUBE * 0.5 * 3f64.sqrt() + BEYOND) * cell;
+        let mut keys: Vec<[i64; 3]> = places.iter().map(|p| cube(*p, size)).collect();
+        let group = |key: &[i64; 3]| key.map(|k| k.div_euclid(GROUP));
+        keys.sort_unstable_by_key(|key| (group(key), *key));
+        keys.dedup();
+        let groups: Vec<&[[i64; 3]]> = keys.chunk_by(|a, b| group(a) == group(b)).collect();
+        let cubes = parallel_map(&groups, |keys| {
+            let large = size * GROUP as f64;
+            let reach = radius + (large - size) * 0.5 * 3f64.sqrt();
+            let around = whole
+                .within(middle(group(&keys[0]), large), reach * 1.001)
+                .0;
+            let cube = |key: &[i64; 3]| (*key, around.within(middle(*key, size), radius).0);
+            keys.iter().map(cube).collect::<Vec<_>>()
+        });
+        Self {
+            whole,
+            cubes: cubes.into_iter().flatten().collect(),
+            size,
+            radius: radius * 0.999,
+        }
+    }
+
+    /// The shape for points at most `reach` away from `p`.
+    pub(crate) fn at(&self, p: Vec3, reach: f64) -> At<'_, 'a> {
+        let key = cube(p, self.size);
+        match self.cubes.get(&key) {
+            Some(kept) if middle(key, self.size).distance(p) + reach <= self.radius => {
+                kept.closer(p, reach)
+            }
+            _ => At::New(self.whole.within(p, reach).0),
+        }
+    }
+
+    pub(crate) fn distance(&self, p: Vec3) -> f64 {
+        let key = cube(p, self.size);
+        match self.cubes.get(&key) {
+            Some(kept) if middle(key, self.size).distance(p) <= self.radius => kept.distance(p),
+            _ => self.whole.distance(p),
+        }
+    }
+}
+
+fn cube(p: Vec3, size: f64) -> [i64; 3] {
+    (p / size).floor().to_array().map(|v| v as i64)
+}
+
+fn middle(cube: [i64; 3], size: f64) -> Vec3 {
+    Vec3::from(cube.map(|k| k as f64 + 0.5)) * size
+}
+
+/// What `Nearby` has for a place.
+pub(crate) enum At<'n, 'a> {
+    Kept(&'n Local<'a>),
+    New(Local<'a>),
+}
+
+impl<'a> Deref for At<'_, 'a> {
+    type Target = Local<'a>;
+
+    fn deref(&self) -> &Local<'a> {
+        match self {
+            Self::Kept(shape) => shape,
+            Self::New(shape) => shape,
+        }
     }
 }
 
@@ -165,4 +276,42 @@ fn chosen<'a>(
         Join::Intersect | Join::Difference => (-range.1, -range.0),
     };
     (kept, range)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn what_is_kept_has_the_same_distances() {
+        let shape = json!({ "op": "difference", "smooth": 0.02, "children": [
+            { "op": "union", "smooth": 0.1, "children": [
+                { "op": "inflate", "thickness": 0.5,
+                    "points": [[-1, -0.5, "curve"], [1, -0.4, "curve"], [0, 0.6, "curve"]] },
+                { "op": "box", "size": [0.5, 0.5, 0.5], "at": [0.8, 0, 0], "rotate": [0, 30, 20] }] },
+            { "op": "cylinder", "radius": 0.1, "height": 2 },
+            { "op": "shell", "thickness": 0.05, "child":
+                { "op": "sphere", "radius": 0.3, "at": [0.8, 0.3, 0] } }] });
+        let shape = Shape::parse(shape, "s", &|_| unreachable!()).expect("shape");
+        let cell = 0.03;
+        let share = |i: u32, by: f64| (f64::from(i) * by).fract() * 2.0 - 1.0;
+        let places = (0..4000)
+            .map(|i| Vec3::new(share(i, 0.8192), share(i, 0.671), share(i, 0.5497)) * 1.2)
+            .filter(|p| shape.distance(*p).abs() < cell);
+        let places: Vec<Vec3> = places.collect();
+        assert!(places.len() > 100, "{}", places.len());
+        let nearby = Nearby::new(&shape, &places, cell);
+        for (i, p) in (0..).zip(&places) {
+            let off = Vec3::new(share(i, 0.31), share(i, 0.73), share(i, 0.57)) * cell * 0.5;
+            // Also where nothing was kept.
+            let elsewhere = *p + off * 20.0;
+            assert_eq!(nearby.distance(elsewhere), shape.distance(elsewhere));
+            for reach in [1.0, 3.0] {
+                let at = nearby.at(*p, cell * reach);
+                assert_eq!(at.distance(*p + off), shape.distance(*p + off), "{p}");
+            }
+        }
+    }
 }

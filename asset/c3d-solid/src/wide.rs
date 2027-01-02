@@ -91,13 +91,20 @@ impl Wide {
         index as u32
     }
 
-    /// Visit leaves closer to `p` than `best`, a squared distance that visits may lower.
+    /// Triangles of all leaves, in the order of their numbers.
+    pub(crate) fn leaves(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let leaves = self.leaves.iter();
+        leaves.map(|leaf| leaf.start as usize..leaf.end as usize)
+    }
+
+    /// Visit leaves closer to `p` than `best`, a squared distance that visits may lower. They
+    /// come with their numbers.
     #[inline]
     pub(crate) fn nearest(
         &self,
         p: Vec3,
         mut best: f64,
-        mut visit: impl FnMut(Range<usize>) -> f64,
+        mut visit: impl FnMut(usize, Range<usize>) -> f64,
     ) {
         let p = p.as_vec3().to_array();
         let slack = (p[0].abs().max(p[1].abs()).max(p[2].abs()) + self.size) * ERROR;
@@ -110,7 +117,7 @@ impl Wide {
                 continue;
             }
             if index & LEAF != 0 {
-                best = visit(self.leaf(index));
+                best = visit((index & !LEAF) as usize, self.leaf(index));
                 continue;
             }
             let node = &self.nodes[index as usize];

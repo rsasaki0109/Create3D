@@ -9,7 +9,7 @@ use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 
 use crate::decimate::{quality, THIN};
-use crate::local::Local;
+use crate::local::Nearby;
 use crate::refine::{cut_with, edge, Edge};
 use crate::{Indexed, Vec3};
 
@@ -39,7 +39,7 @@ pub fn cut(
     mesh: &mut Indexed,
     shares: &mut Vec<f64>,
     normals: &mut Vec<[Vec3; 3]>,
-    shape: &Local<'_>,
+    shape: &Nearby<'_>,
     cell: f64,
 ) {
     let mut open: Vec<u32> = (0..mesh.triangles.len() as u32).collect();
@@ -136,13 +136,13 @@ pub fn cut(
 fn place(
     ends: [Vec3; 2],
     normals: [Vec3; 2],
-    shape: &Local<'_>,
+    shape: &Nearby<'_>,
     cell: f64,
 ) -> Option<(Vec3, [Vec3; 2])> {
     let [a, b] = ends;
     let length = a.distance(b);
     let middle = (a + b) * 0.5;
-    let shape = shape.within(middle, length * 0.5 + cell * 0.1).0;
+    let shape = shape.at(middle, length * 0.5 + cell * 0.1);
     let normal = |t: f64| shape.normal(a + (b - a) * t, cell * 1e-3);
     let at = |t: f64| a + (b - a) * t - normal(t) * shape.distance(a + (b - a) * t);
     let inside = |t: f64| (END..=1.0 - END).contains(&t);

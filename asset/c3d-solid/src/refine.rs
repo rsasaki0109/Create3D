@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 
-use crate::local::Local;
-use crate::{Indexed, Shape, Vec3};
+use crate::local::Nearby;
+use crate::{Indexed, Vec3};
 
 /// How often an edge can be cut in two.
 const ROUNDS: usize = 5;
@@ -33,9 +33,8 @@ pub fn edge(a: u32, b: u32) -> Edge {
 
 /// Cut edges until the mesh follows the surface. Returns which share of an original triangle
 /// each one is, going by their number.
-pub fn refine(mesh: &mut Indexed, shape: &Shape, cell: f64) -> Vec<f64> {
+pub fn refine(mesh: &mut Indexed, whole: &Nearby<'_>, cell: f64) -> Vec<f64> {
     let mut shares = vec![1.0; mesh.triangles.len()];
-    let whole = Local::whole(shape);
     // Faces to look at.
     let mut open = bent(mesh);
     for _ in 0..ROUNDS {
@@ -51,7 +50,7 @@ pub fn refine(mesh: &mut Indexed, shape: &Shape, cell: f64) -> Vec<f64> {
             .map(|faces| (faces[0].0, [faces[0].1, faces[1].1]))
             .collect();
         let places = parallel_map(&pairs, |(ends, faces)| {
-            middle(mesh, &whole, cell, *ends, *faces)
+            middle(mesh, whole, cell, *ends, *faces)
         });
         let mut cuts: HashMap<Edge, u32> = HashMap::new();
         for ((ends, _), place) in pairs.into_iter().zip(places) {
@@ -102,7 +101,7 @@ fn bent(mesh: &Indexed) -> Vec<u32> {
 /// Where to cut an edge, if it has to be.
 fn middle(
     mesh: &Indexed,
-    whole: &Local<'_>,
+    whole: &Nearby<'_>,
     cell: f64,
     ends: Edge,
     faces: [u32; 2],
@@ -110,7 +109,7 @@ fn middle(
     let at = |v: u32| mesh.positions[v as usize];
     let (a, b) = (at(ends.0), at(ends.1));
     let from = (a + b) * 0.5;
-    let shape = whole.within(from, cell * (LOST * 2.0 + ASIDE)).0;
+    let shape = whole.at(from, cell * (LOST * 2.0 + ASIDE));
     let off = shape.distance(from).abs();
     // Next to a sharp edge, its sides are a little closer than the edge itself.
     if off > cell * LOST || off < cell * OFF * 0.5 {

@@ -26,6 +26,8 @@ pub struct MeshField {
     nodes: Vec<Node>,
     /// The same groups of triangles, made to be searched quickly.
     wide: Wide,
+    /// Around the triangles of each of its leaves.
+    discs: Vec<Disc>,
     report: MeshReport,
     /// Hash of the source mesh.
     digest: blake3::Hash,
@@ -44,6 +46,54 @@ struct Node {
     count: u32,
     /// Second child; the first one directly follows its parent. Zero for leaves.
     right: u32,
+}
+
+/// A short cylinder around triangles that face about the same way. Seen from some way off,
+/// that is much tighter than a box that is not turned with them.
+#[derive(Debug, Clone)]
+struct Disc {
+    center: Vec3,
+    axis: Vec3,
+    radius: f64,
+    half: f64,
+}
+
+impl Disc {
+    fn around(triangles: &[[Vec3; 3]]) -> Self {
+        let corners = || triangles.iter().flatten();
+        let (low, high) = corners().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), p| {
+            (low.min(*p), high.max(*p))
+        });
+        let center = (low + high) * 0.5;
+        let areas = triangles.iter().map(|[a, b, c]| (*b - *a).cross(*c - *a));
+        let axis = areas.sum::<Vec3>().normalize_or(Vec3::Z);
+        let (mut radius, mut half) = (0.0_f64, 0.0_f64);
+        for p in corners() {
+            let way = *p - center;
+            let up = way.dot(axis);
+            half = half.max(up.abs());
+            radius = radius.max((way - axis * up).length());
+        }
+        // More than what rounding can do.
+        let slack = (low.abs().max(high.abs()).max_element() + radius + half) * 1e-12;
+        Self {
+            center,
+            axis,
+            radius: radius + slack,
+            half: half + slack,
+        }
+    }
+
+    /// Nothing inside is closer than this, as a squared distance.
+    #[inline]
+    fn least(&self, p: Vec3) -> f64 {
+        let way = p - self.center;
+        let up = way.dot(self.axis);
+        let over = (up.abs() - self.half).max(0.0);
+        let beside = (way.length_squared() - up * up).max(0.0).sqrt();
+        let beside = (beside - self.radius).max(0.0);
+        (over * over + beside * beside) * (1.0 - 1e-9)
+    }
 }
 
 fn digest(mesh: &MeshAssetData) -> blake3::Hash {
@@ -101,7 +151,10 @@ impl MeshField {
             let (first, count) = (node.first as usize, node.count as usize);
             (node.min, node.max, halves, first..first + count)
         });
+        let discs = wide.leaves();
+        let discs = discs.map(|leaf| Disc::around(&triangles[leaf])).collect();
         Ok(Self {
+            discs,
             triangles,
             turn,
             bounds,
@@ -433,7 +486,10 @@ impl MeshField {
 
     /// Finds the squared distance to the closest triangle, and its index.
     fn closest(&self, p: Vec3, best: &mut (f64, usize)) {
-        self.wide.nearest(p, best.0, |triangles| {
+        self.wide.nearest(p, best.0, |leaf, triangles| {
+            if self.discs[leaf].least(p) >= best.0 {
+                return best.0;
+            }
             for i in triangles {
                 let distance = triangle_distance_squared(&self.triangles[i], p);
                 if distance < best.0 {

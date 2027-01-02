@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::f64::consts::TAU;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;
@@ -13,7 +14,7 @@ use c3d_core::parallel::parallel_map;
 use c3d_core::EntityId;
 use c3d_render_cpu::Surface;
 use c3d_scene_doc::SceneDoc;
-use c3d_solid::{build_recipe, MeshField, Shape, SolidError};
+use c3d_solid::{MeshField, Part, Shape, SolidError};
 use serde::Serialize;
 use serde_json::json;
 
@@ -290,9 +291,51 @@ pub struct Measure<'a> {
 /// One of the `shapes` of a recipe.
 struct NamedShape {
     exact: Shape,
+    built: Arc<Built>,
+    world: DMat4,
+}
+
+/// The mesh of a shape.
+struct Built {
     mesh: MeshAssetData,
     field: MeshField,
-    world: DMat4,
+}
+
+/// So many shapes are kept, as the same ones are mostly measured again and again while the rest
+/// of a model changes.
+const KEPT: usize = 8;
+
+/// Shapes that were measured, by the key of the part they make, the latest last.
+static MEASURED: Mutex<Vec<(String, Arc<Built>)>> = Mutex::new(Vec::new());
+
+impl Built {
+    /// Mesh a part that is visible, if that was not done lately.
+    fn of(part: &Part) -> ProjectResult<Arc<Self>> {
+        let key = part.key();
+        let kept = || MEASURED.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = {
+            let mut kept = kept();
+            let place = kept.iter().position(|(other, _)| *other == key);
+            place.map(|place| kept.remove(place).1)
+        };
+        let built = match known {
+            Some(built) => built,
+            None => {
+                let wrong = |err: SolidError| ProjectError::Recipe(err.to_string());
+                let built = part
+                    .build()
+                    .ok_or_else(|| fail("there is nothing to measure".into()))?;
+                let mesh = built.map_err(wrong)?.0;
+                let field = MeshField::new(&mesh).map_err(fail)?;
+                Arc::new(Self { mesh, field })
+            }
+        };
+        let mut kept = kept();
+        kept.push((key, built.clone()));
+        let old = kept.len().saturating_sub(KEPT);
+        kept.drain(..old);
+        Ok(built)
+    }
 }
 
 /// Color where a line crosses a surface at a distance from its start.
@@ -746,7 +789,7 @@ impl Measure<'_> {
     ) -> ProjectResult<SmoothnessReport> {
         let shape = self.shape(name)?;
         let exact = Some((&shape.exact, shape.world));
-        smoothness_of(name, &shape.mesh, shape.world, asked, exact)
+        smoothness_of(name, &shape.built.mesh, shape.world, asked, exact)
     }
 
     /// One of the `shapes` of a recipe, built as a part of its own.
@@ -784,18 +827,16 @@ impl Measure<'_> {
         recipe.animations.clear();
         let wrong = |err: SolidError| ProjectError::Recipe(err.to_string());
         let source = self.project.solid_source();
-        let exact = recipe.parts(&source).map_err(wrong)?.pop();
-        let exact = exact.and_then(|part| part.shape);
-        let built = build_recipe(&recipe, &source).map_err(wrong)?.parts.pop();
-        let mesh = built.and_then(|part| part.solid?.mesh);
-        let (Some(exact), Some(mesh)) = (exact, mesh) else {
+        let part = recipe.parts(&source).map_err(wrong)?.pop();
+        let solid = part.and_then(|part| Some((part.shape.clone()?, part)));
+        let Some((exact, part)) = solid else {
             return Err(fail(format!("`{name}` is not solid")));
         };
+        let built = Built::of(&part)?;
         let root = self.project.model_root(&model)?;
         let shape = Rc::new(NamedShape {
             exact,
-            field: MeshField::new(&mesh).map_err(fail)?,
-            mesh,
+            built,
             world: world_matrix(&self.rest, root).as_dmat4(),
         });
         let mut shapes = self.shapes.borrow_mut();
@@ -814,7 +855,14 @@ impl Measure<'_> {
         // The mesh is almost right; the shape itself says where exactly.
         let outside = |at: f64| shape.exact.distance(from + along * at);
         let exactly = |at: f64, way: f64| {
-            let near = shape.field.report().size.into_iter().fold(0.0, f64::max) / 200.0;
+            let near = shape
+                .built
+                .field
+                .report()
+                .size
+                .into_iter()
+                .fold(0.0, f64::max)
+                / 200.0;
             let (mut low, mut high) = (at - near * way, at + near * way);
             if outside(low) <= 0.0 || outside(high) >= 0.0 {
                 return at;
@@ -829,7 +877,7 @@ impl Measure<'_> {
             }
             high
         };
-        let solid = shape.field.solid_along(from, along).into_iter();
+        let solid = shape.built.field.solid_along(from, along).into_iter();
         let solid = solid.filter_map(|[enter, leave]| {
             let enter = exactly(enter, 1.0).max(0.0);
             let leave = exactly(leave, -1.0).min(inner);
@@ -900,7 +948,7 @@ impl Measure<'_> {
             }
             Of::Shape(name) => {
                 shape = self.shape(name)?;
-                (&shape.field, shape.world.inverse())
+                (&shape.built.field, shape.world.inverse())
             }
         };
         let (low, high) = field.bounds();
@@ -932,7 +980,7 @@ impl Measure<'_> {
             let ahead = solid.filter(|ends| ends[1] > 0.0);
             ahead.map(|ends| ends[0].max(0.0)).min_by(f64::total_cmp)
         };
-        let (shape, bodies) = (&named.field, &self.bodies);
+        let (shape, bodies) = (&named.built.field, &self.bodies);
         let height = |aside: DVec3| {
             let from = from + aside;
             let plain = first(shape, back.transform_point3(from), inner * scale)? * scale;

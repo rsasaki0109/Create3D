@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 
 use crate::blend::{smooth_min, Blend};
 use crate::coil::{Coil, RawCoil};
+use crate::follow::{Band, Dome, Strip};
 use crate::gear::{Gear, Placed, Teeth};
 use crate::inflate::{Inflate, Thickness};
 use crate::letters::{Align, Letters};
@@ -139,6 +140,8 @@ pub(crate) enum Op {
     },
     Loft(Loft),
     Inflate(Inflate),
+    Strip(Strip),
+    Dome(Dome),
     Gear(Gear),
     Thread(Thread),
     Coil(Coil),
@@ -445,6 +448,24 @@ enum RawOp {
         thickness: Thickness,
         bend: Option<f64>,
     },
+    Strip {
+        surface: Value,
+        points: Vec<[f64; 3]>,
+        width: f64,
+        height: f64,
+        #[serde(default)]
+        round: f64,
+        #[serde(default = "round_ends")]
+        ends: Ends,
+    },
+    Dome {
+        surface: Value,
+        from: [f64; 3],
+        to: [f64; 3],
+        width: f64,
+        height: Option<f64>,
+        depth: Option<f64>,
+    },
     Loft {
         sections: Vec<Section>,
     },
@@ -541,6 +562,10 @@ enum Ends {
     Flat,
 }
 
+fn round_ends() -> Ends {
+    Ends::Round
+}
+
 fn yes() -> bool {
     true
 }
@@ -635,6 +660,8 @@ impl Shape {
             Op::Gear(gear) => gear.smallest_feature(),
             Op::Thread(thread) => thread.smallest_feature(),
             Op::Coil(coil) => coil.smallest_feature(),
+            Op::Strip(strip) => strip.smallest_feature(),
+            Op::Dome(dome) => dome.smallest_feature(),
             // Lost mesh detail is measured after the build instead.
             Op::Revolve { .. } | Op::Loft(_) | Op::Inflate(_) | Op::Mesh { .. } => f64::INFINITY,
             Op::Union { children, .. }
@@ -743,6 +770,8 @@ impl Shape {
             | Op::Difference { children, .. }
             | Op::Intersect { children, .. } => children.iter().flat_map(Self::meshes).collect(),
             Op::Shell { child, .. } | Op::Offset { child, .. } => child.meshes(),
+            Op::Strip(strip) => strip.surface().meshes(),
+            Op::Dome(dome) => dome.surface().meshes(),
             _ => Vec::new(),
         }
     }
@@ -1125,6 +1154,8 @@ impl Shape {
             Op::Tube(tube) => Op::Tube(tube.map(flip)),
             Op::Loft(loft) => Op::Loft(loft.mirrored(flip(Vec3::ONE))),
             Op::Inflate(body) => Op::Inflate(body.mirrored(flip(Vec3::ONE))),
+            Op::Strip(strip) => Op::Strip(strip.mirrored(strip.surface().mirrored(axis), flip)),
+            Op::Dome(dome) => Op::Dome(dome.mirrored(dome.surface().mirrored(axis), flip)),
             Op::Extrude { outline, half } => Op::Extrude {
                 outline: outline.map(|p| {
                     let f = flip(Vec3::new(p.x, p.y, 0.0));
@@ -1220,6 +1251,8 @@ impl Op {
             Op::Tube(tube) => tube.distance(p),
             Op::Loft(loft) => loft.distance(p),
             Op::Inflate(body) => body.distance(p),
+            Op::Strip(strip) => strip.distance(p),
+            Op::Dome(dome) => dome.distance(p),
             Op::Extrude { outline, half } => {
                 let q = DVec2::new(
                     outline.distance(DVec2::new(p.x, p.y), false),
@@ -1267,6 +1300,11 @@ impl Op {
                 let (low, high) = child.range(p);
                 (low - distance, high - distance)
             }
+            // These can change somewhat faster than the way goes.
+            Op::Strip(_) | Op::Dome(_) => {
+                let distance = self.distance(p);
+                (distance.min(distance * 0.5), distance.max(distance * 0.5))
+            }
             _ => {
                 let distance = self.distance(p);
                 (distance, distance)
@@ -1284,6 +1322,8 @@ impl Op {
             Op::Tube(_) => "tube",
             Op::Loft(_) => "loft",
             Op::Inflate(_) => "inflate",
+            Op::Strip(_) => "strip",
+            Op::Dome(_) => "dome",
             Op::Gear(_) => "gear",
             Op::Thread(_) => "thread",
             Op::Coil(_) => "coil",
@@ -1318,6 +1358,8 @@ impl Op {
             Op::Tube(tube) => tube.bounds(),
             Op::Loft(loft) => loft.bounds(),
             Op::Inflate(body) => body.bounds(),
+            Op::Strip(strip) => strip.bounds(),
+            Op::Dome(dome) => dome.bounds(),
             Op::Gear(gear) => gear.bounds(),
             Op::Thread(thread) => thread.bounds(),
             Op::Coil(coil) => coil.bounds(),
@@ -1543,13 +1585,7 @@ fn parse(
         Some(on) => Some(crate::on::place(
             on,
             &format!("{path}.on"),
-            |shape, path| {
-                // It is only looked at, and does not become a piece of the part.
-                let before = context.budget;
-                let shape = parse(shape, path, depth + 1, context);
-                context.budget = before;
-                shape
-            },
+            |shape, path| only_looked_at(shape, path, depth, context),
         )?),
         None => None,
     };
@@ -1750,6 +1786,53 @@ fn parse(
             note = eased(&moved, bend, "inflate");
             Op::Inflate(body)
         }
+        RawOp::Strip {
+            surface,
+            points,
+            width,
+            height,
+            round,
+            ends,
+        } => {
+            positive(&[("width", width), ("height", height)])?;
+            rounding(round, height.min(width * 0.5))?;
+            spend(context, points.len(), path)?;
+            let surface = only_looked_at(surface, &format!("{path}.surface"), depth, context)?;
+            let points: Vec<Vec3> = points.into_iter().map(Vec3::from).collect();
+            let band = Band {
+                width,
+                height,
+                round,
+                has_flat_ends: ends == Ends::Flat,
+            };
+            Op::Strip(Strip::new(surface, &points, &band).map_err(fail)?)
+        }
+        RawOp::Dome {
+            surface,
+            from,
+            to,
+            width,
+            height,
+            depth: inward,
+        } => {
+            let (height, is_hollow) =
+                match (height, inward) {
+                    (Some(height), None) => (height, false),
+                    (None, Some(depth)) => (depth, true),
+                    _ => return Err(fail(
+                        "give either `height`, for a bulge to add, or `depth`, for a hollow to \
+                         cut out"
+                            .into(),
+                    )),
+                };
+            positive(&[
+                ("width", width),
+                (if is_hollow { "depth" } else { "height" }, height),
+            ])?;
+            let surface = only_looked_at(surface, &format!("{path}.surface"), depth, context)?;
+            let line = (from.into(), to.into());
+            Op::Dome(Dome::new(surface, line, width, height, is_hollow).map_err(fail)?)
+        }
         RawOp::Loft { sections } => {
             let points = sections.iter().map(|s| s.points.len()).sum();
             spend(context, points, path)?;
@@ -1889,6 +1972,19 @@ fn parse(
         note,
         ..Shape::placed(op).with_rotation(rotation)
     })
+}
+
+/// Parse a shape that does not become a piece of the part.
+fn only_looked_at(
+    shape: Value,
+    path: &str,
+    depth: usize,
+    context: &mut Context<'_, '_>,
+) -> Result<Shape, SolidError> {
+    let before = context.budget;
+    let shape = parse(shape, path, depth + 1, context);
+    context.budget = before;
+    shape
 }
 
 /// Parse a shape of the recipe's `shapes`.
