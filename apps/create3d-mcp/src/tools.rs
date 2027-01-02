@@ -6,8 +6,8 @@ use base64::Engine;
 use c3d_core::math::{DVec2, DVec3, Quat, Vec3};
 use c3d_core::{EntityId, UlidGenerator};
 use c3d_project::{
-    Clip, Except, Focus, Held, Hold, Look, ModelBuildReport, Motion, Of, Project, Reach, Recipe,
-    Smoothness, Track, View,
+    Clip, Except, Focus, Held, Hold, Look, Measure, ModelBuildReport, Motion, Of, Project, Reach,
+    Recipe, Smoothness, Track, View,
 };
 use c3d_scene_ops::{apply_operations, SceneOperation};
 use c3d_scene_schema::{RobotJoint, RobotJointType, Transform};
@@ -32,26 +32,11 @@ fn reference() -> (&'static str, Vec<(&'static str, &'static str)>) {
 struct RecipeReference {
     #[serde(default)]
     topics: Vec<String>,
+    basics: Option<bool>,
 }
 
 fn recipe_reference(args: RecipeReference) -> ToolResult {
     let (basics, topics) = reference();
-    if args.topics.is_empty() {
-        let mut answer = format!("{basics}\n## Topics: read those you need before using them\n\n");
-        answer +=
-            "Call `recipe_reference` with, for example, `\"topics\": [\"motion\", \"gears\"]`.\n\n";
-        for (name, content) in &topics {
-            // Title, then a paragraph on what it is about.
-            let mut paragraphs = content.split("\n\n");
-            let title = paragraphs
-                .next()
-                .unwrap_or_default()
-                .trim_start_matches(':');
-            let about = paragraphs.next().unwrap_or_default().replace('\n', " ");
-            answer += &format!("- `{name}`:{title}. {about}\n");
-        }
-        return Ok(vec![text(answer)]);
-    }
     let known = |name: &String| topics.iter().any(|(topic, _)| topic == name);
     if let Some(name) = args.topics.iter().find(|name| !known(name)) {
         let names: Vec<_> = topics.iter().map(|(name, _)| *name).collect();
@@ -64,15 +49,20 @@ fn recipe_reference(args: RecipeReference) -> ToolResult {
         .iter()
         .filter(|(topic, _)| args.topics.iter().any(|name| name == topic))
         .map(|(name, content)| format!("## `{name}`{}\n", content.trim_end()));
-    Ok(vec![text(wanted.collect::<Vec<_>>().join("\n"))])
+    let basics = args.basics.unwrap_or(true).then(|| basics.to_string());
+    let pieces: Vec<String> = basics.into_iter().chain(wanted).collect();
+    if pieces.is_empty() {
+        return Err("without `basics`, give `topics`".into());
+    }
+    Ok(vec![text(pieces.join("\n"))])
 }
 
 /// For lengths in something of any size: a tenth of a micrometer.
 const ANY: f64 = 1e-7;
 
 pub const INSTRUCTIONS: &str = "\
-Create3D models 3D objects from JSON recipes. Read `recipe_reference`, once without topics and once \
-with all topics the model needs, `model_build` a recipe, look at the returned image and \
+Create3D models 3D objects from JSON recipes. Read `recipe_reference` once, with \
+all topics the model needs, `model_build` a recipe, look at the returned image and \
 measurements, then correct it with `model_set_parameters` or by building it again under the same \
 name. Ask `measure` and `render` several things in one call. `project` is a directory path; the \
 project is created when needed.";
@@ -114,14 +104,20 @@ pub fn definitions() -> Value {
                 "annotations": { "readOnlyHint": read_only, "openWorldHint": false }
             })
         };
+    let topics = reference().1;
+    let topics = topics
+        .iter()
+        .map(|(name, content)| format!("`{name}`{}", content.lines().next().unwrap_or_default()));
+    let topics = topics.collect::<Vec<_>>().join("\n");
     json!([
         tool(
             "recipe_reference",
-            "The recipe format. Without `topics`: the basics, and what topics there are. With \
-             `topics`: only those.",
+            &format!("The recipe format: the basics, and the `topics` you name. Topics:\n{topics}"),
             true,
-            json!({ "topics": { "type": "array", "items": { "type": "string", "enum":
-                reference().1.iter().map(|(name, _)| *name).collect::<Vec<_>>() } } }),
+            json!({
+                "topics": { "type": "array", "items": { "type": "string" } },
+                "basics": { "type": "boolean", "description": "False if you have them already" }
+            }),
             &[]
         ),
         tool(
@@ -239,49 +235,36 @@ pub fn definitions() -> Value {
         tool(
             "measure",
             "Measure what is there instead of computing it, several things at once. World \
-             coordinates with every joint at 0. Fields after a ? may be left out.",
+             coordinates with every joint at 0. Fields after a ? may be left out. Say what you \
+             want where you can: what is as wanted is only listed in `..._as_expected`, in the \
+             order you asked.",
             true,
             json!({
                 "project": project,
-                "gaps": { "type": "array", "items": {
-                    "type": "array", "items": { "type": "string" } },
-                    "description": "Pairs of parts, each with all that moves with it: smallest `gap`, or 0 and the depth as `overlap`, where, and between which `pieces`; name such a piece to measure it alone" },
-                "facing": objects("{\"part\": name, \"to\": name, ? \"box\": [[x, y, z], [x, y, z]], \"time\": seconds}: \
-                    how far the surface of `part` is from `to` where that is in front of it, `farthest` \
-                    and `median`, to see if a fit, with a box around it, is too loose somewhere. Flat `ends` that `to` goes through are apart"),
+                "boxes": objects("{? \"parts\": [names], \"time\": seconds, \"expect\": [width, height, depth], \
+                    \"within\": 0.0001}: box around the parts with everything attached to them, or around the whole scene"),
+                "gaps": { "type": "array", "items": { "type": "array" },
+                    "description": "[part, part, ? lowest, highest], each part with all that moves with it: smallest `gap`, \
+                        or how deep they `overlap`, which is below 0 for lowest and highest, where, and between which `pieces`; \
+                        name such a piece to measure it alone" },
+                "thickness": objects("{\"part\": name, ? \"within\": [x, y, z, radius], \"at_least\": meters}: thinnest \
+                    wall, straight through from side to side, not at corners"),
+                "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z], ? \"name\": any, \"shape\": one of \
+                    the recipe's `shapes`, uncut, instead of all parts, \"expect\": [distances from the start of the \
+                    first surfaces that it should go through], \"within\": 0.0001}: each part met as [part, entered, left, \
+                    length], the middle two as distances from the start, and the `colors` there unless both \
+                    are that of the part. Series, as in threads, come as `repeat`, `step`, and the `first`"),
+                "outlines": objects("How far an outline is from points, and where it is hollow: topic `lofts`"),
+                "smoothness": objects("How much a surface turns, and where it has edges: topic `lofts`"),
+                "relief": objects("Depth and width of grooves, pits, and marks: topic `surfaces`"),
+                "facing": objects("How loose a fit is: topic `threads`"),
+                "paths": objects("Where a point goes during `animation`: topic `routes`"),
+                "capacity": objects("How much a vessel holds: topic `vessels`"),
                 "animation": { "type": "string",
                     "description": "For `gaps` (smallest at any time, when, and `largest_gap`), `paths`, and `time`" },
-                "boxes": objects("{? \"parts\": [names], \"time\": seconds}: outer size of the parts \
-                    with everything attached to them, or of the whole scene"),
-                "thickness": objects("{\"part\": name, ? \"within\": [x, y, z, radius]}: thinnest wall, \
-                    straight through from side to side, not at corners"),
-                "smoothness": objects("{\"part\": name, ? \"apart\": meters, \"box\": as above, \
-                    \"except\": [\"cuts\" for all that is subtracted, strips, and domes, names of the \
-                    recipe's `shapes` used in it, or boxes], \"margin\": meters around those shapes}: the most \
-                    that the surface `turn`s, in degrees, between places that far apart along it, the worst \
-                    `spots`, and the `edges`, where it jumps. \"shape\" instead of \"part\" asks about one \
-                    of the recipe's `shapes`, uncut"),
-                "outlines": objects("{\"part\" or \"shape\": name, ? \"along\": \"z\", \"points\": [[x, y], ...], \
-                    \"within\": 0.0001}: the `hollows` of the outline seen along that axis, where it bends inward by more \
-                    than `within`, wanted or not: `at`, `depth`, `length`; how far it is `most_off` from `points` that it \
-                    should go through, and the numbers of those `beyond` `within`, with how far it goes past them, below 0 \
-                    if it falls short. Along x, points are [z, y], along y [x, z]. What hides the outline counts, so ask \
-                    about the `shape` without it"),
-                "relief": objects("{\"shape\": one of the recipe's `shapes`, uncut, \"from\": [x, y, z], \"to\": [x, y, z]}: \
-                    what a line into the middle of a pit, groove, eye, or mark meets: its `height` over the `shape` along the \
-                    line, below 0 if it is cut in, the `most` around there, and `width` and `length`, the shortest and \
-                    longest way across as seen along the line"),
-                "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z], ? \"name\": any, \"shape\": one of \
-                    the recipe's `shapes` instead of all parts, \"expect\": [distances from the start of the \
-                    first surfaces that it should go through], \"within\": 0.0001}: lines that are as you \
-                    `expect` are only counted, with how far the worst is off; do that whenever you know the numbers. \
-                    For others each part met as [part, entered, left, \
-                    length], the middle two as distances from the start, and the `colors` there unless both \
-                    are that of the part. Even series, as in threads, come as `repeat`, `step`, and the `first`"),
-                "paths": objects("{\"part\": name, \"point\": [x, y, z], ? \"times\": [seconds]}: where the \
-                    point is during `animation`, and how far the part has `turned`, whole turns included, as axis times degrees"),
-                "capacity": objects("{\"parts\": [names], ? \"level\": height}: how much water the parts \
-                    hold, such as a pot without its lid, filled up to there")
+                "try": { "type": "object", "description": "{parameter of the recipe: [values], ...}: \
+                    answers what is asked about `shape`s for all combinations, at most 24, in one table. \
+                    The model stays as it is. Use this instead of building variants" }
             }),
             &["project"]
         ),
@@ -311,9 +294,9 @@ pub fn definitions() -> Value {
         ),
         tool(
             "import_gltf",
-            "Add a .glb or .gltf file to the scene as is, with materials and animations. To check an \
-             export, use a new project each time; render, measure, and check_motion work there. To \
-             modify the geometry use mesh_import.",
+            "Add a .glb or .gltf file to the scene as is, with materials and animations. Exported \
+             files have the same surfaces as the project, so one look at the final one is enough to check \
+             it, in a new project. To modify the geometry use mesh_import.",
             false,
             json!({ "project": project, "path": { "type": "string" } }),
             &["project", "path"]
@@ -605,7 +588,8 @@ fn summary(report: &ModelBuildReport, root: &Path) -> Result<String, String> {
             "bad_edges" => value != 0,
             "watertight" => value != true,
             "shells" => value != 1,
-            "area" => false,
+            // The box tells the size, and the whole model how many triangles it has.
+            "area" | "triangles" => false,
             "max_deviation" | "max_deviation_at" | "cell_size" => !fine,
             _ => true,
         });
@@ -618,6 +602,13 @@ fn summary(report: &ModelBuildReport, root: &Path) -> Result<String, String> {
     let last = last.get_or_insert_default();
     let key = (root.to_path_buf(), report.model.clone());
     let unchanged = shorten(&mut value["parts"], last.get(&key));
+    for part in value["parts"].as_array_mut().into_iter().flatten() {
+        if let Some(part) = part.as_object_mut().filter(|part| part.contains_key("max")) {
+            part.remove("size");
+        }
+    }
+    let triangles = report.parts.iter().map(|part| part.report.mesh.triangles);
+    value["triangles"] = triangles.sum::<usize>().into();
     last.insert(key, now);
     if !unchanged.is_empty() {
         value["unchanged"] = unchanged.into();
@@ -974,7 +965,7 @@ struct MeasureArgs {
     project: PathBuf,
     animation: Option<String>,
     #[serde(default)]
-    gaps: Vec<[String; 2]>,
+    gaps: Vec<GapArgs>,
     #[serde(default)]
     facing: Vec<FacingArgs>,
     #[serde(default)]
@@ -993,6 +984,20 @@ struct MeasureArgs {
     paths: Vec<PathArgs>,
     #[serde(default)]
     capacity: Vec<CapacityArgs>,
+    /// Values of parameters to compare.
+    #[serde(default, rename = "try")]
+    tried: Map<String, Value>,
+}
+
+/// Two parts, and the smallest and largest gap wanted.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected [part, part] or [part, part, lowest, highest]"
+)]
+enum GapArgs {
+    Any([String; 2]),
+    Wanted(String, String, f64, f64),
 }
 
 #[derive(Deserialize)]
@@ -1011,6 +1016,8 @@ struct BoxArgs {
     #[serde(default)]
     parts: Vec<String>,
     time: Option<f64>,
+    expect: Option<[f64; 3]>,
+    within: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -1018,6 +1025,7 @@ struct BoxArgs {
 struct ThicknessArgs {
     part: String,
     within: Option<[f64; 4]>,
+    at_least: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -1031,6 +1039,23 @@ struct SmoothnessArgs {
     #[serde(default)]
     except: Vec<ExceptArgs>,
     margin: Option<f64>,
+    at_most: Option<f64>,
+}
+
+impl SmoothnessArgs {
+    fn asked(&self) -> Smoothness {
+        let except = self.except.iter().map(|one| match one {
+            ExceptArgs::Shape(name) if name == "cuts" => Except::Cuts,
+            ExceptArgs::Shape(name) => Except::Shape(name.clone()),
+            ExceptArgs::Box(corners) => Except::Box(corners.map(DVec3::from)),
+        });
+        Smoothness {
+            apart: self.apart,
+            within: self.within.map(|corners| corners.map(DVec3::from)),
+            except: except.collect(),
+            margin: self.margin,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1055,6 +1080,16 @@ struct OutlineArgs {
     within: Option<f64>,
 }
 
+impl OutlineArgs {
+    fn points(&self) -> Vec<DVec2> {
+        self.points.iter().copied().map(DVec2::from).collect()
+    }
+
+    fn within(&self) -> f64 {
+        self.within.unwrap_or(WITHIN)
+    }
+}
+
 #[derive(Deserialize, Default, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 enum Along {
@@ -1075,7 +1110,8 @@ struct ReliefArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LineArgs {
-    name: Option<String>,
+    /// A text or a number.
+    name: Option<Value>,
     shape: Option<String>,
     from: [f64; 3],
     to: [f64; 3],
@@ -1137,139 +1173,359 @@ fn measure(args: MeasureArgs) -> ToolResult {
     let project = open(&args.project)?;
     let clip = args
         .animation
-        .map(|name| project.animation(&name))
+        .as_ref()
+        .map(|name| project.animation(name))
         .transpose()
         .map_err(|err| err.to_string())?;
-    let measure = project.measure().map_err(|err| err.to_string())?;
+    let mut measure = project.measure().map_err(|err| err.to_string())?;
     let finest = brief::finest(measure.size());
-    // One question that has no answer should not cost the others.
-    fn answer<T: serde::Serialize>(result: c3d_project::ProjectResult<T>) -> Value {
-        match result {
-            Ok(report) => json!(report),
-            Err(err) => json!({ "error": err.to_string() }),
-        }
+    if !args.tried.is_empty() {
+        return compare(&args, &mut measure, finest);
     }
     let mut value = Map::new();
-    let mut add = |name: &str, answers: Vec<Value>| {
-        if !answers.is_empty() {
-            value.insert(name.into(), answers.into());
+    // What is as wanted is told after the rest, by one number each.
+    let mut fine = Map::new();
+    for (name, answers) in answers(&args, &measure, clip.as_ref(), finest) {
+        let mut told = Vec::new();
+        let mut numbers = Vec::new();
+        for answer in answers {
+            match answer {
+                Answer::Told(answer) => told.push(answer),
+                Answer::Fine(number) => numbers.push(json!(number)),
+            }
         }
-    };
-    let gaps = args.gaps.iter();
-    add(
-        "gaps",
-        gaps.map(|[a, b]| answer(measure.gap([a, b], clip.as_ref())))
-            .collect(),
-    );
+        if !told.is_empty() {
+            value.insert(name.into(), told.into());
+        }
+        if numbers.is_empty() {
+            continue;
+        }
+        let numbers = if name == "lines" {
+            let most = numbers.iter().filter_map(Value::as_f64).fold(0.0, f64::max);
+            json!({ "count": numbers.len(), "most_off": most })
+        } else {
+            numbers.into()
+        };
+        fine.insert(format!("{name}_as_expected"), numbers);
+    }
+    value.extend(fine);
+    let mut value = Value::Object(value);
+    brief::round(&mut value, finest);
+    Ok(vec![text(value.to_string())])
+}
+
+/// The answer to one question.
+enum Answer {
+    Told(Value),
+    /// It is as wanted, and this is its main number.
+    Fine(f64),
+}
+
+impl Answer {
+    fn error(message: impl std::fmt::Display) -> Self {
+        Self::Told(json!({ "error": message.to_string() }))
+    }
+}
+
+/// Ask for everything. One question that has no answer does not cost the others.
+fn answers(
+    args: &MeasureArgs,
+    measure: &Measure<'_>,
+    clip: Option<&Clip>,
+    finest: f64,
+) -> Vec<(&'static str, Vec<Answer>)> {
+    fn told<T: serde::Serialize>(result: c3d_project::ProjectResult<T>) -> Answer {
+        result.map_or_else(Answer::error, |report| Answer::Told(json!(report)))
+    }
+    let gaps = args.gaps.iter().map(|gap| {
+        let (pair, wanted) = match gap {
+            GapArgs::Any([a, b]) => ([a, b], None),
+            GapArgs::Wanted(a, b, low, high) => ([a, b], Some((low, high))),
+        };
+        let report = match measure.gap(pair.map(String::as_str), clip) {
+            Ok(report) => report,
+            Err(err) => return Answer::error(err),
+        };
+        let gap = report.gap - report.overlap.unwrap_or(0.0);
+        // Faces that touch are off by rounding.
+        if wanted.is_some_and(|(low, high)| gap >= low - finest && gap <= high + finest) {
+            return Answer::Fine(gap);
+        }
+        let mut value = json!(report);
+        value["at"] = json!(report.at[0]);
+        Answer::Told(value)
+    });
     let facing = args.facing.iter().map(|facing| {
         let within = facing.within.map(|corners| corners.map(DVec3::from));
-        let pose = clip.as_ref().zip(facing.time);
-        answer(measure.facing([&facing.part, &facing.to], within, pose))
+        let pose = clip.zip(facing.time);
+        told(measure.facing([&facing.part, &facing.to], within, pose))
     });
-    add("facing", facing.collect());
     let boxes = args.boxes.iter().map(|around| {
         let parts: Vec<&str> = around.parts.iter().map(String::as_str).collect();
-        let pose = clip.as_ref().zip(around.time);
-        answer(measure.around(&parts, pose))
+        let report = match measure.around(&parts, clip.zip(around.time)) {
+            Ok(report) => report,
+            Err(err) => return Answer::error(err),
+        };
+        if let Some(expected) = around.expect {
+            let off = (0..3).map(|k| (report.size[k] - expected[k]).abs());
+            let off = off.fold(0.0, f64::max);
+            if off <= around.within.unwrap_or(WITHIN) {
+                return Answer::Fine(off);
+            }
+        }
+        Answer::Told(json!(report))
     });
-    add("boxes", boxes.collect());
     let thickness = args.thickness.iter().map(|wall| {
         let within = wall
             .within
             .map(|[x, y, z, radius]| (DVec3::new(x, y, z), radius));
-        answer(measure.thickness(&wall.part, within))
-    });
-    add("thickness", thickness.collect());
-    let smoothness = args.smoothness.iter().map(|surface| {
-        let except = surface.except.iter().map(|one| match one {
-            ExceptArgs::Shape(name) if name == "cuts" => Except::Cuts,
-            ExceptArgs::Shape(name) => Except::Shape(name.clone()),
-            ExceptArgs::Box(corners) => Except::Box(corners.map(DVec3::from)),
-        });
-        let asked = Smoothness {
-            apart: surface.apart,
-            within: surface.within.map(|corners| corners.map(DVec3::from)),
-            except: except.collect(),
-            margin: surface.margin,
-        };
-        match (&surface.part, &surface.shape) {
-            (Some(part), None) => answer(measure.smoothness(part, &asked)),
-            (None, Some(shape)) => answer(measure.shape_smoothness(shape, &asked)),
-            _ => json!({ "error": "give either `part` or `shape`" }),
+        match measure.thickness(&wall.part, within) {
+            Ok(report) if wall.at_least.is_some_and(|least| report.thinnest >= least) => {
+                Answer::Fine(report.thinnest)
+            }
+            Ok(report) => {
+                let mut value = json!(report);
+                value["at"] = json!(report.at[0]);
+                Answer::Told(value)
+            }
+            Err(err) => Answer::error(err),
         }
     });
-    add("smoothness", smoothness.collect());
+    let smoothness = args.smoothness.iter().map(|surface| {
+        let asked = surface.asked();
+        let report = match (&surface.part, &surface.shape) {
+            (Some(part), None) => measure.smoothness(part, &asked),
+            (None, Some(shape)) => measure.shape_smoothness(shape, &asked),
+            _ => return Answer::error("give either `part` or `shape`"),
+        };
+        let report = match report {
+            Ok(report) => report,
+            Err(err) => return Answer::error(err),
+        };
+        if report.edges.is_none() && surface.at_most.is_some_and(|most| report.turn <= most) {
+            return Answer::Fine(report.turn);
+        }
+        let mut value = json!(report);
+        let spots = report.spots.iter().take(SPOTS);
+        let spots = spots.map(|spot| json!([spot.at[0], spot.at[1], spot.at[2], spot.turn]));
+        value["spots"] = spots.collect();
+        if let Some(value) = value.as_object_mut().filter(|_| asked.apart.is_some()) {
+            value.remove("apart");
+        }
+        Answer::Told(value)
+    });
     let outlines = args.outlines.iter().map(|outline| {
         let of = match (&outline.part, &outline.shape) {
             (Some(part), None) => Of::Part(part),
             (None, Some(shape)) => Of::Shape(shape),
-            _ => return json!({ "error": "give either `part` or `shape`" }),
+            _ => return Answer::error("give either `part` or `shape`"),
         };
-        let points: Vec<DVec2> = outline.points.iter().copied().map(DVec2::from).collect();
-        let within = outline.within.unwrap_or(WITHIN);
-        answer(measure.outline(of, outline.along as usize, &points, within))
+        told(measure.outline(
+            of,
+            outline.along as usize,
+            &outline.points(),
+            outline.within(),
+        ))
     });
-    add("outlines", outlines.collect());
     let relief = args
         .relief
         .iter()
-        .map(|relief| answer(measure.relief(&relief.shape, relief.from.into(), relief.to.into())));
-    add("relief", relief.collect());
-    let mut met = brief::Met::default();
-    let lines = args.lines.iter();
-    add(
-        "lines",
-        lines
-            .filter_map(|line| {
-                let [from, to] = [line.from, line.to].map(DVec3::from);
-                let found = match &line.shape {
-                    Some(shape) => measure.shape_line(shape, from, to),
-                    None => measure.line(from, to),
-                };
-                let found = match found {
-                    Ok(found) => found.solid,
-                    Err(err) => return Some(json!({ "error": err.to_string() })),
-                };
-                if let Some(expected) = &line.expect {
-                    let within = line.within.unwrap_or(WITHIN);
-                    if met.is_met(&found, expected, from.distance(to), within) {
-                        return None;
-                    }
-                }
-                let pieces = brief::line(&found, finest * 2.0);
-                let mut answer = match &line.name {
-                    Some(name) => json!({ "name": name, "solid": pieces }),
-                    None if line.expect.is_none() => pieces,
-                    None => json!({ "solid": pieces }),
-                };
-                if let Some(expected) = &line.expect {
-                    answer["expected"] = json!(expected);
-                }
-                Some(answer)
-            })
-            .collect(),
-    );
-    if let Some(clip) = &clip {
-        let paths = args.paths.iter().map(|path| {
-            let times = path.times.clone().unwrap_or_else(|| {
-                let step = clip.duration / 8.0;
-                (0..=8).map(|i| step * f64::from(i)).collect()
-            });
-            answer(measure.path(&path.part, path.point.into(), clip, &times))
+        .map(|relief| told(measure.relief(&relief.shape, relief.from.into(), relief.to.into())));
+    let lines = args.lines.iter().map(|line| {
+        let [from, to] = [line.from, line.to].map(DVec3::from);
+        let found = match &line.shape {
+            Some(shape) => measure.shape_line(shape, from, to),
+            None => measure.line(from, to),
+        };
+        let found = match found {
+            Ok(found) => found.solid,
+            Err(err) => return Answer::error(err),
+        };
+        if let Some(expected) = &line.expect {
+            let off = brief::most_off(&found, expected, from.distance(to));
+            if let Some(off) = off.filter(|off| *off <= line.within.unwrap_or(WITHIN)) {
+                return Answer::Fine(off);
+            }
+        }
+        let pieces = brief::line(&found, finest * 2.0);
+        let mut answer = match &line.name {
+            Some(name) => json!({ "name": name, "solid": pieces }),
+            None if line.expect.is_none() => pieces,
+            None => json!({ "solid": pieces }),
+        };
+        if let Some(expected) = &line.expect {
+            answer["expected"] = json!(expected);
+        }
+        Answer::Told(answer)
+    });
+    let paths = args.paths.iter().filter_map(|path| {
+        let clip = clip?;
+        let times = path.times.clone().unwrap_or_else(|| {
+            let step = clip.duration / 8.0;
+            (0..=8).map(|i| step * f64::from(i)).collect()
         });
-        add("paths", paths.collect());
-    }
+        Some(told(measure.path(
+            &path.part,
+            path.point.into(),
+            clip,
+            &times,
+        )))
+    });
     let capacity = args.capacity.iter().map(|vessel| {
         let parts: Vec<&str> = vessel.parts.iter().map(String::as_str).collect();
-        answer(measure.capacity(&parts, vessel.level))
+        told(measure.capacity(&parts, vessel.level))
     });
-    add("capacity", capacity.collect());
-    if let Some(met) = met.told() {
-        value.insert("lines_as_expected".into(), met);
+    vec![
+        ("boxes", boxes.collect()),
+        ("gaps", gaps.collect()),
+        ("facing", facing.collect()),
+        ("thickness", thickness.collect()),
+        ("smoothness", smoothness.collect()),
+        ("outlines", outlines.collect()),
+        ("relief", relief.collect()),
+        ("lines", lines.collect()),
+        ("paths", paths.collect()),
+        ("capacity", capacity.collect()),
+    ]
+}
+
+/// Worst places of a surface that are told.
+const SPOTS: usize = 3;
+
+/// The main numbers of what is asked about shapes.
+fn key_numbers(
+    args: &MeasureArgs,
+    measure: &Measure<'_>,
+) -> c3d_project::ProjectResult<Vec<Value>> {
+    let mut row = Vec::new();
+    for surface in &args.smoothness {
+        let shape = surface.shape.as_deref().unwrap_or_default();
+        let report = measure.shape_smoothness(shape, &surface.asked())?;
+        row.push(json!(report.turn));
+        row.push(json!(report.edges.map(|edges| edges.sharpest)));
     }
-    let mut value = Value::Object(value);
-    brief::round(&mut value, finest);
-    Ok(vec![text(value.to_string())])
+    for outline in &args.outlines {
+        let of = Of::Shape(outline.shape.as_deref().unwrap_or_default());
+        let report = measure.outline(
+            of,
+            outline.along as usize,
+            &outline.points(),
+            outline.within(),
+        )?;
+        row.push(json!(report.most_off));
+        row.push(json!(report.hollows.first().map(|hollow| hollow.depth)));
+    }
+    for relief in &args.relief {
+        let report = measure.relief(&relief.shape, relief.from.into(), relief.to.into())?;
+        row.extend([json!(report.height), json!(report.width)]);
+    }
+    for line in &args.lines {
+        let [from, to] = [line.from, line.to].map(DVec3::from);
+        let shape = line.shape.as_deref().unwrap_or_default();
+        let solid = measure.shape_line(shape, from, to)?.solid;
+        row.push(match &line.expect {
+            Some(expected) => brief::most_off(&solid, expected, from.distance(to))
+                .map_or(json!("missed"), |off| json!(off)),
+            None => json!(solid.first().map(|piece| piece.from_to[0])),
+        });
+    }
+    Ok(row)
+}
+
+/// Most combinations of parameters that are compared at once.
+const TRIED: usize = 24;
+
+/// Answer questions about shapes for all combinations of some parameters, in a table with the
+/// main numbers.
+fn compare(args: &MeasureArgs, measure: &mut Measure<'_>, finest: f64) -> ToolResult {
+    let only_shapes = args.gaps.is_empty()
+        && args.facing.is_empty()
+        && args.boxes.is_empty()
+        && args.thickness.is_empty()
+        && args.paths.is_empty()
+        && args.capacity.is_empty()
+        && args.lines.iter().all(|line| line.shape.is_some())
+        && args.outlines.iter().all(|outline| outline.part.is_none())
+        && args.smoothness.iter().all(|surface| surface.part.is_none());
+    if !only_shapes {
+        return Err(
+            "`try` builds no parts: ask only for `lines`, `outlines`, `smoothness`, and `relief` \
+             of a `shape`, which is one of the recipe's `shapes`"
+                .into(),
+        );
+    }
+    let mut sets = vec![Map::new()];
+    for (name, values) in &args.tried {
+        let values = match values.as_array() {
+            Some(values) if !values.is_empty() => values,
+            _ => return Err(format!("`try.{name}` must be a list of values")),
+        };
+        if sets.len() * values.len() > TRIED {
+            return Err(format!("`try` has more than {TRIED} combinations"));
+        }
+        let with = |set: &Map<String, Value>, value: &Value| {
+            let mut set = set.clone();
+            set.insert(name.clone(), value.clone());
+            set
+        };
+        sets = sets
+            .iter()
+            .flat_map(|set| values.iter().map(|value| with(set, value)))
+            .collect();
+    }
+    let mut columns: Vec<String> = args.tried.keys().cloned().collect();
+    let several = |count: usize, i: usize| (count > 1).then(|| format!("[{i}]"));
+    let mut add = |what: &str, count: usize, numbers: &[&str]| {
+        for i in 0..count {
+            let what = format!("{what}{}", several(count, i).unwrap_or_default());
+            columns.extend(numbers.iter().map(|number| format!("{what}.{number}")));
+        }
+    };
+    add("smoothness", args.smoothness.len(), &["turn", "edge"]);
+    add("outlines", args.outlines.len(), &["most_off", "hollow"]);
+    add("relief", args.relief.len(), &["height", "width"]);
+    for (i, line) in args.lines.iter().enumerate() {
+        let name = match &line.name {
+            Some(Value::String(name)) => name.clone(),
+            Some(name) => name.to_string(),
+            None => format!("lines[{i}]"),
+        };
+        let what = if line.expect.is_some() {
+            "off"
+        } else {
+            "entered"
+        };
+        columns.push(format!("{name}.{what}"));
+    }
+    let mut rows = Vec::new();
+    for set in &sets {
+        measure.try_parameters(set).map_err(|err| err.to_string())?;
+        let mut row: Vec<Value> = set.values().cloned().collect();
+        row.extend(key_numbers(args, measure).unwrap_or_else(|err| vec![json!(err.to_string())]));
+        rows.push(row);
+    }
+    // What is nowhere needs no column, such as edges.
+    let empty = |k: usize| {
+        rows.iter()
+            .all(|row| row.get(k).is_some_and(Value::is_null))
+    };
+    let empty: Vec<usize> = (0..columns.len()).filter(|k| empty(*k)).collect();
+    for k in empty.into_iter().rev() {
+        columns.remove(k);
+        for row in &mut rows {
+            row.remove(k);
+        }
+    }
+    let mut value = json!({ "columns": columns, "rows": rows });
+    brief::round(&mut value["rows"], finest);
+    // A row each, to read it as a table.
+    let rows = value["rows"].as_array().into_iter().flatten();
+    let rows: Vec<String> = rows.map(Value::to_string).collect();
+    Ok(vec![text(format!(
+        "{}\n{}",
+        value["columns"],
+        rows.join("\n")
+    ))])
 }
 
 #[derive(Deserialize)]

@@ -144,7 +144,7 @@ fn model_measure_adjust_export() {
     let part = &body(&built)["parts"][0];
     // What is as it should be is not told.
     assert!(part.get("watertight").is_none() && part.get("shells").is_none());
-    assert_eq!(part["size"], json!([0.1, 0.02, 0.05]));
+    assert_eq!(part["max"], json!([0.05, 0.01, 0.025]));
     let png = base64::engine::general_purpose::STANDARD
         .decode(built[2]["data"].as_str().expect("image"))
         .expect("base64");
@@ -158,7 +158,7 @@ fn model_measure_adjust_export() {
             }),
         )
         .expect("set");
-    assert_eq!(body(&changed)["parts"][0]["size"][0], 0.2);
+    assert_eq!(body(&changed)["parts"][0]["max"][0], 0.1);
     // A part that did not change is only named.
     let again = client
         .call(
@@ -536,6 +536,88 @@ fn measures_a_cup() {
 }
 
 #[test]
+fn what_is_as_wanted_is_told_in_a_number() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("pair.c3d");
+    let mut client = Client::start();
+    let recipe = json!({ "name": "pair", "resolution": 32, "parameters": { "r": 0.05, "x": 0.2 },
+        "shapes": { "ball": { "op": "sphere", "radius": "=r", "at": ["=x", 0, 0] } },
+        "parts": [{ "name": "ball", "shape": "ball" },
+            { "name": "box", "shape": { "op": "box", "size": [0.1, 0.1, 0.02] } }] });
+    let built = client
+        .call(
+            "model_build",
+            json!({ "project": project, "size": 64, "recipe": recipe }),
+        )
+        .expect("build");
+    let report = body(&built);
+    assert!(report["triangles"].as_u64() > Some(100), "{report}");
+    assert!(report["parts"][1].get("size").is_none(), "{report}");
+    let mut ask = |questions: Value| {
+        let mut questions = questions;
+        questions["project"] = json!(project);
+        let found = client.call("measure", questions)?;
+        Ok::<_, String>(found[0]["text"].as_str().expect("text").to_string())
+    };
+    let found = ask(json!({
+        "gaps": [["ball", "box", 0.09, 0.11], ["ball", "box", 0.11, 0.12]],
+        "boxes": [{ "parts": ["box"], "expect": [0.1, 0.1, 0.02] },
+            { "parts": ["box"], "expect": [0.1, 0.1, 0.03] }],
+        "thickness": [{ "part": "box", "at_least": 0.019 }, { "part": "box", "at_least": 0.021 }],
+        "smoothness": [{ "shape": "ball", "apart": 0.01, "at_most": 15 },
+            { "shape": "ball", "apart": 0.01, "at_most": 5 }, { "part": "box", "at_most": 90 }]
+    }))
+    .expect("measure");
+    let found: Value = serde_json::from_str(&found).expect("json");
+    for (name, number, wrong) in [
+        ("gaps", 0.1, 1),
+        ("thickness", 0.02, 1),
+        ("smoothness", 11.5, 2),
+    ] {
+        let fine = &found[format!("{name}_as_expected")];
+        assert_eq!(fine.as_array().map(Vec::len), Some(1), "{found}");
+        let fine = fine[0].as_f64().expect("number");
+        assert!((fine / number - 1.0).abs() < 0.05, "{found}");
+        assert_eq!(found[name].as_array().map(Vec::len), Some(wrong), "{found}");
+    }
+    assert_eq!(found["boxes_as_expected"], json!([0]));
+    assert_eq!(found["boxes"][0]["size"], json!([0.1, 0.1, 0.02]));
+
+    let table = ask(json!({ "try": { "r": [0.05, 0.08], "x": [0.2, 0.3] },
+        "smoothness": [{ "shape": "ball", "apart": 0.01 }],
+        "lines": [{ "name": "front", "shape": "ball", "from": [0, 0, 0], "to": [1, 0, 0] },
+            { "name": 7, "shape": "ball", "from": [0, 0, 0], "to": [1, 0, 0], "expect": [0.15] }] }))
+    .expect("table");
+    let rows: Vec<Value> = table
+        .lines()
+        .map(|row| serde_json::from_str(row).expect("row"))
+        .collect();
+    let columns = json!(["r", "x", "smoothness.turn", "front.entered", "7.off"]);
+    assert_eq!(rows[0], columns);
+    assert_eq!(rows.len(), 5, "{table}");
+    assert_eq!(rows[2][0], json!(0.05));
+    assert_eq!(rows[2][1], json!(0.3));
+    assert_eq!(rows[2][3], json!(0.25));
+    assert_eq!(rows[2][4], json!(0.1));
+    let line = json!([{ "shape": "ball", "from": [0, 0, 0], "to": [1, 0, 0] }]);
+    for (wrong, why) in [
+        (
+            json!({ "try": { "r": [0.1] }, "gaps": [["ball", "box"]] }),
+            "no parts",
+        ),
+        (json!({ "try": { "q": [0.1] }, "lines": line }), "only r, x"),
+        (json!({ "try": { "r": 0.1 }, "lines": line }), "list"),
+        (
+            json!({ "try": { "r": vec![0.1; 25] }, "lines": line }),
+            "24",
+        ),
+    ] {
+        let message = ask(wrong).expect_err("wrong");
+        assert!(message.contains(why), "{message}");
+    }
+}
+
+#[test]
 fn exports_can_be_checked() {
     let temp = tempfile::tempdir().expect("tempdir");
     let [project, copy] = ["door.c3d", "copy.c3d"].map(|name| temp.path().join(name));
@@ -625,21 +707,24 @@ fn the_reference_comes_in_parts() {
         Ok::<_, String>(answer[0]["text"].as_str().expect("text").to_string())
     };
     let topics = [
-        "lofts", "motion", "reach", "linkages", "gears", "threads", "held", "vessels", "textures",
-        "meshes", "robots",
+        "lofts", "inflate", "surfaces", "text", "motion", "routes", "reach", "linkages", "gears",
+        "threads", "held", "vessels", "textures", "meshes", "robots",
     ];
     let basics = read(json!({})).expect("basics");
+    assert!(basics.contains("| `box` |") && !basics.contains("## `"));
     for topic in topics {
-        assert!(basics.contains(&format!("\n- `{topic}`: ")), "{topic}");
-        let alone = read(json!({ "topics": [topic] })).expect("topic");
+        let alone = read(json!({ "topics": [topic], "basics": false })).expect("topic");
         assert!(alone.starts_with(&format!("## `{topic}`: ")), "{alone}");
         assert_eq!(alone.matches("\n## ").count(), 0);
+        let both = read(json!({ "topics": [topic] })).expect("both");
+        assert_eq!(both, format!("{basics}\n{alone}"));
     }
     // The ones that others build on come first.
-    let two = read(json!({ "topics": ["gears", "motion"] })).expect("topics");
+    let two = read(json!({ "topics": ["gears", "motion"], "basics": false })).expect("topics");
     assert!(two.starts_with("## `motion`") && two.contains("\n## `gears`"));
     let unknown = read(json!({ "topics": ["cloth"] })).expect_err("not there");
     assert!(unknown.contains("`cloth`") && unknown.contains("linkages"));
+    read(json!({ "basics": false })).expect_err("nothing");
 }
 
 #[test]
