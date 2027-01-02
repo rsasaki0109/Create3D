@@ -41,7 +41,7 @@ pub fn refine(mesh: &mut Indexed, whole: &Nearby<'_>, cell: f64) -> Vec<f64> {
     turn(mesh, &mut shares, &open, whole, cell);
     settle(mesh, &open, whole, cell);
     turn(mesh, &mut shares, &open, whole, cell);
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         let mut sides: Vec<(Edge, u32)> = Vec::with_capacity(open.len() * 3);
         for face in &open {
             let [a, b, c] = mesh.triangles[*face as usize];
@@ -74,7 +74,10 @@ pub fn refine(mesh: &mut Indexed, whole: &Nearby<'_>, cell: f64) -> Vec<f64> {
         open.retain(touched);
         open.extend(old as u32..mesh.triangles.len() as u32);
         turn(mesh, &mut shares, &open, whole, cell);
-        settle(mesh, &open, whole, cell);
+        // Later ones move next to nothing.
+        if round == 0 {
+            settle(mesh, &open, whole, cell);
+        }
     }
     shares
 }

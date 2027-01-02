@@ -163,12 +163,13 @@ Bodies such as mice, bottles, handles, hulls, and ducts.
   sides, and between two equal ones it stays straight.
 - Ends are flat. `{ "z": z, "round": true }` as the first or last section closes it round like an
   ellipsoid up to there, with the tip where it is smoothest; put no sections close to it. A single point
-  `[x, y, "curve"]` does the same with a tip you choose, `[x, y]` makes it pointed. A round end next to an
-  outline with a hollow, as of a horse's head, has a crease: `inflate` such outlines instead.
+  `[x, y, "curve"]` does the same with a tip you choose, `[x, y]` makes it pointed. A number for
+  `round`, also along with a tip, makes the end blunter, up to 2, or more pointed, down to 0.5. A round
+  end next to an outline with a hollow, as of a horse's head, has a crease: `inflate` such outlines instead.
 - For a flat side along Z, such as the bottom of a mouse, let the sections go about as far below the
   widest place as above it, and `intersect` with a box: outlines that are low there have sharp sides.
-- `measure` tells the `smoothness`, also of a shape from `shapes` before it is cut, or of a part `except`
-  within a `margin` of its `"cuts"`.
+- `measure` tells the `hollows` of its `outlines`, and the `smoothness`, also of a shape from `shapes`
+  before it is cut, or of a part `except` within a `margin` of its `"cuts"`.
 
 ## Topic `motion`: joints and animation
 

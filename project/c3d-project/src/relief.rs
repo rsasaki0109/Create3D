@@ -1,5 +1,6 @@
 //! Measures outlines, and what stands out of a surface or is cut into it.
 
+use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
 use c3d_core::math::{DVec2, DVec3};
@@ -14,12 +15,26 @@ const ACROSS: u32 = 24;
 /// How far an outline is from where it should be.
 #[derive(Debug, Clone, Serialize)]
 pub struct OutlineReport {
-    /// Farthest distance of the outline from any of the points, in meters.
-    pub most_off: f64,
+    /// Farthest distance of the outline from any of the points, in meters, if there are any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub most_off: Option<f64>,
     /// Points that it is farther from than allowed: the number of each, and how far the
     /// outline goes beyond it, below 0 if it falls short of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub beyond: Vec<(usize, f64)>,
+    /// Where the outline bends inward, the deepest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hollows: Vec<Hollow>,
+}
+
+/// Part of an outline that is behind a straight line between two other places of it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Hollow {
+    /// Where it is deepest.
+    pub at: [f64; 2],
+    pub depth: f64,
+    /// Length of the straight line.
+    pub length: f64,
 }
 
 /// Something that stands out of a surface or is cut into it, as seen along a line.
@@ -69,19 +84,124 @@ fn outline_off(inside: &impl Fn(DVec2) -> bool, p: DVec2, size: f64) -> f64 {
     }
 }
 
-/// Compare the outline of something, given by what is inside of it, with points.
+/// Cells along the longer side of an outline in which it is looked for.
+const CELLS: f64 = 96.0;
+/// Most hollows that are told.
+const HOLLOWS: usize = 6;
+
+/// Closed lines around something between two corners, with the inside on the left.
+fn trace(inside: &(impl Fn(DVec2) -> bool + Sync), low: DVec2, high: DVec2) -> Vec<Vec<DVec2>> {
+    let cell = (high - low).max_element() / CELLS;
+    // Everything on the border is outside.
+    let low = low - cell * 1.37;
+    let size = ((high - low) / cell).ceil() + 2.0;
+    let (wide, tall) = (size.x as usize, size.y as usize);
+    let place = |i: usize| low + DVec2::new((i % wide) as f64, (i / wide) as f64) * cell;
+    let nodes: Vec<usize> = (0..wide * tall).collect();
+    let is_in = parallel_map(&nodes, |i| inside(place(*i)));
+    // From where the line enters a cell to where it leaves it, as pairs of nodes inside and
+    // outside.
+    let mut next: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+    for i in nodes
+        .iter()
+        .filter(|i| *i % wide + 1 < wide && *i / wide + 1 < tall)
+    {
+        let corners = [*i, i + 1, i + 1 + wide, i + wide];
+        let sides = || (0..4).map(|k| (corners[k], corners[(k + 1) % 4]));
+        for (k, (a, b)) in sides().enumerate() {
+            // Turning left, the inside ends here. It begins again at the next such side.
+            if is_in[a] && !is_in[b] {
+                let begins = (1..4).map(|on| (corners[(k + on) % 4], corners[(k + on + 1) % 4]));
+                let begin = begins.into_iter().find(|(a, b)| !is_in[*a] && is_in[*b]);
+                if let Some((outside, inside)) = begin {
+                    next.insert((a, b), (inside, outside));
+                }
+            }
+        }
+    }
+    let mut starts: Vec<(usize, usize)> = next.keys().copied().collect();
+    starts.sort_unstable();
+    let places = parallel_map(&starts, |(a, b)| {
+        let (a, b) = (place(*a), place(*b));
+        a.lerp(b, between(0.0, 1.0, |t| !inside(a.lerp(b, t))))
+    });
+    let places: HashMap<_, _> = starts.iter().copied().zip(places).collect();
+    let mut lines = Vec::new();
+    for start in starts {
+        let (mut line, mut at) = (Vec::new(), start);
+        while let Some(to) = next.remove(&at) {
+            line.push(places[&at]);
+            at = to;
+        }
+        if line.len() > 2 {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// Places where a closed line around an area is behind the straight line that would be around
+/// it, by more than `least`.
+fn hollows(line: &[DVec2], least: f64) -> Vec<Hollow> {
+    let count = line.len();
+    let first = (0..count).min_by(|a, b| {
+        let (a, b) = (line[*a], line[*b]);
+        a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y))
+    });
+    let (mut from, mut found) = (first.unwrap_or(0), Vec::new());
+    let end = from + count;
+    while from < end {
+        // The next place that has all others on the same side.
+        let a = line[from % count];
+        let mut to = from + 1;
+        for i in from + 2..=end {
+            if (line[to % count] - a).perp_dot(line[i % count] - a) < 0.0 {
+                to = i;
+            }
+        }
+        let way = line[to % count] - a;
+        let length = way.length();
+        let depth = |i: usize| way.perp_dot(line[i % count] - a) / length;
+        let deepest = (from + 1..to).max_by(|a, b| depth(*a).total_cmp(&depth(*b)));
+        if let Some(i) = deepest.filter(|i| depth(*i) > least) {
+            found.push(Hollow {
+                at: line[i % count].to_array(),
+                depth: depth(i),
+                length,
+            });
+        }
+        from = to;
+    }
+    found
+}
+
+/// Compare the outline of something between two corners, given by what is inside of it, with
+/// points, and find where it is hollow by more than `within`.
 pub(crate) fn outline(
     inside: impl Fn(DVec2) -> bool + Sync,
     points: &[DVec2],
+    [low, high]: [DVec2; 2],
     size: f64,
     within: f64,
 ) -> OutlineReport {
+    let area = |line: &[DVec2]| -> f64 {
+        let sides = line.iter().zip(line.iter().cycle().skip(1));
+        sides.map(|(a, b)| a.perp_dot(*b)).sum()
+    };
+    // Not of holes, which are around nothing.
+    let mut hollows: Vec<Hollow> = (trace(&inside, low, high).iter())
+        .filter(|line| area(line) > 0.0)
+        .flat_map(|line| hollows(line, within))
+        .collect();
+    hollows.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    hollows.truncate(HOLLOWS);
     let off = parallel_map(points, |p| outline_off(&inside, *p, size));
     OutlineReport {
-        most_off: off.iter().fold(0.0, |most, off| most.max(off.abs())),
+        most_off: off.iter().map(|off| off.abs()).reduce(f64::max),
         beyond: (off.into_iter().enumerate())
             .filter(|(_, off)| off.abs() > within)
             .collect(),
+        hollows,
     }
 }
 
@@ -141,12 +261,47 @@ mod tests {
             DVec2::new(0.0, 1.02),
             DVec2::new(-0.95, 0.0),
         ];
-        let report = outline(inside, &points, 2.0, 0.001);
-        assert!((report.most_off - 0.05).abs() < 1e-3, "{report:?}");
+        let corners = [DVec2::NEG_ONE, DVec2::ONE];
+        let report = outline(inside, &points, corners, 2.0, 0.001);
+        assert!(
+            (report.most_off.expect("points") - 0.05).abs() < 1e-3,
+            "{report:?}"
+        );
+        assert!(report.hollows.is_empty(), "{report:?}");
         let [(1, short), (2, beyond)] = report.beyond[..] else {
             panic!("{report:?}");
         };
         assert!((short + 0.02).abs() < 1e-3 && (beyond - 0.05).abs() < 1e-3);
+    }
+
+    #[test]
+    fn outlines_have_hollows() {
+        // A ring with a shallow bay on the right and a deeper one below.
+        let bays = [(DVec2::new(3.0, 0.0), 2.05), (DVec2::new(0.2, -2.0), 1.3)];
+        let inside = |p: DVec2| {
+            (0.3..1.0).contains(&p.length()) && bays.iter().all(|(at, r)| p.distance(*at) > *r)
+        };
+        let report = outline(inside, &[], [DVec2::NEG_ONE, DVec2::ONE], 2.0, 0.001);
+        assert!(report.most_off.is_none());
+        let [below, right] = &report.hollows[..] else {
+            panic!("{report:?}");
+        };
+        assert!(
+            (DVec2::from(below.at).distance(bays[1].0) - 1.3).abs() < 1e-4
+                && below.at[0].abs() < 0.2,
+            "{below:?}"
+        );
+        assert!(
+            DVec2::from(right.at).distance(DVec2::new(0.95, 0.0)) < 0.05,
+            "{right:?}"
+        );
+        // Both circles meet at x = (9 + 1 - 2.05^2) / 6.
+        let x = (10.0 - 2.05f64.powi(2)) / 6.0;
+        assert!((right.depth - (x - 0.95)).abs() < 1e-3, "{right:?}");
+        assert!(
+            (right.length - 2.0 * (1.0 - x * x).sqrt()).abs() < 0.03,
+            "{right:?}"
+        );
     }
 
     #[test]

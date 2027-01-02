@@ -10,7 +10,7 @@ use c3d_core::math::{DMat2, DMat3, DVec2, Length};
 use serde::Deserialize;
 
 use crate::field::Curves;
-use crate::outline::{pieces, slopes, trace, turning, Cap, End, OutlinePoint};
+use crate::outline::{pieces, slopes, slopes_to, trace, turning, Cap, End, OutlinePoint};
 use crate::{MeshField, Vec3};
 
 /// Largest turn from one facet of the surface to the next, in radians.
@@ -25,9 +25,39 @@ pub(crate) struct Section {
     pub(crate) z: f64,
     #[serde(default)]
     pub(crate) points: Vec<OutlinePoint>,
-    /// Instead of points, at an end: closed round, with the tip where it is roundest.
+    /// At an end: closed round, with the tip where it is roundest if there is no point.
     #[serde(default)]
-    pub(crate) round: bool,
+    pub(crate) round: Round,
+}
+
+/// Whether an end is closed round, and how full it is: 1 like an ellipsoid, blunter above.
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(
+    untagged,
+    expecting = "expected true or a number, such as 1.2 for a blunter end"
+)]
+pub(crate) enum Round {
+    Plain(bool),
+    Full(f64),
+}
+
+impl Default for Round {
+    fn default() -> Self {
+        Self::Plain(false)
+    }
+}
+
+impl Round {
+    fn is_on(self) -> bool {
+        self != Self::Plain(false)
+    }
+
+    fn fullness(self) -> f64 {
+        match self {
+            Self::Plain(_) => 1.0,
+            Self::Full(fullness) => fullness,
+        }
+    }
 }
 
 /// Points that smooth outlines are divided into, so that those joined lie at the same place of
@@ -67,30 +97,36 @@ struct Bend {
 /// tip, and one without, which cannot be helped by another tip.
 const SHARP: [f64; 2] = [1.4, 2.5];
 
+/// How much more than without it a surface may bend inward for a rounder tip, in radians.
+const HOLLOW: f64 = 0.05;
+
 /// Curves through the same point of all sections, with a common position along Z.
 struct Lines {
     steps: Vec<f64>,
     z: Curve,
     points: Vec<[Curve; 2]>,
-    /// By how much the slopes of each point at the first and the last tip change, so that the
-    /// surface is round there, whatever the shape of the outlines is.
-    rounder: [Option<Vec<DVec2>>; 2],
     /// Radius of each point at each section, as a share of [`room`].
     shares: Vec<Vec<f64>>,
 }
 
 /// Values at the sections, and slopes where each span between them starts and ends. The first
 /// and the last span can be those of a round tip.
-struct Curve(Vec<f64>, Vec<[f64; 2]>, [Option<Cap>; 2]);
+struct Curve {
+    values: Vec<f64>,
+    slopes: Vec<[f64; 2]>,
+    caps: [Option<Cap>; 2],
+    /// How much more the tips rise, see [`slopes_to`].
+    more: [f64; 2],
+}
 
 impl Curve {
     fn at(&self, steps: &[f64], span: usize, t: f64) -> f64 {
-        let (p, q) = (self.0[span], self.0[span + 1]);
-        let [from, to] = self.1[span].map(|slope| slope * steps[span]);
-        match self.2 {
-            [Some(cap), _] if span == 0 => return p + cap.at(q - p, to, t),
+        let (p, q) = (self.values[span], self.values[span + 1]);
+        let [from, to] = self.slopes[span].map(|slope| slope * steps[span]);
+        match self.caps {
+            [Some(cap), _] if span == 0 => return p + cap.at_more(q - p, to, self.more[0], t),
             [_, Some(cap)] if span + 1 == steps.len() => {
-                return q + cap.at(p - q, -from, 1.0 - t);
+                return q + cap.at_more(p - q, -from, self.more[1], 1.0 - t);
             }
             _ => {}
         }
@@ -100,10 +136,11 @@ impl Curve {
     /// Slope from a round tip towards the next section, for a step of 1.
     fn start(&self, steps: &[f64], is_last: bool) -> f64 {
         let span = if is_last { steps.len() - 1 } else { 0 };
-        let rise = self.0[span + 1] - self.0[span];
-        let [from, to] = self.1[span].map(|slope| slope * steps[span]);
+        let rise = self.values[span + 1] - self.values[span];
+        let [from, to] = self.slopes[span].map(|slope| slope * steps[span]);
         let (rise, slope) = if is_last { (-rise, -from) } else { (rise, to) };
-        self.2[usize::from(is_last)].map_or(0.0, |cap| cap.start(rise, slope))
+        let end = usize::from(is_last);
+        self.caps[end].map_or(0.0, |cap| cap.start(rise, slope, self.more[end]))
     }
 }
 
@@ -265,16 +302,28 @@ fn with_tips(sections: &[Section]) -> Result<Vec<Section>, String> {
     let mut found = sections.to_vec();
     let last = sections.len().saturating_sub(1);
     for (i, section) in sections.iter().enumerate() {
-        if !section.round {
+        if let Round::Full(fullness) = section.round {
+            if !(0.5..=2.0).contains(&fullness) {
+                return Err(format!(
+                    "`sections` {i}: `round` must be from 0.5, more pointed, to 2, blunter"
+                ));
+            }
+        }
+        if !section.round.is_on() {
             if section.points.is_empty() {
                 return Err(format!("`sections` {i} has no `points`"));
             }
             continue;
         }
-        if !section.points.is_empty() || (i != 0 && i != last) {
+        let is_tip = matches!(&section.points[..], [] | [OutlinePoint::Curve(..)]);
+        if !is_tip || (i != 0 && i != last) {
             return Err(format!(
-                "`sections` {i}: `round` is for the first and the last section, instead of `points`"
+                "`sections` {i}: `round` is for the first and the last section, without `points` or \
+                 with one that is a `\"curve\"`"
             ));
+        }
+        if !section.points.is_empty() {
+            continue;
         }
         let order: Vec<&Section> = if i == 0 {
             sections.iter().collect()
@@ -322,7 +371,8 @@ fn room(before: DVec2, corner: DVec2, after: DVec2) -> f64 {
 }
 
 impl Lines {
-    fn new(sections: &[Section], count: usize) -> Self {
+    /// `rounder` tells how far the tips are made round.
+    fn with(sections: &[Section], count: usize, rounder: f64) -> Self {
         let last = sections.len() - 1;
         let place = |i: usize, k: usize| {
             // A tip is where all points meet.
@@ -340,7 +390,8 @@ impl Lines {
         // The way along a quarter of a circle is longer than that across it.
         for (tip, span) in [(0, 0), (last, last - 1)] {
             if is_round(tip) {
-                steps[span] *= std::f64::consts::FRAC_PI_2 / std::f64::consts::SQRT_2;
+                steps[span] *= sections[tip].round.fullness() * std::f64::consts::FRAC_PI_2
+                    / std::f64::consts::SQRT_2;
             }
         }
         // Straight between equal sections. The curves before and after start along Z.
@@ -353,7 +404,7 @@ impl Lines {
             }
         }
         // How it ends at tips that are round, and next to straight pieces.
-        let curve = |value: &dyn Fn(usize) -> f64, cap: Cap, straight: End| {
+        let curve = |value: &dyn Fn(usize) -> f64, cap: Cap, straight: End, more: [f64; 2]| {
             let round = match cap {
                 Cap::Even => End::EvenCap,
                 Cap::Odd => End::OddCap,
@@ -367,24 +418,31 @@ impl Lines {
                     _ => straight,
                 };
                 let (steps, values) = (&steps[start..stop], &values[start..=stop]);
-                let slopes = slopes(steps, values, end(start), end(stop));
+                let slopes = slopes_to(steps, values, end(start), end(stop), more);
                 found.extend(slopes.windows(2).map(|w| [w[0], w[1]]));
             }
-            Curve(values, found, [0, last].map(|i| is_round(i).then_some(cap)))
+            Curve {
+                values,
+                slopes: found,
+                caps: [0, last].map(|i| is_round(i).then_some(cap)),
+                more,
+            }
         };
-        let points: Vec<[Curve; 2]> = (0..count)
-            .map(|k| {
-                [
-                    curve(&|i| place(i, k).x, Cap::Odd, End::Even),
-                    curve(&|i| place(i, k).y, Cap::Odd, End::Even),
-                ]
-            })
-            .collect();
+        let across = |k: usize, more: [DVec2; 2]| {
+            [
+                curve(&|i| place(i, k).x, Cap::Odd, End::Even, more.map(|m| m.x)),
+                curve(&|i| place(i, k).y, Cap::Odd, End::Even, more.map(|m| m.y)),
+            ]
+        };
+        let plain = |k: usize| across(k, [DVec2::ZERO; 2]);
+        let mut points: Vec<[Curve; 2]> = (0..count).map(plain).collect();
         let is_smooth = sections
             .iter()
             .flat_map(|section| &section.points)
             .all(|point| point.is_curve());
-        let rounder = [(0, false), (last, true)].map(|(i, is_last)| {
+        // By how much the slopes at a tip have to change, so that the surface is round there,
+        // whatever the shape of the outlines is.
+        let changes = [(0, false), (last, true)].map(|(i, is_last)| {
             let way = |[x, y]: &[Curve; 2]| {
                 DVec2::new(x.start(&steps, is_last), y.start(&steps, is_last))
             };
@@ -392,7 +450,35 @@ impl Lines {
             (is_smooth && is_round(i))
                 .then(|| to_ellipse(&ways))
                 .flatten()
+                .unwrap_or_else(|| vec![DVec2::ZERO; count])
         });
+        if rounder > 0.0
+            && changes
+                .iter()
+                .flatten()
+                .any(|change| *change != DVec2::ZERO)
+        {
+            // What both ends do to both of these slopes.
+            let does = [[1.0, 0.0], [0.0, 1.0]].map(|more| {
+                let only = curve(&|_| 0.0, Cap::Odd, End::Even, more);
+                DVec2::new(only.start(&steps, false), only.start(&steps, true))
+            });
+            let mut does = DMat2::from_cols(does[0], does[1]);
+            for end in [0, 1] {
+                if !is_round(end * last) {
+                    does.col_mut(end)[end] = 1.0;
+                }
+            }
+            let need = does.inverse();
+            points = (0..count)
+                .map(|k| {
+                    let [x, y] = [0, 1].map(|axis| {
+                        need * DVec2::new(changes[0][k][axis], changes[1][k][axis]) * rounder
+                    });
+                    across(k, [DVec2::new(x.x, y.x), DVec2::new(x.y, y.y)])
+                })
+                .collect();
+        }
         let share = |i: usize, k: usize| match sections[i].points.get(k) {
             Some(OutlinePoint::Rounded(_, _, radius)) if sections[i].points.len() > 1 => {
                 let (before, after) = ((k + count - 1) % count, (k + 1) % count);
@@ -410,10 +496,9 @@ impl Lines {
             }
             shares
         });
-        let z = curve(&|i| sections[i].z, Cap::Even, End::Free);
+        let z = curve(&|i| sections[i].z, Cap::Even, End::Free, [0.0; 2]);
         Self {
             points,
-            rounder,
             shares: shares.collect(),
             z,
             steps,
@@ -426,15 +511,62 @@ impl Lines {
 
     fn point(&self, k: usize, span: usize, t: f64) -> DVec2 {
         let [x, y] = &self.points[k];
-        let mut place = DVec2::new(x.at(&self.steps, span, t), y.at(&self.steps, span, t));
-        let ends = [(0, t), (self.steps.len() - 1, 1.0 - t)];
-        for (rounder, (end, t)) in self.rounder.iter().zip(ends) {
-            if let Some(change) = rounder.as_ref().filter(|_| span == end) {
-                // Nothing is left of it and its slope at the section.
-                place += change[k] * (t * (1.0 - t * t).powi(2));
+        DVec2::new(x.at(&self.steps, span, t), y.at(&self.steps, span, t))
+    }
+
+    /// Tips are made round as far as that bends the surface inward nowhere.
+    fn new(sections: &[Section], count: usize) -> Self {
+        let plain = Self::with(sections, count, 0.0);
+        let allowed: Vec<f64> = (plain.hollows(sections).iter().map(|h| h + HOLLOW)).collect();
+        let fits = |lines: &Self| {
+            let hollows = lines.hollows(sections);
+            hollows
+                .iter()
+                .zip(&allowed)
+                .all(|(hollow, most)| hollow <= most)
+        };
+        let mut rounder = (1..=10).rev().map(|share| f64::from(share) * 0.1);
+        rounder
+            .find_map(|share| Some(Self::with(sections, count, share)).filter(fits))
+            .unwrap_or(plain)
+    }
+
+    /// For each span, the most that a line through the sections bends inward there, in radians,
+    /// though the sections on both sides of it lead it outward only.
+    fn hollows(&self, sections: &[Section]) -> Vec<f64> {
+        const PROBES: usize = 24;
+        let (count, last) = (self.points.len(), self.steps.len());
+        let place = |k: usize, i: usize| {
+            let (span, t) = if i == last { (last - 1, 1.0) } else { (i, 0.0) };
+            self.point(k, span, t).extend(self.z(span, t))
+        };
+        let way = turning(sections[1].points.iter().map(|p| p.place())).signum();
+        let hollow = |k: usize, span: usize| {
+            // Away from the middle, along the cross-section next to it.
+            let beside = if span == 0 { 1 } else { span };
+            let (a, b) = ((k + count - 1) % count, (k + 1) % count);
+            let side = place(b, beside) - place(a, beside);
+            let out = Vec3::new(side.y, -side.x, 0.0).unit_or(Vec3::ZERO) * way;
+            let flat = |p: Vec3| DVec2::new(p.z, p.dot(out));
+            let bends_out = |i: usize| {
+                i == 0 || i == last || {
+                    let [a, b, c] = [i - 1, i, i + 1].map(|i| flat(place(k, i)));
+                    (b - a).perp_dot(c - b) < 0.0
+                }
+            };
+            if !bends_out(span) || !bends_out(span + 1) {
+                return 0.0;
             }
-        }
-        place
+            let at = |i: usize| {
+                let t = i as f64 / PROBES as f64;
+                flat(self.point(k, span, t).extend(self.z(span, t)))
+            };
+            let line: Vec<DVec2> = (0..=PROBES).map(at).collect();
+            let turn = |w: &[DVec2]| (w[1] - w[0]).angle_to(w[2] - w[1]).max(0.0);
+            line.windows(3).map(turn).sum()
+        };
+        let most = |span| (0..count).map(|k| hollow(k, span)).fold(0.0, f64::max);
+        (0..last).map(most).collect()
     }
 
     /// The outline of the cross-section at a place, in pieces.
@@ -525,11 +657,12 @@ fn evenly(line: &[DVec2], count: usize) -> Vec<DVec2> {
     let steps: Vec<f64> = points.windows(2).map(|w| w[0].distance(w[1])).collect();
     let curve = |values: Vec<f64>| {
         let slopes = slopes(&steps, &values, End::Free, End::Free);
-        Curve(
+        Curve {
             values,
-            slopes.windows(2).map(|w| [w[0], w[1]]).collect(),
-            [None; 2],
-        )
+            slopes: slopes.windows(2).map(|w| [w[0], w[1]]).collect(),
+            caps: [None; 2],
+            more: [0.0; 2],
+        }
     };
     let x = curve(points.iter().map(|p| p.x).collect());
     let y = curve(points.iter().map(|p| p.y).collect());
@@ -689,7 +822,7 @@ impl Loft {
         if kinds.iter().all(|p| p.is_curve()) {
             for (tip, is_last) in [(0, false), (last, true)] {
                 if is_tip(tip) && sections[tip].points[0].is_curve() {
-                    let most = SHARP[usize::from(sections[tip].round)];
+                    let most = SHARP[usize::from(sections[tip].round.is_on())];
                     let bends = sides.sharp_end(is_last, most);
                     let beside = if is_last { last - 1 } else { 1 };
                     let is_hollow = is_hollow(
@@ -1282,9 +1415,81 @@ mod tests {
 
         let fault = |end: &str| body(end).err().unwrap_or_default();
         assert!(fault(r#"{"z": 4}"#).contains("2 has no `points`"));
-        assert!(fault(r#"{"z": 4, "points": [[0, 0]], "round": true}"#).contains("instead of"));
+        assert!(
+            fault(r#"{"z": 4, "points": [[0, 0]], "round": true}"#).contains("without `points`")
+        );
         let alone = loft(&format!("[{round},{{\"z\": 5, \"round\": true}}]"));
         assert!(alone.err().unwrap_or_default().contains("needs an outline"));
+    }
+
+    /// How far the top of a body is below the straight line between two places along Z.
+    fn dent(body: &Loft, from: f64, to: f64) -> f64 {
+        let top = |z: f64| leaving(body, Vec3::new(0.0, 0.0, z), Vec3::Y).1.y;
+        let line: Vec<(f64, f64)> = (0..=40)
+            .map(|i| from + (to - from) * f64::from(i) / 40.0)
+            .map(|z| (z, top(z)))
+            .collect();
+        let mut most = 0.0f64;
+        for (i, a) in line.iter().enumerate() {
+            for (j, b) in line.iter().enumerate().skip(i + 2) {
+                for p in &line[i + 1..j] {
+                    let straight = a.1 + (b.1 - a.1) * (p.0 - a.0) / (b.0 - a.0);
+                    most = most.max(straight - p.1);
+                }
+            }
+        }
+        most
+    }
+
+    #[test]
+    fn round_ends_with_a_given_tip_make_no_hollow() {
+        // The body of a mouse, in cm.
+        let section = |z: f64, top: f64, side: f64, half: f64| {
+            format!(
+                r#"{{"z": {z}, "points": [[0, {top}, "curve"], [1.8, {side}, "curve"],
+                [{half}, 1.2, "curve"], [2, -1.2, "curve"], [0, -1.5, "curve"],
+                [-2, -1.2, "curve"], [-{half}, 1.2, "curve"], [-1.8, {side}, "curve"]]}}"#
+            )
+        };
+        let body = |ends: [&str; 2]| {
+            let middle = [
+                section(-4.0, 3.0, 2.65, 2.9),
+                section(-2.0, 3.7, 3.4, 3.15),
+                section(0.0, 3.6, 3.3, 3.0),
+                section(2.0, 2.9, 2.6, 3.05),
+                section(4.0, 2.0, 1.8, 2.9),
+            ];
+            let text = format!(
+                r#"[{{"z": -5.8, {}}}, {}, {{"z": 5.8, {}}}]"#,
+                ends[0],
+                middle.join(","),
+                ends[1]
+            );
+            loft(&text).expect("loft")
+        };
+        let given = body([
+            r#""points": [[0, 1.1, "curve"]]"#,
+            r#""points": [[0, 0.7, "curve"]]"#,
+        ]);
+        // It was 0.14 before.
+        let dents = [dent(&given, -5.7, -2.0), dent(&given, 2.0, 5.7)];
+        assert!(dents.iter().all(|dent| *dent < 0.05), "{dents:?}");
+        // A number makes the ends blunter or more pointed.
+        let wide = |round: &str| {
+            let body = body([round, round]);
+            leaving(&body, Vec3::new(0.0, 1.2, -5.2), Vec3::X).1.x
+        };
+        let [pointed, plain, blunt] =
+            [r#""round": 0.7"#, r#""round": true"#, r#""round": 1.5"#].map(wide);
+        assert!(
+            pointed < plain - 0.05 && plain < blunt - 0.1,
+            "{pointed} {plain} {blunt}"
+        );
+        assert!(
+            loft(r#"[{"z": 0, "round": 3}, {"z": 1, "points": [[0, 0], [1, 0], [0, 1]]}]"#)
+                .expect_err("too blunt")
+                .contains("blunter")
+        );
     }
 
     #[test]

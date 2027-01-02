@@ -261,8 +261,9 @@ pub fn definitions() -> Value {
                     that the surface `turn`s, in degrees, between places that far apart along it, the worst \
                     `spots`, and the `edges`, where it jumps. \"shape\" instead of \"part\" asks about one \
                     of the recipe's `shapes`, uncut"),
-                "outlines": objects("{\"part\" or \"shape\": name, \"points\": [[x, y], ...], ? \"along\": \"z\", \
-                    \"within\": 0.0001}: how far the outline seen along that axis is `most_off` from points that it \
+                "outlines": objects("{\"part\" or \"shape\": name, ? \"along\": \"z\", \"points\": [[x, y], ...], \
+                    \"within\": 0.0001}: the `hollows` of the outline seen along that axis, where it bends inward by more \
+                    than `within`, wanted or not: `at`, `depth`, `length`; how far it is `most_off` from `points` that it \
                     should go through, and the numbers of those `beyond` `within`, with how far it goes past them, below 0 \
                     if it falls short. Along x, points are [z, y], along y [x, z]. What hides the outline counts, so ask \
                     about the `shape` without it"),
@@ -1049,6 +1050,7 @@ struct OutlineArgs {
     shape: Option<String>,
     #[serde(default)]
     along: Along,
+    #[serde(default)]
     points: Vec<[f64; 2]>,
     within: Option<f64>,
 }

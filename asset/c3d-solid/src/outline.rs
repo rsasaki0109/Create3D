@@ -291,11 +291,16 @@ impl Cap {
         }
     }
 
+    /// Like `at`, with `more * (t - t^3)` in it, which makes the tip blunter.
+    pub(crate) fn at_more(self, rise: f64, slope: f64, more: f64, t: f64) -> f64 {
+        self.at(rise, slope + 2.0 * more, t) + more * (t - t * t * t)
+    }
+
     /// Slope at the tip.
-    pub(crate) fn start(self, rise: f64, slope: f64) -> f64 {
+    pub(crate) fn start(self, rise: f64, slope: f64, more: f64) -> f64 {
         match self {
             Self::Even => 0.0,
-            Self::Odd => self.amounts(rise, slope)[0] * FRAC_PI_2,
+            Self::Odd => self.amounts(rise, slope + 2.0 * more)[0] * FRAC_PI_2 + more,
         }
     }
 
@@ -315,6 +320,27 @@ impl Cap {
 /// Slopes of the curve without jumps in curvature (cubic spline) through values that are
 /// `steps` apart.
 pub(crate) fn slopes(steps: &[f64], values: &[f64], start: End, end: End) -> Vec<f64> {
+    slopes_to(steps, values, start, end, [0.0; 2])
+}
+
+/// Like `slopes`, for caps with some `more` at the start and the end, see [`Cap::at_more`].
+pub(crate) fn slopes_to(
+    steps: &[f64],
+    values: &[f64],
+    start: End,
+    end: End,
+    more: [f64; 2],
+) -> Vec<f64> {
+    let more = [(start, more[0]), (end, more[1])].map(|(end, more)| {
+        if matches!(end, End::OddCap) {
+            more
+        } else {
+            0.0
+        }
+    });
+    // What that adds to the slope at the tip, and to half the bend at the other end.
+    let tip = 1.0 - 2.0 * (FRAC_PI_2 - 1.0);
+    let bend = Cap::Odd.bends()[1] - 3.0;
     let last = steps.len();
     let rise = |i: usize| (values[i + 1] - values[i]) / steps[i];
     let end_of = |end: End, rise: f64| match end {
@@ -329,10 +355,10 @@ pub(crate) fn slopes(steps: &[f64], values: &[f64], start: End, end: End) -> Vec
     for i in 0..=last {
         let (lower, middle, above, value) = if i == 0 {
             let (own, other, value) = end_of(start, rise(0));
-            (0.0, own, other, value)
+            (0.0, own, other, value + more[0] * tip / steps[0])
         } else if i == last {
             let (own, other, value) = end_of(end, rise(last - 1));
-            (other, own, 0.0, value)
+            (other, own, 0.0, value - more[1] * tip / steps[last - 1])
         } else {
             let (h0, h1) = (steps[i - 1], steps[i]);
             // How the bends on both sides, times half the step, follow from the slope and the
@@ -350,7 +376,13 @@ pub(crate) fn slopes(steps: &[f64], values: &[f64], start: End, end: End) -> Vec
                 Some([rise, slope]) => (0.0, slope, -rise),
                 None => (1.0, 2.0, 3.0),
             };
-            let value = before * h1 * rise(i - 1) + after * h0 * rise(i);
+            let mut value = before * h1 * rise(i - 1) + after * h0 * rise(i);
+            if i == 1 {
+                value -= more[0] * bend * h1 / h0;
+            }
+            if i + 1 == last {
+                value += more[1] * bend * h0 / h1;
+            }
             (lower * h1, from * h1 + to * h0, above * h0, value)
         };
         let (above_before, right_before) = match i {
