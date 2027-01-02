@@ -30,12 +30,6 @@ Meters and degrees. +Y is up, +Z faces the viewer in the `front` view.
 Centered on the origin. All also take `scale: s`, `rotate: [x,y,z]` (about X, then Y, then Z, around the
 own origin), and `at: [x,y,z]`, applied in this order.
 
-`"on": { "shape": "body", "from": [x,y,z], "to": [x,y,z] }` puts any shape onto the surface of another
-one, where the line first meets it, for knobs, rivets, and labels on slanted or round bodies. Its
-origin is then that place and +Y points away from the surface, and `at` and `rotate` count from there. With `"up": "line"` in `on`,
-+Y points back along the line instead, which overhangs on slanted surfaces. On walls, -Z points up: text and
-`extrude` stand upright there with `"rotate": [-90, 0, 0]`. Wrap it in `mirror` for both sides.
-
 | op | fields |
 |---|---|
 | `box` | `size: [x,y,z]`, `round` |
@@ -47,14 +41,11 @@ origin is then that place and +Y points away from the surface, and `at` and `rot
 | `tube` | `points: [[x,y,z],...]` on its center line, `radius` or a list with one per point, `wall`, `ends`, `curved` |
 | `extrude` | `points: [[x,y],...]` closed outline, `height` along Z, centered |
 | `revolve` | `points: [[radius,y],...]` closed outline spun around Y |
-| `text` | `text`, `size` (height of capitals), `height` along Z, centered; `bold`, `align`, `spacing`: see below |
-| `loft` | a smooth surface through cross-sections, for bodies such as mice, bottles, hulls: see topic `lofts` |
-| `inflate` | `points: [[x,y],...]` closed outline, `thickness`: swells from it, for animals, heads, cushions, leaves: see below |
-| `strip` | `surface`, `points: [[x,y,z],...]`, `width`, `height`: a band along a line on a surface, for grooves and ridges: see below |
-| `dome` | `surface`, `from`, `to`, `width`, `height` or `depth`: an eye or pit, round as seen along the line: see below |
-| `gear`, `rack` | see topic `gears`; do not draw teeth yourself |
-| `thread`, `coil` | screw threads, springs, augers, turning gutters and ramps, see topic `threads` |
-| `mesh` | an imported file, see topic `meshes` |
+| `loft`, `inflate` | smooth bodies through cross-sections, or from a side view: topics `lofts`, `inflate` |
+| `strip`, `dome` | grooves, ridges, eyes, and pits on curved surfaces: topic `surfaces` |
+| `text` | topic `text`; do not draw letters yourself |
+| `gear`, `rack`, `thread`, `coil` | topics `gears`, `threads`; do not draw teeth yourself |
+| `mesh` | an imported file: topic `meshes` |
 | `union`, `intersect` | `children`, `smooth` |
 | `difference` | `children`: first minus all others, `smooth` |
 | `shell` | `child`, `thickness`: hollow, walls grow inward; subtract an opening to reach the inside |
@@ -64,40 +55,18 @@ origin is then that place and +Y points away from the surface, and `at` and `rot
 | `polar_array` | `child`, `count`, `axis` (default `"y"`), `angle` (default 360, copies evenly around) |
 
 - `smooth` is a blend width in meters that fills or rounds the corners where children cross; without it
-  edges are hard. Flush and coplanar cutters are fine. Where surfaces meet at a shallow angle, as a neck
-  on its foot, the blend is narrow and looks like a crease: make `smooth` about three times as wide there.
+  edges are hard. Flush and coplanar cutters are fine. Where surfaces meet at a shallow angle, make it about
+  three times as wide, or the blend looks like a crease.
 - **Outline points**: `[x, y]` is a sharp corner, `[x, y, 0.002]` one rounded with that radius,
   `[x, y, "curve"]` one that a smooth curve passes through, from the last corner to the next. One per 45
   degrees of turn is enough; many make it wavy. With all points `"curve"`, the outline is a smooth
   loop. A `revolve` point `[0, y, "curve"]` closes a dome or bowl smoothly at the axis.
-  `"bend": 0.002` next to `points`, for `extrude`, `revolve`, `inflate`: no curve bends with a radius
-  below that; it passes as close to the points as it can, and `notes` tell how far off. Use it instead of
-  trying points. To turn at most A degrees over a length L, take about `1.05 * L * 57.3 / A`.
+  `"bend": 0.002` next to `points`: no curve bends with a radius below that, as close to the points as it
+  can, and `notes` tell how far off. To turn at most A degrees over a length L, take `1.05 * L * 57.3 / A`.
 - **Tubes** are smooth curves through all points, for example 5 for a handle, with bends wider than the
   radius. `"curved": false` makes straight pieces with round corners. Ends are cut flat, or round with
   `"ends": "round"`. `wall` makes a pipe, open at both ends.
-- **Inflate** makes a rounded body from its side view: smooth for any outline, also hollow ones, round at
-  the outline, symmetric about z = 0. `thickness` is the largest one, or a list `[[x, y, thickness],
-  ...]` of the full thickness along Z at places inside, a few of which are enough; between them it
-  changes smoothly. Where it joins something or is cut flat, let the outline go on beyond that.
-- **Strips and domes** follow a `surface`, which is another shape, mostly one of `shapes`; do not offset copies
-  of a body for that. Wrap them in `mirror` for both sides. Two cells of `resolution` across are enough.
-  - `{ "op": "strip", "surface": "head", "points": [[0.005, 0.06, 0.01], [-0.002, 0.05, 0.012], [0, 0.04, 0.01]],
-    "width": 0.0015, "height": 0.001 }` runs smoothly through the closest places on the surface, which
-    `notes` tell if they are farther away than `width`, and reaches `height` out of it and as deep into it: subtract it for a groove as deep all
-    along, as of a mane, mouth, or panel seam, or add it for a ridge. `ends` are `"round"` or `"flat"`;
-    `round` rounds the long edges. Points at the outline of a side view lead it around the edge.
-  - `{ "op": "dome", "surface": "head", "from": [0.008, 0.047, 0.05], "to": [0.008, 0.047, 0], "width": 0.003,
-    "height": 0.0009 }` is an eye, where the line first meets the surface: a circle of `width` as seen
-    along the line, also on a slant, that stands out `height` in the middle. Add it. With `depth`
-    instead of `height` it is a pit to subtract.
-- **Round holes** by `cylinder`, `cone`, or both on one axis in a `union`, as for countersunk screws,
-  are exact in flat faces, however small.
-- **Text** stands on y = 0, reads from +Z, and is centered on x = 0, or has its `"left"` or `"right"`
-  end there by `align`. Put half of its `height` into a face to raise it, subtract it to engrave, or use
-  it in `paint`. On flat faces it is exact at any `resolution`, even if tiny; do not draw letters
-  yourself. Letters take about 0.65 `size` each, `bold` capitals 0.85; `spacing` adds to that, `\n`
-  starts a line. Strokes are 0.13 `size` wide, or 0.2 if `bold`. Latin, Greek, and Cyrillic only.
+- Round holes by `cylinder` and `cone` are exact in flat faces, however small.
 
 ## Surfaces
 
@@ -107,52 +76,45 @@ Fields of a part, next to `shape`. Colors are linear RGB in 0..1.
   `roughness`. Glass does not bend or blur what is behind it.
 - `metallic`: 0 (default) or 1 for bare metal. `roughness`: 0 mirror to 1 matte, default 0.6.
 - `emissive`: light given off, `[r,g,b]`; does not light other parts.
-- `texture`: patterns such as wood, or an image, see topic `textures`.
+- `texture`: wood and other patterns, or an image: topic `textures`.
 
 **Several colors on one part**: give a shape inside `shape` a `color`, or add shapes to `paint`, which only
-color. Whatever surface of the part lies in or on such a shape takes its color.
+color. Whatever surface of the part lies in or on such a shape takes its color, sharp at any `resolution`.
 
 ```json
 { "name": "gauge", "color": [0.9, 0.9, 0.88],
   "shape": { "op": "difference", "children": [
     { "op": "cylinder", "radius": 0.03, "height": 0.01, "rotate": [90, 0, 0] },
     { "op": "sphere", "radius": 0.004, "at": [0, 0, 0.006], "color": [0.7, 0.03, 0.02] }] },
-  "paint": [{ "op": "polar_array", "count": 12, "axis": "z", "color": [0.02, 0.02, 0.02],
-    "child": { "op": "box", "size": [0.0015, 0.006, 0.02], "at": [0, 0.024, 0] } }] }
+  "paint": [{ "op": "box", "size": [0.0015, 0.006, 0.02], "at": [0, 0.024, 0], "color": [0, 0, 0] }] }
 ```
 
 - A shape that cuts colors the faces it cuts. Rounding by `smooth` belongs to the part, or to a `color`
   on the `union` itself.
-- `paint` is for marks, bands, and labels, level with the surface and sharp at any `resolution`. Its shapes
-  have to reach through the surface; later ones cover earlier ones. One that ends level with an edge
-  also colors the face around it as deep as it reaches in; 0.00001 is enough there.
+- `paint` is level with the surface. Its shapes have to reach through that; later ones cover earlier ones.
+  One that ends level with an edge also colors the face around it as deep as it reaches in; 0.00001 is
+  enough there.
 - `metallic`, `roughness`, `emissive` may go with the `color`; the first two default to those of the part.
 
 ## Reading the result
 
-- Every part is one closed (watertight) surface, close to its exact shape, unless `shells` counts
-  several, such as floating pieces or sealed cavities, `watertight` is `false`, or `max_deviation`
-  tells how far the mesh is off.
-- Parts of the same size are told together, with the `centers` of their boxes. `unchanged` lists parts that are as
-  in the last build.
-- `colors`: what each `paint` and colored cut covers on the finished surface, so do not probe it again.
-  Areas of the same size are together, with the size of `each`, or length and width as `flat` if they do
-  not lie along the axes. `pattern` has the center of the `first`, or the middles of its short sides if
-  `flat`, and even steps to `count` places, less those in `without`. Else `centers` or `ends` list them.
-- `texts`: the box around each text that is seen, so on a flat face `min` to `max` has its depth or
-  height, the width of upright strokes, and the smallest `gap` between letters. Do not probe these.
-- Compare `size`, `min`, `max`, `volume` with what you intended. For the rest, prefer `measure` to
-  computing: `outlines` for points that a side view should go through, `relief` for the depth and width
-  of grooves and how far eyes stand out. Coordinates are those of the model with every joint at 0.
+- `min` and `max` are corners of the box around a part, with every joint at 0. Parts of the same size are
+  told together, with the `centers` of their boxes. `unchanged` lists parts that are as in the last build.
+- Every part is one closed (watertight) surface, close to its exact shape, unless `shells` counts several,
+  such as floating pieces or sealed cavities, `watertight` is `false`, or `max_deviation` tells how far off it is.
+- `colors` tells what each `paint` and colored cut covers, and `texts` the box around each text and the
+  smallest `gap` between letters; do not measure these again. Areas of the same size are together: `each`, or
+  length and width as `flat` if they do not lie along the axes, with a `pattern` of even steps from the center
+  of the `first`, less those in `without`, or `centers`, or the `ends` of flat ones.
+- Use `measure` instead of computing or writing scripts. Tell it what you want, as with `expect`: what is
+  right is then only counted, and the rest told in detail.
 
 ## Moving parts
 
 Model everything assembled; that pose is 0 for every joint. `parent` names the part that carries this
 one, and `joint` says how it moves on it. The topics tell the rest.
 
-## Topic `lofts`: smooth bodies through cross-sections
-
-Bodies such as mice, bottles, handles, hulls, and ducts.
+## Topic `lofts`: smooth bodies through cross-sections, such as mice, bottles, handles, hulls
 
 `{ "op": "loft", "sections": [{ "z": -0.05, "round": true }, { "z": 0, "points": [[x, y], ...] }, ...] }`
 
@@ -174,12 +136,60 @@ Bodies such as mice, bottles, handles, hulls, and ducts.
   end next to an outline with a hollow, as of a horse's head, has a crease: `inflate` such outlines instead.
 - For a flat side along Z, let sections by `points` go about as far below the widest place as
   above it, and `intersect` with a box: outlines that are low there have sharp sides.
-- `measure` tells the `hollows` of its `outlines`, and the `smoothness`, also of a shape from `shapes`
-  before it is cut, or of a part `except` within a `margin` of its `"cuts"`.
+- To find the best ends, `widest`, or `round`, make them `parameters` and use `try` of `measure`.
+- `outlines` of `measure` takes `{ "shape": "body", "along": "x", "points": [[z, y], ...], "within": 0.0001 }` and tells how
+  far the outline seen along that axis is `most_off` from points that it should go through, the numbers of those `beyond`
+  `within`, with how far it goes past them, below 0 if it falls short, and the deepest `hollows`, where it bends
+  inward by more than `within`, wanted or not. Along y, points are `[x, z]`, along z `[x, y]`. `part` instead of
+  `shape` asks about a part, with what hides its outline.
+- `smoothness` takes `{ "shape": "body", "apart": 0.002, "at_most": 25 }` and tells the most that the surface `turn`s, in
+  degrees, between places that far apart along it, the worst `spots` as `[x, y, z, turn]`, and the `edges`, where it
+  jumps. `"box": [[x, y, z], [x, y, z]]` limits it. Ask about the `shape` before it is cut, or about a `part` with
+  `"except": ["cuts"]` for all that is subtracted, strips, and domes, or names of `shapes` used in it, or boxes,
+  with a `margin` around them.
+## Topic `inflate`: smooth bodies from a side view, such as animals, heads, cushions, leaves
 
-## Topic `motion`: joints and animation
+`{ "op": "inflate", "points": [[x, y, "curve"], ...], "thickness": 0.02 }` swells from a closed outline, smooth
+for any one, also hollow ones, round at the outline, and symmetric about z = 0. `thickness` is the largest one, or a
+list `[[x, y, thickness], ...]` of the full thickness along Z at places inside, a few of which are enough;
+between them it changes smoothly. Where it joins something or is cut flat, let the outline go on beyond that.
 
-For anything that moves; the other topics on moving parts build on it.
+`measure` tells with `outlines` how far the side view is from points that it should go through, and the `smoothness`
+as in topic `lofts`.
+
+## Topic `surfaces`: knobs, labels, eyes, pits, grooves, and seams on curved or slanted surfaces
+
+Do not offset copies of a body for these. Wrap them in `mirror` for both sides.
+
+- `"on": { "shape": "body", "from": [x,y,z], "to": [x,y,z] }` puts any shape onto the surface of another
+  one, where the line first meets it. Its origin is then that place and +Y points away from the surface, and `at` and
+  `rotate` count from there. With `"up": "line"`, +Y points back along the line instead, which overhangs on
+  slanted surfaces. On walls, -Z points up: text and `extrude` stand upright there with `"rotate": [-90, 0, 0]`.
+- `{ "op": "strip", "surface": "head", "points": [[0.005, 0.06, 0.01], [-0.002, 0.05, 0.012], [0, 0.04, 0.01]],
+  "width": 0.0015, "height": 0.001 }` runs smoothly through the closest places on the surface, which `notes`
+  tell if they are farther away than `width`, and reaches `height` out of it and as deep into it: subtract it
+  for a groove as deep all along, or add it for a ridge. `ends` are `"round"` or `"flat"`; `round` rounds the
+  long edges. Points at the outline of a side view lead it around the edge.
+- `{ "op": "dome", "surface": "head", "from": [0.008, 0.047, 0.05], "to": [0.008, 0.047, 0], "width": 0.003,
+  "height": 0.0009 }` is an eye, where the line first meets the surface: a circle of `width` as seen along the
+  line, also on a slant, that stands out `height` in the middle. Add it. With `depth` instead of `height` it is a
+  pit to subtract.
+- Two cells of `resolution` across are enough for strips and domes.
+- `relief` of `measure` takes `{ "shape": "head", "from": [x,y,z], "to": [x,y,z] }`, with the shape uncut and a line
+  into the middle of a pit, groove, eye, or mark, and tells its `height` over the shape along the line, below 0
+  if it is cut in, the `most` around there, and `width` and `length`, the shortest and longest way across
+  as seen along the line.
+
+## Topic `text`: letters and numbers, raised, engraved, or painted
+
+`{ "op": "text", "text": "AB 1", "size": 0.01, "height": 0.001 }` stands on y = 0, reads from +Z, and is centered
+on x = 0, or has its `"left"` or `"right"` end there by `align`. `size` is the height of capitals, `height` is along
+Z, centered: put half of it into a face to raise the text, subtract it to engrave, or use it in `paint`. On flat
+faces it is exact at any `resolution`, even if tiny. Letters take about 0.65 `size` each, `bold` capitals 0.85;
+`spacing` adds to that, `\n` starts a line. Strokes are 0.13 `size` wide, or 0.2 if `bold`. Latin, Greek, and
+Cyrillic only. For curved or slanted surfaces see `on` in topic `surfaces`.
+
+## Topic `motion`: joints and animation; for anything that moves, also with the topics below
 
 ```json
 "parts": [
@@ -209,6 +219,19 @@ For anything that moves; the other topics on moving parts build on it.
   and release that follows sin² is `[[0, 0], [0.5, 2], [1, 0]]`), `step` (jumps). To loop, end in the starting pose or on whole turns.
 - `"wave": { "center": 0, "swing": 25, "cycles": 2, "phase": "=180 * i" }` instead of `keys` swings
   as `center + swing * sin(...)`, with whole `cycles` per clip.
+- Motion along a curve or by a formula of the time: topic `routes`.
+- Do not compute keys that follow from others: see `reach`, `linkages`, `gears`, `threads`.
+- Tools call the animation `<recipe name>.<animation name>`. Look at it with `render`, then call
+  `check_motion`, with the animation for collisions in it, and without for how far each joint can go; set
+  `limits` to that. `touches` gives the exact value at which parts meet, such as a hammer and its
+  bell, for the keys.
+- Parts may overlap where they turn on each other if one of them is round about the axis there, like a
+  pin in a hole. Separate others that `overlaps_at_rest` lists.
+- In exported files a part with a joint is beside its parent, on an empty node that moves; one without
+  is inside the node of its parent. Files follow the exact motion, also between keys.
+
+## Topic `routes`: move along a curve or by a formula of the time
+
 - **Formulas** of the time `t`, in seconds, instead of keys: `"formula": "=90 * sin(180 * t)"` is the value of a
   joint. A part without a `joint` is led with its `point` to a place, in model coordinates, and takes
   along what it carries:
@@ -219,21 +242,10 @@ For anything that moves; the other topics on moving parts build on it.
   `distance: "=..."`. `ahead` is the direction of the part that points along the curve; it stays upright.
 - `parameters` next to `tracks` may depend on `t` and each other: `"parameters": { "s": "=0.2 * t", "a": "=clamp(s
   / 0.05 * 180 / pi, 0, 180)" }` for a way made of pieces.
-- Do not compute keys that follow from others: `reach` moves a point and works out the joints,
-  `pin` makes linkages follow, `geared` gears and belts, a `screw` joint advances as it turns;
-  see the topics.
-- Tools call the animation `<recipe name>.<animation name>`. Look at it with `render`, then call
-  `check_motion`, with the animation for collisions in it, and without for how far each joint can go; set
-  `limits` to that. `touches` gives the exact value at which parts meet, such as a hammer and its
-  bell, for the keys.
-- Parts may overlap where they turn on each other if one of them is round about the axis there, like a
-  pin in a hole. Separate others that `overlaps_at_rest` lists.
-- In exported files a part with a joint is beside its parent, on an empty node that moves; one without
-  is inside the node of its parent. Files follow the exact motion, also between keys.
+- `paths` of `measure` takes `{ "part": "car", "point": [x, y, z], "times": [0, 0.5] }` and tells where the point is
+  then, and how far the part has `turned`, whole turns included, as axis times degrees.
 
-## Topic `reach`: say where, not how far each joint turns
-
-Arms, legs, and tools that go to a place or walk.
+## Topic `reach`: arms, legs, and tools: say where they go, not how far each joint turns
 
 ```json
 { "part": "hand", "reach": { "point": [0, 0.14, 0.18], "aim": { "axis": [0, -1, 0] },
@@ -260,9 +272,7 @@ Arms, legs, and tools that go to a place or walk.
   limits, or if joints would have to jump, as when passing right over a turntable's axis; add keys
   that lead around it.
 
-## Topic `linkages`: `pin`
-
-Cranks, pistons, bar linkages, hydraulic cylinders, pins in slots, parts on two parallel arms.
+## Topic `linkages`: `pin`, for cranks, pistons, bar linkages, hydraulic cylinders, pins in slots
 
 A part hangs off one `parent`. Where a mechanism closes a loop, `pin` ties it to a second part, and
 the joints in the loop follow whatever moves one of them. Do not compute their keys:
@@ -289,9 +299,7 @@ the joints in the loop follow whatever moves one of them. Do not compute their k
   joint is at its limits. `check_motion` without an animation shows how far each joint of a
   linkage can go, with the others following (`along`).
 
-## Topic `gears`: `gear`, `rack`, `geared`
-
-Teeth and trains of gears, belts, chains.
+## Topic `gears`: `gear`, `rack`, `geared`, for trains of gears, belts, chains
 
 ```json
 { "name": "pinion", "joint": { "type": "revolute", "axis": "z" },
@@ -336,9 +344,7 @@ Teeth and trains of gears, belts, chains.
   `"keys": [[0, 0]]`. The teeth of the ring are `sun + 2 * planet`, and for even spacing
   `sun + ring` must be divisible by the number of planets.
 
-## Topic `threads`: `thread`, `coil`, `screw`
-
-Bolts, nuts, screw caps, lead screws, springs, augers.
+## Topic `threads`: `thread`, `coil`, `screw`, for bolts, nuts, screw caps, lead screws, springs, augers
 
 ```json
 { "name": "bolt", "shape": { "op": "union", "children": [
@@ -366,7 +372,10 @@ Bolts, nuts, screw caps, lead screws, springs, augers.
 - `starts` is the number of ridges side by side, and the way per turn is `pitch * starts`.
   `"left": true` for left-hand threads.
 - Parts with threads get the `resolution` they need by themselves. On parts over 0.1 m with small
-  threads that takes some seconds. `measure` tells with `facing` how loose a fit is at most.
+  threads that takes some seconds. 
+- `facing` of `measure` tells how loose a fit is: `{ "part": "nut", "to": "bolt", "box": [[x, y, z], [x, y, z]] }` is how
+  far the surface of `part` is from `to` where that is in front of it, `farthest` and `median`. Flat `ends` that
+  `to` goes through are apart.
 - A `screw` joint turns and advances at once: keys and `limits` are degrees, and it finds the way per
   turn in the thread of its part, or takes `pitch` in meters, negative for left-hand. Positive turns
   advance along `axis`, unless the thread is left-hand.
@@ -382,8 +391,6 @@ Bolts, nuts, screw caps, lead screws, springs, augers.
 
 ## Topic `held`: pick up, carry, put down
 
-Things that a hand or gripper takes along.
-
 ```json
 { "part": "cup", "held": [ { "by": "hand", "from": 0.7, "to": 2.1 } ] }
 ```
@@ -398,9 +405,7 @@ Things that a hand or gripper takes along.
   the closest other part. Both should be about 0, or the part jumps along at a distance or floats.
 - When a clip loops, things snap back to where they started, unless you bring them back.
 
-## Topic `vessels`: pots, bottles, spouts
-
-Hollow things with even walls, and what opens into them.
+## Topic `vessels`: pots, bottles, spouts, and other hollow things with even walls
 
 ```json
 { "op": "revolve", "points": [[0, 0], [0.042, 0, 0.002], [0.062, 0.012, "curve"],
@@ -413,11 +418,11 @@ Hollow things with even walls, and what opens into them.
 - A spout or hollow handle is a `tube` with a list of radii. Join it full to the solid pot, then
   subtract the inside of the pot and a second tube with smaller radii that reaches a little farther at
   both ends.
-- Hollow glass only where the real thing is hollow. `measure` tells the `capacity` and the thinnest wall.
+- Hollow glass only where the real thing is hollow.
+- `capacity` of `measure` takes `{ "parts": ["pot"], "level": 0.08 }` and tells how much water the parts hold, without the
+  lid, filled up to there or until they run over.
 
-## Topic `textures`: patterns and images
-
-Wood, bricks, fabric, image files. Not for marks, labels, and fields of one color: `paint` draws them.
+## Topic `textures`: patterns such as wood, bricks, fabric, and image files; `paint` is for marks
 
 `"texture": { "pattern": "wood", "size": 0.3, "colors": [[r,g,b],[r,g,b]] }`, or `{ "image": "label" }`
 from `image_import`. The `color` of the part multiplies it.
@@ -428,9 +433,7 @@ from `image_import`. The `color` of the part multiplies it.
   bordered square, `bricks` 6 rows, `wood` 4 planks, `weave` 8x8 threads; also `noise`, `brushed`.
 - It does not go on areas with a `color` of their own, such as `paint`.
 
-## Topic `meshes`: shapes from files
-
-Only to cut or join STL, GLB, or Collada files that you were given.
+## Topic `meshes`: cut or join STL, GLB, or Collada files that you were given
 
 `{ "op": "mesh", "name": "engine" }` uses a mesh brought in with `mesh_import`. It works
 anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `rotate`, `scale`.
@@ -441,10 +444,9 @@ anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `r
 - Materials, colors and UVs are not carried over. Leaky meshes work, but holes get capped.
 - To modify only one area, `intersect` and `difference` with boxes to split the mesh into parts.
 
-## Topic `robots`: animate what is not from a recipe
+## Topic `robots`: animate joints of an imported URDF robot with `animation_set`
 
-Joints of an imported URDF robot, with `animation_set`. It replaces an animation of the same name; no
-`tracks` deletes it. Names or ids are those of `scene_list`.
+An animation of the same name is replaced; no `tracks` deletes it. Names or ids are those of `scene_list`.
 
 - `{ "joint": name, "keys": [[seconds, value], ...], "ease": "linear" }`, or `wave` as in topic `motion`.
 - `{ "link": name, "reach": { "point": [x,y,z], "keys": [[seconds, [x,y,z]], ...],

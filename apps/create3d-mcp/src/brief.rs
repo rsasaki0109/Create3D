@@ -80,41 +80,19 @@ pub fn line(solid: &[LineSolid], tolerance: f64) -> Value {
     pieces.into()
 }
 
-/// Lines that go through surfaces where they should, which need not be told one by one.
-#[derive(Default)]
-pub struct Met {
-    count: usize,
-    most_off: f64,
-}
-
-impl Met {
-    /// Compare where a line of some length goes through surfaces first.
-    pub fn is_met(
-        &mut self,
-        solid: &[LineSolid],
-        expected: &[f64],
-        length: f64,
-        within: f64,
-    ) -> bool {
-        // Where it starts or ends inside is no surface.
-        let inside = |at: &f64| *at > length * 1e-9 && *at < length * (1.0 - 1e-9);
-        let found = solid.iter().flat_map(|piece| piece.from_to);
-        let mut found: Vec<f64> = found.filter(inside).collect();
-        found.sort_by(f64::total_cmp);
-        let missing = found.len() < expected.len() || (expected.is_empty() && !found.is_empty());
-        let off = expected.iter().zip(&found).map(|(a, b)| (a - b).abs());
-        let off = off.fold(0.0, f64::max);
-        let met = !missing && off <= within;
-        if met {
-            self.count += 1;
-            self.most_off = self.most_off.max(off);
-        }
-        met
+/// How far a line of some length is at most from going first through surfaces where it is expected
+/// to. None if there are fewer surfaces, or any where none are expected.
+pub fn most_off(solid: &[LineSolid], expected: &[f64], length: f64) -> Option<f64> {
+    // Where it starts or ends inside is no surface.
+    let inside = |at: &f64| *at > length * 1e-9 && *at < length * (1.0 - 1e-9);
+    let found = solid.iter().flat_map(|piece| piece.from_to);
+    let mut found: Vec<f64> = found.filter(inside).collect();
+    found.sort_by(f64::total_cmp);
+    if found.len() < expected.len() || (expected.is_empty() && !found.is_empty()) {
+        return None;
     }
-
-    pub fn told(&self) -> Option<Value> {
-        (self.count > 0).then(|| json!({ "count": self.count, "most_off": self.most_off }))
-    }
+    let off = expected.iter().zip(&found).map(|(a, b)| (a - b).abs());
+    Some(off.fold(0.0, f64::max))
 }
 
 /// Parts with the same measurements, such as the legs of a table, are told once, with the
@@ -221,19 +199,17 @@ mod tests {
     }
 
     #[test]
-    fn lines_that_are_as_expected_are_counted() {
+    fn lines_are_compared_with_what_is_expected() {
         let wall = [solid("cup", 0.0, 1.0), solid("cup", 3.0, 4.0)];
-        let mut met = Met::default();
-        assert!(met.is_met(&wall, &[1.0, 3.01], 10.0, 0.02));
-        assert!(met.is_met(&wall, &[1.005, 3.0, 4.0], 10.0, 0.02));
-        assert!(!met.is_met(&wall, &[1.05], 10.0, 0.02));
-        assert!(!met.is_met(&wall, &[1.0, 3.0, 4.0, 5.0], 10.0, 0.02));
-        assert!(!met.is_met(&wall, &[], 10.0, 0.02));
-        assert!(met.is_met(&[], &[], 10.0, 0.02));
-        let told = met.told().expect("three lines");
-        assert_eq!(told["count"], 3);
-        assert!((told["most_off"].as_f64().expect("number") - 0.01).abs() < 1e-9);
-        assert!(Met::default().told().is_none());
+        let off = |solid: &[LineSolid], expected: &[f64]| most_off(solid, expected, 10.0);
+        let near = |off: Option<f64>, wanted: f64| {
+            assert!((off.expect("met") - wanted).abs() < 1e-9, "{off:?}");
+        };
+        near(off(&wall, &[1.0, 3.01]), 0.01);
+        near(off(&wall, &[1.005, 3.0, 4.0]), 0.005);
+        assert_eq!(off(&wall, &[1.0, 3.0, 4.0, 5.0]), None);
+        assert_eq!(off(&wall, &[]), None);
+        near(off(&[], &[]), 0.0);
     }
 
     #[test]

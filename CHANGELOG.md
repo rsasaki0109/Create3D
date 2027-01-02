@@ -22,6 +22,8 @@ AI agents can model without Blender.
 - **Cross-sections by dimensions** — `through` in the `sections` of a `loft` takes the top and a width or two instead of all points of the outline
 - **No folds at rims** — triangles that were folded over where a pit runs out of a surface are gone
 - **Ends of lofts** — a round end with a tip of your own no longer makes a hump next to it, and `round` takes a number for blunter or more pointed ends
+- **Less to read for agents** — the recipe reference comes with its topics in one answer, and the basics are a third shorter; `measure` takes what is wanted, such as the largest `turn` or a gap's limits, and tells what is as wanted in one number
+- **Comparing values** — `try` in `measure` takes values for parameters of a recipe and answers questions about its `shapes` for all combinations in one table, without changing the model
 - **Hollows of outlines** — `outlines` in `measure` tells where an outline bends inward, how deep and how long
 - **Clean rims** — the rims of pits and holes in slanted surfaces are round, without spikes and folds, and most parts need fewer triangles
 - **Joints and animation** — recipe parts take a `parent` and a `joint`, `repeat` builds copies that move on their own, and `animations` move them by keyframes or waves. GLB and USD exports play; URDF robots can be animated too

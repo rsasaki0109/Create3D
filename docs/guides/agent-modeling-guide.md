@@ -44,14 +44,14 @@ Neither version makes network connections of its own. The agent sees the picture
 
 | Tool | Purpose |
 |---|---|
-| `recipe_reference` | Recipe format; the agent reads the basics first, and topics such as `gears` or `linkages` when a model needs them |
+| `recipe_reference` | Recipe format; the basics, and topics such as `gears` or `linkages` when a model needs them |
 | `model_build` | Build or update a model; returns measurements and an image |
 | `model_set_parameters` | Change parameters and rebuild |
 | `model_get` | Read a model's recipe back |
 | `scene_list`, `entity_transform`, `entity_delete` | Arrange the scene |
 | `render` | Look from any angle, zoom in with `focus`, or see an animation at several times |
 | `check_motion` | Find parts that collide when joints move, and how far each joint can go |
-| `measure` | Smallest gap between parts with all that is attached to them, also during an animation; the loosest place where two parts face each other; outer size; thinnest wall; material along a line; how much a vessel holds |
+| `measure` | Smallest gap between parts with all that is attached to them, also during an animation; the loosest place where two parts face each other; outer size; thinnest wall; material along a line; how much a vessel holds. What is as the agent wanted comes in one number, and `try` compares values of parameters in a table |
 | `animation_set` | Animate joints that did not come from a recipe, such as a URDF robot's |
 | `mesh_import` | Bring in GLB/glTF, STL, or Collada (or a scene entity) to cut, join, or hollow in recipes |
 | `image_import` | Make a PNG or JPEG usable as a part's texture |

@@ -14,9 +14,9 @@ use c3d_core::parallel::parallel_map;
 use c3d_core::EntityId;
 use c3d_render_cpu::Surface;
 use c3d_scene_doc::SceneDoc;
-use c3d_solid::{MeshField, Part, Shape, SolidError};
+use c3d_solid::{MeshField, Part, Recipe, Shape, SolidError};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Map, Value};
 
 use crate::cloud::{Cloud, Search};
 use crate::error::{ProjectError, ProjectResult};
@@ -299,6 +299,8 @@ pub struct Measure<'a> {
     skipped: Vec<String>,
     /// Those that were asked for.
     shapes: RefCell<HashMap<String, Rc<NamedShape>>>,
+    /// A recipe with other parameters than the model has, for its shapes.
+    tried: Option<Recipe>,
 }
 
 /// One of the `shapes` of a recipe.
@@ -424,11 +426,47 @@ impl Project {
             bodies,
             skipped,
             shapes: RefCell::default(),
+            tried: None,
         })
     }
 }
 
 impl Measure<'_> {
+    /// Measure named shapes as if their model had other parameters. The project, its parts, and
+    /// what is measured on them stay as they are. Each call starts from the parameters of the model.
+    pub fn try_parameters(&mut self, parameters: &Map<String, Value>) -> ProjectResult<()> {
+        let mut found = Vec::new();
+        let mut known = Vec::new();
+        for name in self.project.model_names()? {
+            let recipe = self.project.model_recipe(&name)?;
+            if parameters.keys().all(|p| recipe.parameters.contains_key(p)) {
+                found.push(recipe);
+            } else {
+                known.extend(recipe.parameters.keys().cloned());
+            }
+        }
+        let names: Vec<_> = parameters.keys().map(String::as_str).collect();
+        let names = names.join("`, `");
+        if found.len() > 1 {
+            return Err(fail(format!("several models have parameters `{names}`")));
+        }
+        let Some(mut recipe) = found.pop() else {
+            return Err(fail(format!(
+                "no model has parameters `{names}`, only {}; give what should vary a name in \
+                 `parameters` of the recipe and use it as \"=name\"",
+                if known.is_empty() {
+                    "none".into()
+                } else {
+                    known.join(", ")
+                }
+            )));
+        };
+        recipe.parameters.extend(parameters.clone());
+        self.shapes.get_mut().clear();
+        self.tried = Some(recipe);
+        Ok(())
+    }
+
     fn find(&self, name: &str) -> ProjectResult<&Body> {
         find(&self.bodies, &self.skipped, name)
     }
@@ -814,7 +852,11 @@ impl Measure<'_> {
         let (short, mut known) = (short.unwrap_or(name), Vec::new());
         let mut found = Vec::new();
         for other in self.project.model_names()? {
-            let recipe = self.project.model_recipe(&other)?;
+            let tried = self.tried.as_ref().filter(|tried| tried.name == other);
+            let recipe = match tried {
+                Some(recipe) => recipe.clone(),
+                None => self.project.model_recipe(&other)?,
+            };
             known.extend(recipe.shapes.keys().cloned());
             if model.is_none_or(|model| model == other) && recipe.shapes.contains_key(short) {
                 found.push((other, recipe));
@@ -2162,6 +2204,36 @@ mod tests {
             .shape_smoothness("n.ball", &asked(None, None))
             .expect("n");
         near(far.spots[0].at[0], 0.5, 0.05);
+    }
+
+    #[test]
+    fn shapes_are_measured_with_other_parameters() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        let recipe = Recipe::from_value(json!({
+            "name": "m", "resolution": 32, "parameters": { "r": 0.05, "x": "=2 * r" },
+            "shapes": { "ball": { "op": "sphere", "radius": "=r", "at": ["=x", 0, 0] } },
+            "parts": [{ "name": "ball", "shape": "ball" }]
+        }));
+        project
+            .build_model(&mut UlidGenerator::new(), &recipe.expect("recipe"))
+            .expect("build");
+        let mut measure = project.measure().expect("measure");
+        let enter = |measure: &Measure| {
+            let line = measure.shape_line("ball", DVec3::ZERO, DVec3::X);
+            line.expect("line").solid[0].from_to[0]
+        };
+        near(enter(&measure), 0.05, 1e-9);
+        let set = |name: &str, value: f64| Map::from_iter([(name.to_string(), json!(value))]);
+        measure.try_parameters(&set("r", 0.08)).expect("r");
+        near(enter(&measure), 0.08, 1e-9);
+        // From the start again.
+        measure.try_parameters(&set("x", 0.3)).expect("x");
+        near(enter(&measure), 0.25, 1e-9);
+        let unknown = measure.try_parameters(&set("y", 1.0)).expect_err("y");
+        assert!(unknown.to_string().contains("only r, x"), "{unknown}");
+        let kept = project.model_recipe("m").expect("recipe");
+        assert_eq!(kept.parameters["r"], json!(0.05));
     }
 
     #[test]
