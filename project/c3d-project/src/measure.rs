@@ -1075,7 +1075,7 @@ impl Measure<'_> {
         }
         relief::relief(height, along, (high - low).length() * scale).ok_or_else(|| {
             fail(format!(
-                "nothing stands out of `{name}` there or is cut into it"
+                "the surface is level with `{name}` there, so nothing stands out of it or is cut into it"
             ))
         })
     }

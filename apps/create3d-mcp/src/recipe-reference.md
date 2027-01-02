@@ -121,8 +121,8 @@ one, and `joint` says how it moves on it. The topics tell the rest.
 - **Bodies with two equal sides** need no points: `{ "z": 0, "through": [[0, 0.036], [0.018, 0.033],
   [0.030, 0.012]] }` is an oval through the top at x = 0 and one or two places on the +x side, the last one
   near its widest. Give what you know; it is met to about 0.01 mm. It goes as far down as up, or to a
-  second place at x = 0; cut it flat with a box. It is widest at the height `widest`; if left out, at
-  one that suits all sections, which mostly is smooth, also at ends with `"round": true`. With a higher
+  second place at x = 0; cut it flat with a box. `"widest": y` in a section is the height at which it
+  is widest; if left out, one that suits all sections, which mostly is smooth, also at ends with `"round": true`. With a higher
   `widest` it bulges less below the given places, and round ends have their tip higher but are sharper.
 - Otherwise give the outline by `points` at each `z` where you know it, in rising order, all with as
   many points of the same kinds, starting on the same side. Corners are joined to those of the same

@@ -1110,7 +1110,8 @@ struct ReliefArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LineArgs {
-    name: Option<String>,
+    /// A text or a number.
+    name: Option<Value>,
     shape: Option<String>,
     from: [f64; 3],
     to: [f64; 3],
@@ -1484,7 +1485,11 @@ fn compare(args: &MeasureArgs, measure: &mut Measure<'_>, finest: f64) -> ToolRe
     add("outlines", args.outlines.len(), &["most_off", "hollow"]);
     add("relief", args.relief.len(), &["height", "width"]);
     for (i, line) in args.lines.iter().enumerate() {
-        let name = line.name.clone().unwrap_or_else(|| format!("lines[{i}]"));
+        let name = match &line.name {
+            Some(Value::String(name)) => name.clone(),
+            Some(name) => name.to_string(),
+            None => format!("lines[{i}]"),
+        };
         let what = if line.expect.is_some() {
             "off"
         } else {

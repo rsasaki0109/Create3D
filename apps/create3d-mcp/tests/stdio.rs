@@ -586,13 +586,13 @@ fn what_is_as_wanted_is_told_in_a_number() {
     let table = ask(json!({ "try": { "r": [0.05, 0.08], "x": [0.2, 0.3] },
         "smoothness": [{ "shape": "ball", "apart": 0.01 }],
         "lines": [{ "name": "front", "shape": "ball", "from": [0, 0, 0], "to": [1, 0, 0] },
-            { "shape": "ball", "from": [0, 0, 0], "to": [1, 0, 0], "expect": [0.15] }] }))
+            { "name": 7, "shape": "ball", "from": [0, 0, 0], "to": [1, 0, 0], "expect": [0.15] }] }))
     .expect("table");
     let rows: Vec<Value> = table
         .lines()
         .map(|row| serde_json::from_str(row).expect("row"))
         .collect();
-    let columns = json!(["r", "x", "smoothness.turn", "front.entered", "lines[1].off"]);
+    let columns = json!(["r", "x", "smoothness.turn", "front.entered", "7.off"]);
     assert_eq!(rows[0], columns);
     assert_eq!(rows.len(), 5, "{table}");
     assert_eq!(rows[2][0], json!(0.05));
