@@ -88,11 +88,6 @@ pub fn definitions() -> Value {
         "type": "array", "items": { "type": "string" }, "description": "As in render"
     });
     let size_too = json!({ "type": "integer" });
-    let vec3 = |text: &str| {
-        json!({
-            "type": "array", "items": { "type": "number" }, "description": text
-        })
-    };
     let objects =
         |text: &str| json!({ "type": "array", "items": { "type": "object" }, "description": text });
     let tool =
@@ -163,27 +158,6 @@ pub fn definitions() -> Value {
             &["project"]
         ),
         tool(
-            "entity_transform",
-            "Place an entity, such as a whole model, relative to its parent. Omitted fields keep \
-             their value.",
-            false,
-            json!({
-                "project": project,
-                "entity": { "type": "string", "description": "Name or id" },
-                "translation": vec3("[x, y, z]"),
-                "rotation": vec3("As in recipes"),
-                "scale": vec3("[x, y, z]")
-            }),
-            &["project", "entity"]
-        ),
-        tool(
-            "entity_delete",
-            "Delete an entity and everything below it. Model recipes are kept.",
-            false,
-            json!({ "project": project, "entity": { "type": "string", "description": "Name or id" } }),
-            &["project", "entity"]
-        ),
-        tool(
             "render",
             "Render the scene from one or more angles. With `animation`, shows it at several times.",
             true,
@@ -202,19 +176,6 @@ pub fn definitions() -> Value {
             "samples": { "type": "integer", "description": "Light paths per pixel in studio. The default, 32, is denoised and mostly enough" },
             "floor": { "type": "boolean", "description": "In studio, default true" } }),
             &["project"]
-        ),
-        tool(
-            "animation_set",
-            "Animate joints that are not from a recipe, such as those of a URDF robot; scene_list \
-             shows them. Topic `robots` of recipe_reference tells the `tracks`.",
-            false,
-            json!({
-                "project": project,
-                "name": { "type": "string" },
-                "duration": { "type": "number", "description": "Seconds" },
-                "tracks": { "type": "array", "items": { "type": "object" } }
-            }),
-            &["project", "name", "duration", "tracks"]
         ),
         tool(
             "check_motion",
@@ -269,41 +230,23 @@ pub fn definitions() -> Value {
             &["project"]
         ),
         tool(
-            "mesh_import",
-            "Make a mesh usable in recipes as {\"op\": \"mesh\", \"name\": ...}. Give either `path` (.glb, .gltf, .stl, .dae) or `entity` (with everything \
-             below it, in world coordinates). The scene is unchanged.",
+            "scene_edit",
+            "What is needed less often: place or delete entities, bring in meshes and images for \
+             recipes, or URDF robots, and animate their joints. Topic `scene` of recipe_reference \
+             tells the fields of each `action`.",
             false,
             json!({
                 "project": project,
-                "name": { "type": "string" },
-                "path": { "type": "string" },
-                "entity": { "type": "string", "description": "Name or id" }
-            }),
-            &["project", "name"]
-        ),
-        tool(
-            "image_import",
-            "Make a PNG or JPEG usable in recipes as {\"texture\": {\"image\": name}}.",
-            false,
-            json!({
-                "project": project,
-                "name": { "type": "string" },
+                "action": { "type": "string", "enum": ACTIONS },
                 "path": { "type": "string" }
             }),
-            &["project", "name", "path"]
+            &["project", "action"]
         ),
         tool(
             "import_gltf",
             "Add a .glb or .gltf file to the scene as is, with materials and animations. Exported \
              files have the same surfaces as the project, so one look at the final one is enough to check \
-             it, in a new project. To modify the geometry use mesh_import.",
-            false,
-            json!({ "project": project, "path": { "type": "string" } }),
-            &["project", "path"]
-        ),
-        tool(
-            "import_urdf",
-            "Add a URDF robot to the scene with its joints.",
+             it, in a new project. To modify the geometry use `mesh_import` of scene_edit.",
             false,
             json!({ "project": project, "path": { "type": "string" } }),
             &["project", "path"]
@@ -324,6 +267,27 @@ pub fn definitions() -> Value {
     ])
 }
 
+/// What `scene_edit` does. Each is also a tool of its own, though not listed.
+const ACTIONS: [&str; 6] = [
+    "entity_transform",
+    "entity_delete",
+    "mesh_import",
+    "image_import",
+    "import_urdf",
+    "animation_set",
+];
+
+fn scene_edit(mut arguments: Value) -> ToolResult {
+    let action = arguments
+        .as_object_mut()
+        .and_then(|fields| fields.remove("action"));
+    let action = action.as_ref().and_then(Value::as_str).unwrap_or_default();
+    if !ACTIONS.contains(&action) {
+        return Err(format!("`action` must be one of {}", ACTIONS.join(", ")));
+    }
+    call(action, arguments).unwrap_or_else(|| Err(format!("there is no `{action}`")))
+}
+
 /// Run a tool. `None` means there is no tool with that name.
 pub fn call(name: &str, arguments: Value) -> Option<ToolResult> {
     Some(match name {
@@ -339,6 +303,7 @@ pub fn call(name: &str, arguments: Value) -> Option<ToolResult> {
         "image_import" => parse(arguments).and_then(image_import),
         "check_motion" => parse(arguments).and_then(check_motion),
         "measure" => parse(arguments).and_then(measure),
+        "scene_edit" => scene_edit(arguments),
         "animation_set" => parse(arguments).and_then(animation_set),
         "import_urdf" => parse(arguments).and_then(import_urdf),
         "import_gltf" => parse(arguments).and_then(import_gltf),
@@ -1008,6 +973,8 @@ struct FacingArgs {
     #[serde(rename = "box")]
     within: Option<[[f64; 3]; 2]>,
     time: Option<f64>,
+    up_to: Option<f64>,
+    at_most: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -1258,7 +1225,13 @@ fn answers(
     let facing = args.facing.iter().map(|facing| {
         let within = facing.within.map(|corners| corners.map(DVec3::from));
         let pose = clip.zip(facing.time);
-        told(measure.facing([&facing.part, &facing.to], within, pose))
+        let parts = [facing.part.as_str(), facing.to.as_str()];
+        match measure.facing(parts, within, pose, facing.up_to) {
+            Ok(report) if facing.at_most.is_some_and(|most| report.farthest <= most) => {
+                Answer::Fine(report.farthest)
+            }
+            report => told(report),
+        }
     });
     let boxes = args.boxes.iter().map(|around| {
         let parts: Vec<&str> = around.parts.iter().map(String::as_str).collect();

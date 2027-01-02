@@ -173,14 +173,21 @@ fn model_measure_adjust_export() {
         body(&again)["unchanged"],
         json!([body(&changed)["parts"][0]["name"]])
     );
+    let message = client
+        .call(
+            "scene_edit",
+            json!({ "project": project, "action": "export" }),
+        )
+        .expect_err("another tool");
+    assert!(message.contains("mesh_import"), "{message}");
     let saved = client
         .call("model_get", json!({ "project": project, "model": "plate" }))
         .expect("get");
     assert_eq!(body(&saved)["parameters"]["width"], 0.2);
 
     client
-        .call("entity_transform", json!({
-            "project": project, "entity": "plate", "translation": [0, 1, 0], "rotation": [10, 20, 30]
+        .call("scene_edit", json!({
+            "action": "entity_transform", "project": project, "entity": "plate", "translation": [0, 1, 0], "rotation": [10, 20, 30]
         }))
         .expect("transform");
     let scene = body(
@@ -708,7 +715,7 @@ fn the_reference_comes_in_parts() {
     };
     let topics = [
         "lofts", "inflate", "surfaces", "text", "motion", "routes", "reach", "linkages", "gears",
-        "threads", "held", "vessels", "textures", "meshes", "robots",
+        "threads", "held", "vessels", "textures", "meshes", "scene", "robots",
     ];
     let basics = read(json!({})).expect("basics");
     assert!(basics.contains("| `box` |") && !basics.contains("## `"));

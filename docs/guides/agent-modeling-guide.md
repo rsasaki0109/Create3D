@@ -48,14 +48,12 @@ Neither version makes network connections of its own. The agent sees the picture
 | `model_build` | Build or update a model; returns measurements and an image |
 | `model_set_parameters` | Change parameters and rebuild |
 | `model_get` | Read a model's recipe back |
-| `scene_list`, `entity_transform`, `entity_delete` | Arrange the scene |
+| `scene_list` | List models, animations, and entities |
 | `render` | Look from any angle, zoom in with `focus`, or see an animation at several times |
 | `check_motion` | Find parts that collide when joints move, and how far each joint can go |
 | `measure` | Smallest gap between parts with all that is attached to them, also during an animation; the loosest place where two parts face each other; outer size; thinnest wall; material along a line; how much a vessel holds. What is as the agent wanted comes in one number, and `try` compares values of parameters in a table |
-| `animation_set` | Animate joints that did not come from a recipe, such as a URDF robot's |
-| `mesh_import` | Bring in GLB/glTF, STL, or Collada (or a scene entity) to cut, join, or hollow in recipes |
-| `image_import` | Make a PNG or JPEG usable as a part's texture |
-| `import_gltf`, `import_urdf` | Place a GLB/glTF unchanged, or a robot with its joints |
+| `import_gltf` | Place a GLB/glTF unchanged |
+| `scene_edit` | What is needed less often: place or delete entities; bring in a GLB/glTF, STL, or Collada mesh to cut, join, or hollow in recipes, an image for textures, or a URDF robot, and animate its joints |
 | `export` | Write GLB, USDA, or an animated GIF |
 | `live_view` | Show the model in the chat, and link to a page that follows the project (packaged version only) |
 
