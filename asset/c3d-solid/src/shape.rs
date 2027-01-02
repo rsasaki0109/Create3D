@@ -1099,19 +1099,48 @@ impl Shape {
 
     fn find_used(&self, around: Place, name: &str, found: &mut Vec<Self>) {
         if self.name.as_deref() == Some(name) {
-            let shape = Self::placed(Op::Union {
-                children: vec![self.clone()],
-                smooth: Blend::default(),
-            });
-            found.push(Self {
-                at: around.at,
-                scale: around.scale,
-                ..shape.with_rotation(around.rotation)
-            });
+            found.push(self.placed_in(around));
             return;
         }
         for child in self.parts() {
             child.find_used(around.of(self), name, found);
+        }
+    }
+
+    /// Everything that is cut out of this one, and what follows its surface, as a shape.
+    pub fn cuts(&self) -> Option<Self> {
+        let mut children = Vec::new();
+        self.find_cuts(Place::HERE, &mut children);
+        let smooth = Blend::default();
+        (!children.is_empty()).then(|| Self::placed(Op::Union { children, smooth }))
+    }
+
+    fn find_cuts(&self, around: Place, found: &mut Vec<Self>) {
+        if matches!(self.op, Op::Strip(_) | Op::Dome(_)) {
+            found.push(self.placed_in(around));
+            return;
+        }
+        let inside = around.of(self);
+        let is_cut = matches!(self.op, Op::Difference { .. });
+        for (i, child) in self.parts().into_iter().enumerate() {
+            if is_cut && i > 0 {
+                found.push(child.placed_in(inside));
+            } else {
+                child.find_cuts(inside, found);
+            }
+        }
+    }
+
+    /// This one at a place.
+    fn placed_in(&self, around: Place) -> Self {
+        let shape = Self::placed(Op::Union {
+            children: vec![self.clone()],
+            smooth: Blend::default(),
+        });
+        Self {
+            at: around.at,
+            scale: around.scale,
+            ..shape.with_rotation(around.rotation)
         }
     }
 
@@ -1453,8 +1482,13 @@ impl Op {
 }
 
 /// Outward unit normal from differences at the corners of a small tetrahedron.
-pub(crate) fn normal(mut distance: impl FnMut(Vec3) -> f64, p: Vec3, step: f64) -> Vec3 {
-    [
+pub(crate) fn normal(distance: impl FnMut(Vec3) -> f64, p: Vec3, step: f64) -> Vec3 {
+    slope(distance, p, step).0
+}
+
+/// The same, and how fast the distance changes that way.
+pub(crate) fn slope(mut distance: impl FnMut(Vec3) -> f64, p: Vec3, step: f64) -> (Vec3, f64) {
+    let sum = [
         Vec3::new(1.0, 1.0, 1.0),
         Vec3::new(1.0, -1.0, -1.0),
         Vec3::new(-1.0, 1.0, -1.0),
@@ -1462,8 +1496,8 @@ pub(crate) fn normal(mut distance: impl FnMut(Vec3) -> f64, p: Vec3, step: f64) 
     ]
     .into_iter()
     .map(|d| d * distance(p + d * step))
-    .sum::<Vec3>()
-    .unit_or(Vec3::ZERO)
+    .sum::<Vec3>();
+    (sum.unit_or(Vec3::ZERO), sum.size() / (4.0 * step))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1859,8 +1893,18 @@ fn parse(
                 .collect();
             note = (!far.is_empty()).then(|| {
                 let far = far.join(", ");
-                format!("`strip` moves `points` {far} m, to the closest places on its surface")
-                    .into()
+                // The report already tells which part it is.
+                let (part, rest) = path.split_once('.').unwrap_or(("", path));
+                let path = if part.starts_with("parts[") {
+                    rest
+                } else {
+                    path
+                };
+                format!(
+                    "the `strip` at `{path}` moves `points` {far} m, to the closest places on \
+                     its surface"
+                )
+                .into()
             });
             Op::Strip(strip)
         }

@@ -130,9 +130,9 @@ impl Cells {
 }
 
 #[derive(Clone, Copy)]
-struct Crossing {
-    point: Vec3,
-    normal: Vec3,
+pub(crate) struct Crossing {
+    pub(crate) point: Vec3,
+    pub(crate) normal: Vec3,
 }
 
 const EMPTY: &str = "nothing was meshed: the shape is empty (pieces do not overlap, or a \
@@ -1189,7 +1189,7 @@ fn has_edge(samples: &[Crossing]) -> bool {
 
 /// The point closest to the planes at all crossings. In directions in which they say little,
 /// it is where `middle` is.
-fn meet(samples: &[Crossing], middle: Vec3, least: f64) -> Vec3 {
+pub(crate) fn meet(samples: &[Crossing], middle: Vec3, least: f64) -> Vec3 {
     let mut matrix = [[0.0; 3]; 3];
     let mut target = Vec3::ZERO;
     for sample in samples {

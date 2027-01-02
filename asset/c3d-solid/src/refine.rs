@@ -1,7 +1,7 @@
 //! Adds triangles where the grid was too coarse for a curve.
 //!
 //! Edges whose middle is off the surface are cut in two there, and the new vertex is put
-//! on the exact surface. This never changes how the surface is connected.
+//! on the exact surface. Edges that cross a sharp edge of the shape are turned along it.
 
 use std::collections::HashMap;
 
@@ -9,6 +9,7 @@ use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 
 use crate::local::Nearby;
+use crate::turn::{settle, turn};
 use crate::{Indexed, Vec3};
 
 /// How often an edge can be cut in two.
@@ -37,6 +38,9 @@ pub fn refine(mesh: &mut Indexed, whole: &Nearby<'_>, cell: f64) -> Vec<f64> {
     let mut shares = vec![1.0; mesh.triangles.len()];
     // Faces to look at.
     let mut open = bent(mesh);
+    turn(mesh, &mut shares, &open, whole, cell);
+    settle(mesh, &open, whole, cell);
+    turn(mesh, &mut shares, &open, whole, cell);
     for _ in 0..ROUNDS {
         let mut sides: Vec<(Edge, u32)> = Vec::with_capacity(open.len() * 3);
         for face in &open {
@@ -69,6 +73,8 @@ pub fn refine(mesh: &mut Indexed, whole: &Nearby<'_>, cell: f64) -> Vec<f64> {
         let touched = |face: &u32| mesh.triangles[*face as usize].iter().any(is_new);
         open.retain(touched);
         open.extend(old as u32..mesh.triangles.len() as u32);
+        turn(mesh, &mut shares, &open, whole, cell);
+        settle(mesh, &open, whole, cell);
     }
     shares
 }
@@ -139,15 +145,14 @@ fn middle(
         // The surface on both sides, as planes.
         let planes = across.map(|way| {
             let p = place + way * (cell * ASIDE);
-            let normal = shape.normal(p, step);
-            (normal, normal.dot(p) - shape.distance(p))
+            let (normal, off) = shape.plane(p, step);
+            (normal, normal.dot(p) - off)
         });
         let [(n, d), (m, e)] = planes;
         let cosine = n.dot(m);
         let (n_off, m_off) = (d - n.dot(place), e - m.dot(place));
         let go = if cosine > SHARP {
-            let n = (n + m).unit_or(n);
-            -n * shape.distance(place)
+            (n * n_off + m * m_off) * 0.5
         } else if cosine > -SHARP {
             // The closest point on both planes.
             let scale = 1.0 / (1.0 - cosine * cosine);

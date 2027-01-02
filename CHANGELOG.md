@@ -18,7 +18,8 @@ AI agents can model without Blender.
 - **Smooth tubes** — tubes that get thinner along a bend no longer have steps in their surface
 - **Smooth hollows** — hollows with a rim rounded by `smooth` have no ripples inside, and the outer edge of a blend has no fine crease anymore
 - **Outlines, grooves, and eyes are measured** — `outlines` in `measure` tells how far an outline is from points it should go through, `relief` how deep and wide a pit or groove is, or how far an eye stands out
-- **Smoothness except around cuts** — `measure` can leave out places where named shapes are used
+- **Smoothness except around cuts** — `measure` can leave out places where named shapes are used, or `"cuts"` for everything that is subtracted and every strip and dome, with a `margin` around them
+- **Clean rims** — the rims of pits and holes in slanted surfaces are round, without spikes and folds, and most parts need fewer triangles
 - **Joints and animation** — recipe parts take a `parent` and a `joint`, `repeat` builds copies that move on their own, and `animations` move them by keyframes or waves. GLB and USD exports play; URDF robots can be animated too
 - **Pick and place** — `held` in recipe animations and `animation_set` lets a part be taken, carried, handed over, and put down; `check_motion` measures whether it was really touched and set down on something
 - **Inverse kinematics** — `reach` in recipe animations and `animation_set` takes a point of a part along a path or through walking steps, can keep a tool pointing one way, respects joint limits, and explains what is in the way when it fails

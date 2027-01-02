@@ -193,11 +193,20 @@ fn smoothness_of(
     if apart <= 0.0 || !apart.is_finite() {
         return Err(fail("`apart` must be greater than 0".into()));
     }
+    let margin = asked.margin.unwrap_or(apart * 0.5);
+    if !(0.0..f64::INFINITY).contains(&margin) {
+        return Err(fail("`margin` must be 0 or more".into()));
+    }
     let sorted = |[a, b]: [DVec3; 2]| (a.min(b), a.max(b));
     let (mut except, mut cuts) = (Vec::new(), Vec::new());
     for one in &asked.except {
         match one {
             Except::Box(corners) => except.push(sorted(*corners)),
+            Except::Cuts => {
+                // Or the shape that is called that.
+                let all = exact.and_then(|(shape, _)| shape.used("cuts").or_else(|| shape.cuts()));
+                cuts.push(all.ok_or_else(|| fail(format!("nothing is cut out of `{name}`")))?);
+            }
             Except::Shape(cut) => {
                 let used = exact.and_then(|(shape, _)| shape.used(cut));
                 cuts.push(used.ok_or_else(|| {
@@ -226,7 +235,7 @@ fn smoothness_of(
             .map_or((DVec3::NEG_INFINITY, DVec3::INFINITY), sorted),
         except,
         away: if cuts.is_empty() { None } else { Some(&away) },
-        margin: apart * 0.5,
+        margin,
     };
     smoothness(name, mesh, world, apart, &limits)
         .ok_or_else(|| fail(format!("`{name}` has no surface there")))
@@ -266,6 +275,8 @@ pub struct Smoothness {
     pub within: Option<[DVec3; 2]>,
     /// What does not count.
     pub except: Vec<Except>,
+    /// How far around shapes that do not count nothing does. Half of `apart` if not given.
+    pub margin: Option<f64>,
 }
 
 /// Places that do not count.
@@ -273,6 +284,8 @@ pub struct Smoothness {
 pub enum Except {
     /// Everywhere that one of the `shapes` of the recipe is used in the part, and close to it.
     Shape(String),
+    /// Everywhere that something is cut out of the part or follows its surface, and close to it.
+    Cuts,
     /// Inside a box given by two corners.
     Box([DVec3; 2]),
 }
@@ -770,7 +783,7 @@ impl Measure<'_> {
         };
         let mesh = self.project.mesh_asset(mesh.asset_id)?;
         let world = world_matrix(&self.rest, body.entity).as_dmat4();
-        let by_name = |one: &Except| matches!(one, Except::Shape(_));
+        let by_name = |one: &Except| !matches!(one, Except::Box(_));
         let exact = match asked.except.iter().any(by_name) {
             true => self.project.model_shape(body.entity)?,
             false => None,
@@ -1086,7 +1099,7 @@ struct Plane {
 impl Plane {
     /// Meshes are a little uneven along thin edges, so this is not strict.
     fn holds(&self, p: DVec3, normal: DVec3) -> bool {
-        normal.dot(self.normal) > 0.998 && (p.dot(self.normal) - self.at).abs() < self.tolerance
+        normal.dot(self.normal) > 0.98 && (p.dot(self.normal) - self.at).abs() < self.tolerance
     }
 }
 
@@ -1993,6 +2006,17 @@ mod tests {
         let named = without(vec![Except::Shape("pit".into())]).expect("named");
         assert!(named.edges.is_none(), "{named:?}");
         near(named.turn, 0.08f64.to_degrees(), 0.5);
+        let cuts = without(vec![Except::Cuts]).expect("cuts");
+        assert!(cuts.edges.is_none(), "{cuts:?}");
+        near(cuts.turn, named.turn, 1e-9);
+        let far = Smoothness {
+            except: vec![Except::Cuts],
+            margin: Some(1.0),
+            ..asked(Some(0.004), None)
+        };
+        assert!(measure.smoothness("ball", &far).is_err());
+        let none = measure.smoothness("base", &far).expect_err("no cuts");
+        assert!(none.to_string().contains("nothing is cut"), "{none}");
         let around = |z: f64| {
             let at = DVec3::new(0.3, 0.0, z);
             Except::Box([at - DVec3::splat(0.012), at + DVec3::splat(0.012)])

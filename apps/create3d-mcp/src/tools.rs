@@ -256,7 +256,8 @@ pub fn definitions() -> Value {
                 "thickness": objects("{\"part\": name, ? \"within\": [x, y, z, radius]}: thinnest wall, \
                     straight through from side to side, not at corners"),
                 "smoothness": objects("{\"part\": name, ? \"apart\": meters, \"box\": as above, \
-                    \"except\": [names of the recipe's `shapes` used in it, such as cuts, or boxes]}: the most \
+                    \"except\": [\"cuts\" for all that is subtracted, strips, and domes, names of the \
+                    recipe's `shapes` used in it, or boxes], \"margin\": meters around those shapes}: the most \
                     that the surface `turn`s, in degrees, between places that far apart along it, the worst \
                     `spots`, and the `edges`, where it jumps. \"shape\" instead of \"part\" asks about one \
                     of the recipe's `shapes`, uncut"),
@@ -1028,12 +1029,13 @@ struct SmoothnessArgs {
     within: Option<[[f64; 3]; 2]>,
     #[serde(default)]
     except: Vec<ExceptArgs>,
+    margin: Option<f64>,
 }
 
 #[derive(Deserialize)]
 #[serde(
     untagged,
-    expecting = "expected the name of one of the recipe's `shapes` or a box [[x, y, z], [x, y, z]]"
+    expecting = "expected \"cuts\", the name of one of the recipe's `shapes`, or a box [[x, y, z], [x, y, z]]"
 )]
 enum ExceptArgs {
     Shape(String),
@@ -1178,6 +1180,7 @@ fn measure(args: MeasureArgs) -> ToolResult {
     add("thickness", thickness.collect());
     let smoothness = args.smoothness.iter().map(|surface| {
         let except = surface.except.iter().map(|one| match one {
+            ExceptArgs::Shape(name) if name == "cuts" => Except::Cuts,
             ExceptArgs::Shape(name) => Except::Shape(name.clone()),
             ExceptArgs::Box(corners) => Except::Box(corners.map(DVec3::from)),
         });
@@ -1185,6 +1188,7 @@ fn measure(args: MeasureArgs) -> ToolResult {
             apart: surface.apart,
             within: surface.within.map(|corners| corners.map(DVec3::from)),
             except: except.collect(),
+            margin: surface.margin,
         };
         match (&surface.part, &surface.shape) {
             (Some(part), None) => answer(measure.smoothness(part, &asked)),
