@@ -28,6 +28,7 @@ mod mend;
 mod mesher;
 mod on;
 mod outline;
+mod oval;
 mod paint;
 mod pattern;
 mod polygon;
