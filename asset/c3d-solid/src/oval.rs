@@ -132,12 +132,12 @@ pub(crate) fn oval(through: &[[f64; 2]], widest: Option<f64>) -> Result<Vec<DVec
 }
 
 /// How high up an oval without a bottom should be widest at most: at its outer place, and as
-/// far below the top as 0.6 of its half width, or it has sharp sides.
+/// far below the top as half its half width, or it has sharp sides.
 pub(crate) fn widest_at_most(through: &[[f64; 2]]) -> Option<f64> {
     let middle = || through.iter().filter(|p| p[0] == 0.0);
     let top = middle().next().filter(|_| middle().count() == 1)?[1];
     let [x, y] = *through.iter().max_by(|a, b| a[0].total_cmp(&b[0]))?;
-    Some(y.min(top - x * 0.6))
+    Some(y.min(top - x * 0.5))
 }
 
 #[cfg(test)]
