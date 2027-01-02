@@ -1230,7 +1230,14 @@ fn answers(
             Ok(report) if facing.at_most.is_some_and(|most| report.farthest <= most) => {
                 Answer::Fine(report.farthest)
             }
-            report => told(report),
+            // Both ways around look alike, but are not the same.
+            Ok(report) => {
+                let mut value = json!(report);
+                value["part"] = json!(facing.part);
+                value["to"] = json!(facing.to);
+                Answer::Told(value)
+            }
+            Err(err) => Answer::error(err),
         }
     });
     let boxes = args.boxes.iter().map(|around| {

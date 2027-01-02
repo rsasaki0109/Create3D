@@ -367,7 +367,7 @@ the joints in the loop follow whatever moves one of them. Do not compute their k
   stick out of the material, or a thin skin can stay.
 - Ridges of a rod are turned to fit its hole in another part on the same axis, wherever both are. Threads
   that cannot fit are an error.
-- `"form": "trapezoid"` is for lead screws and vises. `depth` is the height of the ridges, half of outer
+- `"form": "trapezoid"`, with flanks at 15 degrees, is for lead screws and vises. `depth` is the height of the ridges, half of outer
   minus core diameter: give it if the core diameter matters. By default it is 0.55 pitches, and 0.613
   for metric threads. Bottles and jars have lower ones: 0.0012 at a `pitch` of 0.004.
 - `starts` is the number of ridges side by side, and the way per turn is `pitch * starts`.
@@ -376,8 +376,8 @@ the joints in the loop follow whatever moves one of them. Do not compute their k
   threads that takes some seconds. 
 - `facing` of `measure` tells how loose a fit is: `{ "part": "nut", "to": "bolt", "up_to": 0.001, "at_most": 0.0003 }` is how
   far the surface of `part` is from `to` where that is in front of it, `farthest` and `median`. What is farther than
-  `up_to` belongs to no fit and only comes as `farther`; `"box": [[x, y, z], [x, y, z]]` limits it, too. Flat
-  `ends` that `to` goes through are apart.
+  `up_to` belongs to no fit and only comes as `farther`. As `part`, take the shorter one: a bolt goes on beyond
+  its nut. `"box": [[x, y, z], [x, y, z]]` limits it, too. Flat `ends` that `to` goes through are apart.
 - A `screw` joint turns and advances at once: keys and `limits` are degrees, and it finds the way per
   turn in the thread of its part, or takes `pitch` in meters, negative for left-hand. Positive turns
   advance along `axis`, unless the thread is left-hand.

@@ -570,6 +570,8 @@ fn what_is_as_wanted_is_told_in_a_number() {
         "gaps": [["ball", "box", 0.09, 0.11], ["ball", "box", 0.11, 0.12]],
         "boxes": [{ "parts": ["box"], "expect": [0.1, 0.1, 0.02] },
             { "parts": ["box"], "expect": [0.1, 0.1, 0.03] }],
+        "facing": [{ "part": "box", "to": "ball", "at_most": 0.11 },
+            { "part": "box", "to": "ball", "at_most": 0.1 }],
         "thickness": [{ "part": "box", "at_least": 0.019 }, { "part": "box", "at_least": 0.021 }],
         "smoothness": [{ "shape": "ball", "apart": 0.01, "at_most": 15 },
             { "shape": "ball", "apart": 0.01, "at_most": 5 }, { "part": "box", "at_most": 90 }]
@@ -578,6 +580,7 @@ fn what_is_as_wanted_is_told_in_a_number() {
     let found: Value = serde_json::from_str(&found).expect("json");
     for (name, number, wrong) in [
         ("gaps", 0.1, 1),
+        ("facing", 0.1084, 1),
         ("thickness", 0.02, 1),
         ("smoothness", 11.5, 2),
     ] {
@@ -587,6 +590,11 @@ fn what_is_as_wanted_is_told_in_a_number() {
         assert!((fine / number - 1.0).abs() < 0.05, "{found}");
         assert_eq!(found[name].as_array().map(Vec::len), Some(wrong), "{found}");
     }
+    let facing = &found["facing"][0];
+    assert_eq!(
+        json!([facing["part"], facing["to"]]),
+        json!(["box", "ball"])
+    );
     assert_eq!(found["boxes_as_expected"], json!([0]));
     assert_eq!(found["boxes"][0]["size"], json!([0.1, 0.1, 0.02]));
 
