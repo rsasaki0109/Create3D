@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::field::Curves;
 use crate::outline::{pieces, slopes, slopes_to, trace, turning, Cap, End, OutlinePoint};
+use crate::oval::{oval, widest_at_most};
 use crate::{MeshField, Vec3};
 
 /// Largest turn from one facet of the surface to the next, in radians.
@@ -25,6 +26,10 @@ pub(crate) struct Section {
     pub(crate) z: f64,
     #[serde(default)]
     pub(crate) points: Vec<OutlinePoint>,
+    /// Instead of points: the top, a few places beside it, and how high it is widest.
+    #[serde(default)]
+    through: Vec<[f64; 2]>,
+    widest: Option<f64>,
     /// At an end: closed round, with the tip where it is roundest if there is no point.
     #[serde(default)]
     pub(crate) round: Round,
@@ -297,6 +302,42 @@ fn evened(sections: &[Section]) -> Option<Vec<Section>> {
     Some(sections.iter().map(even).collect())
 }
 
+/// Draw the outlines that are given by a few places.
+fn drawn(sections: &[Section]) -> Result<Vec<Section>, String> {
+    let is_given = |section: &Section| !section.through.is_empty();
+    let other = |section: &Section| !is_given(section) && section.points.len() > 1;
+    let is_any = sections.iter().any(is_given);
+    // At the same height everywhere, as the surface has no needless waves then.
+    let free = sections.iter().filter(|section| section.widest.is_none());
+    let level = free
+        .filter_map(|section| widest_at_most(&section.through))
+        .min_by(f64::total_cmp);
+    let draw = |(i, section): (usize, &Section)| {
+        let mut section = section.clone();
+        if is_any && other(&section) {
+            return Err(format!(
+                "`sections` {i} has `points` and others have `through`: use one of them for all"
+            ));
+        }
+        if is_given(&section) {
+            if !section.points.is_empty() || section.round.is_on() {
+                return Err(format!(
+                    "`sections` {i}: `through` goes without `points` and `round`"
+                ));
+            }
+            let own = || widest_at_most(&section.through).and(level);
+            let widest = section.widest.or_else(own);
+            let points = oval(&section.through, widest)
+                .map_err(|message| format!("`sections` {i}: {message}"))?;
+            section.points = points.into_iter().map(OutlinePoint::curve).collect();
+        } else if section.widest.is_some() {
+            return Err(format!("`sections` {i}: `widest` goes with `through`"));
+        }
+        Ok(section)
+    };
+    sections.iter().enumerate().map(draw).collect()
+}
+
 /// Put the tips of round ends where the middles of the outlines lead.
 fn with_tips(sections: &[Section]) -> Result<Vec<Section>, String> {
     let mut found = sections.to_vec();
@@ -311,7 +352,9 @@ fn with_tips(sections: &[Section]) -> Result<Vec<Section>, String> {
         }
         if !section.round.is_on() {
             if section.points.is_empty() {
-                return Err(format!("`sections` {i} has no `points`"));
+                return Err(format!(
+                    "`sections` {i} has no `points` and nothing to go `through`"
+                ));
             }
             continue;
         }
@@ -683,10 +726,9 @@ fn evenly(line: &[DVec2], count: usize) -> Vec<DVec2> {
 
 impl Loft {
     pub(crate) fn new(sections: &[Section]) -> Result<Self, String> {
-        let sections = &with_tips(sections)?;
-        check(sections)?;
-        let evened = evened(sections);
-        let sections = evened.as_ref().unwrap_or(sections);
+        let sections = with_tips(&drawn(sections)?)?;
+        check(&sections)?;
+        let sections = &evened(&sections).unwrap_or(sections);
         let kinds = check(sections)?;
         let lines = Lines::new(sections, kinds.len());
         let last = sections.len() - 1;
@@ -1490,6 +1532,51 @@ mod tests {
                 .expect_err("too blunt")
                 .contains("blunter")
         );
+    }
+
+    #[test]
+    fn sections_are_drawn_through_a_few_places() {
+        // The body of a mouse, in cm.
+        let given = [
+            (-4.0, 3.0, None, 2.9),
+            (-2.0, 3.7, Some(3.4), 3.15),
+            (0.0, 3.6, Some(3.3), 3.0),
+            (2.0, 2.9, Some(2.6), 3.05),
+            (4.0, 2.0, None, 2.9),
+        ];
+        let sections: Vec<String> = given
+            .iter()
+            .map(|(z, top, side, half)| {
+                let side = side.map_or(String::new(), |side| format!("[1.8, {side}],"));
+                format!(r#"{{"z": {z}, "through": [[0, {top}], {side} [{half}, 1.2]]}}"#)
+            })
+            .collect();
+        let text = format!(
+            r#"[{{"z": -5.8, "round": true}}, {}, {{"z": 5.8, "round": true}}]"#,
+            sections.join(",")
+        );
+        let body = loft(&text).expect("loft");
+        for (z, top, side, half) in given {
+            let up = |x: f64| leaving(&body, Vec3::new(x, 1.2, z), Vec3::Y).1.y;
+            assert!((up(0.0) - top).abs() < 2e-3, "{z}: {}", up(0.0));
+            if let Some(side) = side {
+                assert!((up(1.8) - side).abs() < 2e-3, "{z}: {}", up(1.8));
+                assert!((up(-1.8) - side).abs() < 2e-3, "{z}: {}", up(-1.8));
+            }
+            let wide = leaving(&body, Vec3::new(0.0, 1.2, z), Vec3::X).1.x;
+            assert!((wide - half).abs() < 2e-3, "{z}: {wide}");
+        }
+        assert!(body.folds(&|p, _| p.y > 0.0).is_empty());
+        assert!(dent(&body, -5.7, 5.7) < 0.01, "{}", dent(&body, -5.7, 5.7));
+
+        let fault = |text: &str| loft(text).expect_err("a fault");
+        let oval = r#"{"z": 0, "through": [[0, 2], [2, 0]]}"#;
+        let other = fault(&format!("[{oval}, {}]", circle(1.0, 2.0)));
+        assert!(other.contains("use one of them for all"), "{other}");
+        let round = r#"{"z": 1, "through": [[0, 2], [2, 0]], "round": true}"#;
+        assert!(fault(&format!("[{oval}, {round}]")).contains("without `points` and `round`"));
+        let none = r#"{"z": 1, "round": true, "widest": 1}"#;
+        assert!(fault(&format!("[{oval}, {none}]")).contains("goes with `through`"));
     }
 
     #[test]

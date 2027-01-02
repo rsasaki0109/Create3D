@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 
+use crate::field::triangle_distance_squared;
 use crate::local::{At, Nearby};
 use crate::mesher::{meet, Crossing};
 use crate::refine::{edge, Edge};
@@ -205,6 +206,157 @@ fn moved(
     (then < now * 0.8 - WORSE).then_some((now - then, best))
 }
 
+/// Remove triangles that are still folded over, by drawing one end of an edge to the other where
+/// that leaves everything around it less turned away.
+pub(crate) fn unfold(mesh: &mut Indexed, shares: &mut Vec<f64>, whole: &Nearby<'_>, cell: f64) {
+    for _ in 0..ROUNDS {
+        let folded = folded(mesh, whole, cell);
+        if folded.is_empty() {
+            return;
+        }
+        let near: HashSet<u32> = (folded.iter())
+            .flat_map(|face| mesh.triangles[*face as usize])
+            .collect();
+        // And those around them, for the other ends.
+        let mut wide = near.clone();
+        for t in &mesh.triangles {
+            if t.iter().any(|v| near.contains(v)) {
+                wide.extend(t);
+            }
+        }
+        let mut fans: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (face, t) in mesh.triangles.iter().enumerate() {
+            for v in t.iter().filter(|v| wide.contains(v)) {
+                fans.entry(*v).or_default().push(face as u32);
+            }
+        }
+        let mut ends: Vec<(u32, u32)> = near
+            .iter()
+            .flat_map(|v| fans[v].iter().map(move |face| (*v, *face)))
+            .flat_map(|(v, face)| mesh.triangles[face as usize].map(|to| (v, to)))
+            .filter(|(v, to)| v != to)
+            .collect();
+        ends.sort_unstable();
+        ends.dedup();
+        let gains = parallel_map(&ends, |(v, to)| drawn(mesh, whole, cell, &fans, *v, *to));
+        let mut better: Vec<(f64, (u32, u32))> = (gains.into_iter().zip(ends))
+            .filter_map(|(gain, ends)| Some((gain?, ends)))
+            .collect();
+        better.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        if better.is_empty() {
+            return;
+        }
+        let mut touched = HashSet::new();
+        for (_, (v, to)) in better {
+            let faces = || fans[&v].iter().chain(&fans[&to]);
+            if faces().any(|face| touched.contains(face)) {
+                continue;
+            }
+            touched.extend(faces().copied());
+            for face in &fans[&v] {
+                for corner in &mut mesh.triangles[*face as usize] {
+                    if *corner == v {
+                        *corner = to;
+                    }
+                }
+            }
+        }
+        // What was between both ends has no area now.
+        let is_kept = |[a, b, c]: [u32; 3]| a != b && b != c && c != a;
+        let kept: Vec<bool> = mesh.triangles.iter().map(|t| is_kept(*t)).collect();
+        let mut keep = kept.iter();
+        shares.retain(|_| keep.next() == Some(&true));
+        if !mesh.labels.is_empty() {
+            let mut keep = kept.iter();
+            mesh.labels.retain(|_| keep.next() == Some(&true));
+        }
+        mesh.triangles.retain(|t| is_kept(*t));
+    }
+}
+
+/// Faces that are turned away from the surface so far that they are folded over.
+fn folded(mesh: &Indexed, whole: &Nearby<'_>, cell: f64) -> Vec<u32> {
+    let corners = |face: u32| mesh.triangles[face as usize].map(|v| mesh.positions[v as usize]);
+    let normals: Vec<Option<Vec3>> = (0..mesh.triangles.len() as u32)
+        .map(|face| normal_of(corners(face)))
+        .collect();
+    // Only next to others that look elsewhere.
+    let mut sides: HashMap<Edge, usize> = HashMap::with_capacity(normals.len() * 3 / 2);
+    let mut look = HashSet::new();
+    for (face, t) in mesh.triangles.iter().enumerate() {
+        for side in sides_of(*t) {
+            let Some(other) = sides.insert(side, face) else {
+                continue;
+            };
+            if let [Some(a), Some(b)] = [normals[face], normals[other]] {
+                if a.dot(b) < FINE - FOLDED {
+                    look.extend([face as u32, other as u32]);
+                }
+            }
+        }
+    }
+    let mut look: Vec<u32> = look.into_iter().collect();
+    look.sort_unstable();
+    let is_folded = parallel_map(&look, |face| {
+        let corners = corners(*face);
+        let middle = corners.iter().sum::<Vec3>() / 3.0;
+        turned(&whole.at(middle, cell * 0.01), cell, corners) > FOLDED
+    });
+    let mut is_folded = is_folded.into_iter();
+    look.retain(|_| is_folded.next() == Some(true));
+    look
+}
+
+/// How much better it is, in cells, to draw a vertex to one beside it, if it is.
+fn drawn(
+    mesh: &Indexed,
+    whole: &Nearby<'_>,
+    cell: f64,
+    fans: &HashMap<u32, Vec<u32>>,
+    v: u32,
+    to: u32,
+) -> Option<f64> {
+    let faces = &fans[&v];
+    let ring = |v: u32| -> HashSet<u32> {
+        let corners = fans[&v]
+            .iter()
+            .flat_map(|face| mesh.triangles[*face as usize]);
+        corners.filter(|corner| *corner != v).collect()
+    };
+    let (around, beside) = (ring(v), ring(to));
+    // Otherwise the surface would touch itself.
+    if around.len() != faces.len() || around.intersection(&beside).count() != 2 {
+        return None;
+    }
+    let label = |face: &u32| mesh.labels.get(*face as usize);
+    if faces.iter().any(|face| label(face) != label(&faces[0])) {
+        return None;
+    }
+    let at = |v: u32| mesh.positions[v as usize];
+    let far = around.iter().map(|corner| at(*corner).gap(at(v)));
+    let shape = whole.at(at(v), far.fold(0.0, f64::max) + cell * 0.01);
+    let cost = |corners: [Vec3; 3]| {
+        let [a, b, c] = corners;
+        let off = [(a, b), (b, c), (c, a)].map(|(a, b)| shape.distance((a + b) * 0.5).abs());
+        // Slivers show less.
+        let area = (b - a).cross(c - a).size() * 0.5 / (cell * cell);
+        off.iter().sum::<f64>() / cell + turned(&shape, cell, corners) * area.min(1.0)
+    };
+    let (mut now, mut then, mut left) = (0.0, 0.0, f64::INFINITY);
+    for face in faces {
+        let t = mesh.triangles[*face as usize];
+        now += cost(t.map(at));
+        if !t.contains(&to) {
+            let corners = t.map(|corner| at(if corner == v { to } else { corner }));
+            then += cost(corners);
+            left = left.min(triangle_distance_squared(&corners, at(v)));
+        }
+    }
+    // Thin things must not get shorter.
+    then += left.sqrt() / cell;
+    (then < now * 0.8 - WORSE).then_some(now - then)
+}
+
 /// Turn edges of the faces in `open`, and of those next to what is turned.
 pub(crate) fn turn(
     mesh: &mut Indexed,
@@ -387,7 +539,8 @@ mod tests {
                 turned += across.size() * 0.5;
             }
         }
-        // It was 2.25 before edges were turned and vertices moved.
-        assert!(turned < 1.5, "{turned}");
+        // It was 2.25 before edges were turned and vertices moved, and 1.3 before folds were
+        // removed.
+        assert!(turned < 0.3, "{turned}");
     }
 }

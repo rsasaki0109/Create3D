@@ -156,9 +156,14 @@ Bodies such as mice, bottles, handles, hulls, and ducts.
 
 `{ "op": "loft", "sections": [{ "z": -0.05, "round": true }, { "z": 0, "points": [[x, y], ...] }, ...] }`
 
-- Give the outline at each `z` where you know it, in rising order, all with as many points of the same
-  kinds, starting on the same side. Corners are joined to those of the same number; if all points are
-  `"curve"`, they need not be at matching places. Radii may differ.
+- **Bodies with two equal sides** need no points: `{ "z": 0, "through": [[0, 0.036], [0.018, 0.033],
+  [0.030, 0.012]] }` is an oval through the top at x = 0 and one or two places on the +x side, the last one
+  near its widest. Give what you know; it is met to about 0.01 mm. It goes as far down as up, or to a
+  second place at x = 0; cut it flat with a box. It is widest at the height `widest`; if left out, at
+  one that suits all sections, which mostly is smoothest, also at ends with `"round": true`.
+- Otherwise give the outline by `points` at each `z` where you know it, in rising order, all with as
+  many points of the same kinds, starting on the same side. Corners are joined to those of the same
+  number; if all points are `"curve"`, they need not be at matching places. Radii may differ.
 - The surface passes through every point; few sections make it smoothest. Two sections make straight
   sides, and between two equal ones it stays straight.
 - Ends are flat. `{ "z": z, "round": true }` as the first or last section closes it round like an
@@ -166,8 +171,8 @@ Bodies such as mice, bottles, handles, hulls, and ducts.
   `[x, y, "curve"]` does the same with a tip you choose, `[x, y]` makes it pointed. A number for
   `round`, also along with a tip, makes the end blunter, up to 2, or more pointed, down to 0.5. A round
   end next to an outline with a hollow, as of a horse's head, has a crease: `inflate` such outlines instead.
-- For a flat side along Z, such as the bottom of a mouse, let the sections go about as far below the
-  widest place as above it, and `intersect` with a box: outlines that are low there have sharp sides.
+- For a flat side along Z, let sections by `points` go about as far below the widest place as
+  above it, and `intersect` with a box: outlines that are low there have sharp sides.
 - `measure` tells the `hollows` of its `outlines`, and the `smoothness`, also of a shape from `shapes`
   before it is cut, or of a part `except` within a `margin` of its `"cuts"`.
 

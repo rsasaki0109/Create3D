@@ -9,7 +9,7 @@ use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 
 use crate::local::Nearby;
-use crate::turn::{settle, turn};
+use crate::turn::{settle, turn, unfold};
 use crate::{Indexed, Vec3};
 
 /// How often an edge can be cut in two.
@@ -79,6 +79,7 @@ pub fn refine(mesh: &mut Indexed, whole: &Nearby<'_>, cell: f64) -> Vec<f64> {
             settle(mesh, &open, whole, cell);
         }
     }
+    unfold(mesh, &mut shares, whole, cell);
     shares
 }
 

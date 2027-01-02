@@ -675,7 +675,7 @@ fn solid_angle(t: &[Vec3; 3], p: Vec3) -> f64 {
 }
 
 /// Closest point on a triangle by Voronoi region (Ericson).
-fn triangle_distance_squared(triangle: &[Vec3; 3], p: Vec3) -> f64 {
+pub(crate) fn triangle_distance_squared(triangle: &[Vec3; 3], p: Vec3) -> f64 {
     p.distance_squared(triangle_closest(triangle, p))
 }
 
