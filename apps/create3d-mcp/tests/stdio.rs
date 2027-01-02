@@ -485,6 +485,8 @@ fn measures_a_cup() {
                     { "shape": "round", "from": [0, 0, 0], "to": [1, 0, 0] },
                     { "shape": "round", "from": [-1, 0, 0], "to": [1, 0, 0], "expect": [0.0], "name": "off" },
                     { "from": [-0.1, 1, 0], "to": [0.1, 1, 0], "expect": [] }],
+                "outlines": [{ "part": "ball", "along": "y", "points": [[0.11, 0], [0.1, 0.0098]] }, { "points": [] }],
+                "relief": [{ "shape": "round", "from": [-1, 0, 0], "to": [1, 0, 0] }],
                 "boxes": [{}, { "parts": ["ball"] }],
                 "capacity": [{ "parts": ["cup"] }] }),
         )
@@ -509,6 +511,10 @@ fn measures_a_cup() {
     assert_eq!(found["lines"][2]["expected"], json!([0]));
     assert_eq!(found["lines"].as_array().map(Vec::len), Some(3));
     assert_eq!(found["lines_as_expected"]["count"], 1);
+    near(&found["outlines"][0]["most_off"], 0.0002, 0.05);
+    assert_eq!(found["outlines"][0]["beyond"][0][0], 1, "{found}");
+    assert!(found["outlines"][1]["error"].is_string(), "{found}");
+    near(&found["relief"][0]["height"], 0.13, 0.05);
     near(&found["capacity"][0]["volume"], 0.0003868, 0.02);
     near(&found["boxes"][0]["size"][0], 0.15, 0.01);
     near(&found["boxes"][1]["size"][1], 0.02, 0.01);

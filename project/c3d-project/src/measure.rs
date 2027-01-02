@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use c3d_animation::Clip;
 use c3d_asset_mesh::MeshAssetData;
-use c3d_core::math::{DMat4, DVec3, Vec3};
+use c3d_core::math::{DMat4, DVec2, DVec3, Vec3};
 use c3d_core::parallel::parallel_map;
 use c3d_core::EntityId;
 use c3d_render_cpu::Surface;
@@ -21,6 +21,7 @@ use crate::cloud::{Cloud, Search};
 use crate::error::{ProjectError, ProjectResult};
 use crate::interference::{motions, repeats, steps, Body};
 use crate::model::world_matrix;
+use crate::relief::{self, OutlineReport, ReliefReport};
 use crate::smoothness::{smoothness, Limits, SmoothnessReport};
 use crate::Project;
 
@@ -245,6 +246,15 @@ fn find<'a>(bodies: &'a [Body], skipped: &[String], name: &str) -> ProjectResult
 
 /// Two parts, and the solids that belong to each.
 type Sides<'a> = ([EntityId; 2], Vec<&'a Body>, Vec<&'a Body>);
+
+/// Something with an outline.
+#[derive(Debug, Clone, Copy)]
+pub enum Of<'a> {
+    /// A part of a model.
+    Part(&'a str),
+    /// One of the `shapes` of a recipe.
+    Shape(&'a str),
+}
 
 /// Where and how finely to measure how smooth a surface is.
 #[derive(Debug, Clone, Default)]
@@ -870,6 +880,77 @@ impl Measure<'_> {
         }
         solid.sort_by(|a, b| a.from_to[0].total_cmp(&b.from_to[0]));
         Ok(LineReport { solid })
+    }
+
+    /// How far the outline of a part, or of one of the `shapes` of a recipe, is from points, seen
+    /// along an axis with the number `axis`. Points have the other two coordinates: x and y along
+    /// Z, z and y along X, x and z along Y.
+    pub fn outline(
+        &self,
+        of: Of<'_>,
+        axis: usize,
+        points: &[DVec2],
+        within: f64,
+    ) -> ProjectResult<OutlineReport> {
+        let (shape, body);
+        let (field, back) = match of {
+            Of::Part(name) => {
+                body = self.find(name)?;
+                (&body.field, DMat4::IDENTITY)
+            }
+            Of::Shape(name) => {
+                shape = self.shape(name)?;
+                (&shape.field, shape.world.inverse())
+            }
+        };
+        let (low, high) = field.bounds();
+        let size = (high - low).length();
+        let scale = back.x_axis.length().recip();
+        let inside = |p: DVec2| {
+            let (from, along) = match axis {
+                0 => (DVec3::new(0.0, p.y, p.x), DVec3::X),
+                1 => (DVec3::new(p.x, 0.0, p.y), DVec3::Y),
+                _ => (p.extend(0.0), DVec3::Z),
+            };
+            let along = back.transform_vector3(along).normalize();
+            let solid = field.solid_along(back.transform_point3(from), along);
+            !solid.is_empty()
+        };
+        Ok(relief::outline(inside, points, size * scale, within))
+    }
+
+    /// What stands out of one of the `shapes` of a recipe or is cut into it, where a line first
+    /// meets the parts.
+    pub fn relief(&self, name: &str, from: DVec3, to: DVec3) -> ProjectResult<ReliefReport> {
+        let along = (to - from) / length(from, to)?;
+        let named = self.shape(name)?;
+        let back = named.world.inverse();
+        let inner = back.transform_vector3(along);
+        let scale = inner.length().recip();
+        let first = |field: &MeshField, from: DVec3, along: DVec3| {
+            let solid = field.solid_along(from, along).into_iter();
+            let ahead = solid.filter(|ends| ends[1] > 0.0);
+            ahead.map(|ends| ends[0].max(0.0)).min_by(f64::total_cmp)
+        };
+        let (shape, bodies) = (&named.field, &self.bodies);
+        let height = |aside: DVec3| {
+            let from = from + aside;
+            let plain = first(shape, back.transform_point3(from), inner * scale)? * scale;
+            let parts = bodies.iter();
+            let parts = parts.filter_map(|body| first(&body.field, from, along));
+            Some(plain - parts.min_by(f64::total_cmp)?)
+        };
+        let (low, high) = shape.bounds();
+        if height(DVec3::ZERO).is_none() {
+            return Err(fail(format!(
+                "the line does not meet both `{name}` and a part"
+            )));
+        }
+        relief::relief(height, along, (high - low).length() * scale).ok_or_else(|| {
+            fail(format!(
+                "nothing stands out of `{name}` there or is cut into it"
+            ))
+        })
     }
 
     /// Where a point of a part, given with every joint at 0, goes during a clip, and how the
@@ -1787,6 +1868,51 @@ mod tests {
             within,
             ..Smoothness::default()
         }
+    }
+
+    #[test]
+    fn outlines_and_reliefs_of_models() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut project = Project::create(temp.path(), "t").expect("project");
+        let recipe = json!({ "name": "m", "resolution": 100,
+            "shapes": { "block": { "op": "box", "size": [0.1, 0.06, 0.04], "at": [0.1, 0, 0] } },
+            "parts": [
+                { "name": "body", "shape": { "op": "difference", "children": ["block",
+                    { "op": "cylinder", "radius": 0.006, "height": 0.02, "rotate": [90, 0, 0],
+                        "at": [0.12, 0, 0.02] },
+                    { "op": "box", "size": [0.004, 0.2, 0.006], "at": [0.08, 0, 0.02] }] } },
+                { "name": "eye", "parent": "body",
+                    "shape": { "op": "sphere", "radius": 0.008, "at": [0.1, 0.01, 0.02] } }] });
+        let recipe = Recipe::from_value(recipe).expect("recipe");
+        let built = project.build_model(&mut UlidGenerator::new(), &recipe);
+        built.expect("build");
+        let measure = project.measure().expect("measure");
+        let at = |x: f64, y: f64| {
+            let found = measure.relief("block", DVec3::new(x, y, 0.1), DVec3::new(x, y, 0.0));
+            found.map_err(|err: ProjectError| err.to_string())
+        };
+        let hole = at(0.12, 0.0).expect("hole");
+        near(hole.height, -0.01, 1e-4);
+        near(hole.width, 0.012, 1e-4);
+        near(hole.length, 0.012, 1e-4);
+        let groove = at(0.08, 0.0).expect("groove");
+        near(groove.height, -0.003, 1e-4);
+        near(groove.width, 0.004, 1e-4);
+        near(groove.length, 0.06, 1e-3);
+        let eye = at(0.1, 0.01).expect("eye");
+        near(eye.height, 0.008, 1e-4);
+        near(eye.width, 0.016, 2e-4);
+        assert!(at(0.06, 0.0).expect_err("flat").contains("nothing"));
+        assert!(at(0.9, 0.0).is_err());
+        let corners = [[0.05, 0.03], [0.15, 0.03], [0.149, 0.0]].map(DVec2::from);
+        for of in [Of::Part("body"), Of::Shape("block")] {
+            let outline = measure.outline(of, 2, &corners, 5e-4).expect("outline");
+            near(outline.most_off, 0.001, 1e-5);
+            assert_eq!(outline.beyond.len(), 1, "{outline:?}");
+        }
+        let side = [DVec2::new(0.02, 0.0), DVec2::new(0.0, 0.03)];
+        let side = measure.outline(Of::Part("body"), 0, &side, 1e-4);
+        near(side.expect("side").most_off, 0.0, 1e-5);
     }
 
     #[test]

@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use base64::Engine;
-use c3d_core::math::{DVec3, Quat, Vec3};
+use c3d_core::math::{DVec2, DVec3, Quat, Vec3};
 use c3d_core::{EntityId, UlidGenerator};
 use c3d_project::{
-    Clip, Except, Focus, Held, Hold, Look, ModelBuildReport, Motion, Project, Reach, Recipe,
+    Clip, Except, Focus, Held, Hold, Look, ModelBuildReport, Motion, Of, Project, Reach, Recipe,
     Smoothness, Track, View,
 };
 use c3d_scene_ops::{apply_operations, SceneOperation};
@@ -260,6 +260,15 @@ pub fn definitions() -> Value {
                     that the surface `turn`s, in degrees, between places that far apart along it, the worst \
                     `spots`, and the `edges`, where it jumps. \"shape\" instead of \"part\" asks about one \
                     of the recipe's `shapes`, uncut"),
+                "outlines": objects("{\"part\" or \"shape\": name, \"points\": [[x, y], ...], ? \"along\": \"z\", \
+                    \"within\": 0.0001}: how far the outline seen along that axis is `most_off` from points that it \
+                    should go through, and the numbers of those `beyond` `within`, with how far it goes past them, below 0 \
+                    if it falls short. Along x, points are [z, y], along y [x, z]. What hides the outline counts, so ask \
+                    about the `shape` without it"),
+                "relief": objects("{\"shape\": one of the recipe's `shapes`, uncut, \"from\": [x, y, z], \"to\": [x, y, z]}: \
+                    what a line into the middle of a pit, groove, eye, or mark meets: its `height` over the `shape` along the \
+                    line, below 0 if it is cut in, the `most` around there, and `width` and `length`, the shortest and \
+                    longest way across as seen along the line"),
                 "lines": objects("{\"from\": [x, y, z], \"to\": [x, y, z], ? \"name\": any, \"shape\": one of \
                     the recipe's `shapes` instead of all parts, \"expect\": [distances from the start of the \
                     first surfaces that it should go through], \"within\": 0.0001}: lines that are as you \
@@ -975,6 +984,10 @@ struct MeasureArgs {
     #[serde(default)]
     lines: Vec<LineArgs>,
     #[serde(default)]
+    outlines: Vec<OutlineArgs>,
+    #[serde(default)]
+    relief: Vec<ReliefArgs>,
+    #[serde(default)]
     paths: Vec<PathArgs>,
     #[serde(default)]
     capacity: Vec<CapacityArgs>,
@@ -1029,6 +1042,34 @@ enum ExceptArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OutlineArgs {
+    part: Option<String>,
+    shape: Option<String>,
+    #[serde(default)]
+    along: Along,
+    points: Vec<[f64; 2]>,
+    within: Option<f64>,
+}
+
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Along {
+    X,
+    Y,
+    #[default]
+    Z,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReliefArgs {
+    shape: String,
+    from: [f64; 3],
+    to: [f64; 3],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LineArgs {
     name: Option<String>,
     shape: Option<String>,
@@ -1064,11 +1105,14 @@ fn measure(args: MeasureArgs) -> ToolResult {
         + args.thickness.len()
         + args.smoothness.len()
         + args.lines.len()
+        + args.outlines.len()
+        + args.relief.len()
         + args.paths.len()
         + args.capacity.len();
     if asked == 0 {
         return Err(
-            "give `gaps`, `facing`, `boxes`, `thickness`, `smoothness`, `lines`, `paths`, or `capacity`"
+            "give `gaps`, `facing`, `boxes`, `thickness`, `smoothness`, `outlines`, `relief`, \
+             `lines`, `paths`, or `capacity`"
                 .into(),
         );
     }
@@ -1149,6 +1193,22 @@ fn measure(args: MeasureArgs) -> ToolResult {
         }
     });
     add("smoothness", smoothness.collect());
+    let outlines = args.outlines.iter().map(|outline| {
+        let of = match (&outline.part, &outline.shape) {
+            (Some(part), None) => Of::Part(part),
+            (None, Some(shape)) => Of::Shape(shape),
+            _ => return json!({ "error": "give either `part` or `shape`" }),
+        };
+        let points: Vec<DVec2> = outline.points.iter().copied().map(DVec2::from).collect();
+        let within = outline.within.unwrap_or(WITHIN);
+        answer(measure.outline(of, outline.along as usize, &points, within))
+    });
+    add("outlines", outlines.collect());
+    let relief = args
+        .relief
+        .iter()
+        .map(|relief| answer(measure.relief(&relief.shape, relief.from.into(), relief.to.into())));
+    add("relief", relief.collect());
     let mut met = brief::Met::default();
     let lines = args.lines.iter();
     add(

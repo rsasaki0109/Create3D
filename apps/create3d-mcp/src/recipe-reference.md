@@ -32,10 +32,10 @@ own origin), and `at: [x,y,z]`, applied in this order.
 
 `"on": { "shape": "body", "from": [x,y,z], "to": [x,y,z] }` puts any shape onto the surface of another
 one, where the line first meets it, for eyes, pits, knobs, and rivets on slanted or round bodies. Its
-origin is then that place and +Y points away from the surface, or back along the line with `"up":
-"line"`, and `at` and `rotate` count from there. An eye that stands out 0.9 mm as seen along the line:
-`{ "op": "sphere", "radius": 0.0015, "at": [0, -0.0006, 0], "on": { "shape": "head", "from":
-[0.008, 0.047, 0.02], "to": [0.008, 0.047, 0], "up": "line" } }`. On walls, -Z points up: text and
+origin is then that place and +Y points away from the surface, and `at` and `rotate` count from there.
+An eye that stands out 0.9 mm: `{ "op": "sphere", "radius": 0.0015, "at": [0, -0.0006, 0], "on":
+{ "shape": "head", "from": [0.008, 0.047, 0.02], "to": [0.008, 0.047, 0] } }`. With `"up": "line"` in `on`,
++Y points back along the line instead, which overhangs on slanted surfaces. On walls, -Z points up: text and
 `extrude` stand upright there with `"rotate": [-90, 0, 0]`. Wrap it in `mirror` for both sides.
 
 | op | fields |
@@ -64,7 +64,8 @@ origin is then that place and +Y points away from the surface, or back along the
 | `polar_array` | `child`, `count`, `axis` (default `"y"`), `angle` (default 360, copies evenly around) |
 
 - `smooth` is a blend width in meters that fills or rounds the corners where children cross; without it
-  edges are hard. Flush and coplanar cutters are fine.
+  edges are hard. Flush and coplanar cutters are fine. Where surfaces meet at a shallow angle, as a neck
+  on its foot, the blend is narrow and looks like a crease: make `smooth` about three times as wide there.
 - **Outline points**: `[x, y]` is a sharp corner, `[x, y, 0.002]` one rounded with that radius,
   `[x, y, "curve"]` one that a smooth curve passes through, from the last corner to the next. One per 45
   degrees of turn is enough; many make it wavy. With all points `"curve"`, the outline is a smooth
@@ -130,7 +131,8 @@ color. Whatever surface of the part lies in or on such a shape takes its color.
 - `texts`: the box around each text that is seen, so on a flat face `min` to `max` has its depth or
   height, the width of upright strokes, and the smallest `gap` between letters. Do not probe these.
 - Compare `size`, `min`, `max`, `volume` with what you intended. For the rest, prefer `measure` to
-  computing. Coordinates are those of the model with every joint at 0.
+  computing: `outlines` for points that a side view should go through, `relief` for the depth and width
+  of grooves and how far eyes stand out. Coordinates are those of the model with every joint at 0.
 
 ## Moving parts
 
