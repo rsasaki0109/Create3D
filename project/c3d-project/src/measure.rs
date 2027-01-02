@@ -86,6 +86,18 @@ pub struct FacingReport {
     /// a nut, which the rest leaves out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ends: Option<Box<FacingReport>>,
+    /// What was left out as it is farther away than asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub farther: Option<Farther>,
+}
+
+/// Surface that faces a part, but is too far away to belong to a fit.
+#[derive(Clone, Debug, Serialize)]
+pub struct Farther {
+    /// Its size.
+    pub area: f64,
+    /// How close it comes.
+    pub closest: f64,
 }
 
 /// Thickness of the walls of a part.
@@ -649,13 +661,18 @@ impl Measure<'_> {
     /// How far the surface of a part is from another part, wherever the closest place of that
     /// one is in front of it, with every joint at 0 or at a moment of a clip, optionally only inside a box.
     ///
-    /// What is attached to a part belongs to it, unless it belongs to the other one.
+    /// What is attached to a part belongs to it, unless it belongs to the other one. What is
+    /// farther away than `up_to` is no part of the fit, and only its area is told.
     pub fn facing(
         &self,
         parts: [&str; 2],
         within: Option<[DVec3; 2]>,
         pose: Option<(&Clip, f64)>,
+        up_to: Option<f64>,
     ) -> ProjectResult<FacingReport> {
+        if up_to.is_some_and(|most| !(most > 0.0 && most.is_finite())) {
+            return Err(fail("`up_to` must be greater than 0".into()));
+        }
         let clip = pose.map(|(clip, _)| clip);
         let (_, a, b) = self.sides(parts, clip)?;
         // Everything on a side moves alike, so the other one is what moves.
@@ -745,12 +762,21 @@ impl Measure<'_> {
                 median: median.unwrap_or(last).0,
                 area: half * 2.0,
                 ends: None,
+                farther: None,
             })
         };
+        let most = up_to.unwrap_or(f64::INFINITY);
+        let (places, far): (Vec<_>, Vec<_>) = places.into_iter().partition(|p| p.0 <= most);
+        at_ends.retain(|place| place.0 <= most);
+        let farther = (!far.is_empty()).then(|| Farther {
+            area: far.iter().map(|place| place.2).sum(),
+            closest: far.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
+        });
         let ends = report(at_ends);
         match report(places) {
             Some(found) => Ok(FacingReport {
                 ends: ends.map(Box::new),
+                farther,
                 ..found
             }),
             None => ends.ok_or_else(|| {
@@ -1818,7 +1844,7 @@ mod tests {
         let (_temp, project) = build(parts, animations);
         let measure = project.measure().expect("measure");
         let found = measure
-            .facing(["block", "pin"], None, None)
+            .facing(["block", "pin"], None, None, None)
             .expect("facing");
         near(found.farthest, 0.0015, 2e-5);
         near(found.at[0], -0.01, 2e-4);
@@ -1826,17 +1852,17 @@ mod tests {
         let clip = project.animations().expect("clips").pop().expect("clip");
         let pose = Some((&clip, 1.0));
         let middle = measure
-            .facing(["block", "pin"], None, pose)
+            .facing(["block", "pin"], None, pose, None)
             .expect("facing");
         near(middle.farthest, 0.001, 4e-5);
         near(middle.median, 0.001, 4e-5);
         let half = [DVec3::new(0.0, -1.0, -1.0), DVec3::ONE];
-        let half = measure.facing(["block", "pin"], Some(half), None);
+        let half = measure.facing(["block", "pin"], Some(half), None, None);
         let half = half.expect("facing");
         near(half.farthest, 0.0010125, 3e-5);
         near(half.area, std::f64::consts::PI * 0.01 * 0.02, 2e-5);
         let nowhere = [DVec3::ONE, DVec3::splat(2.0)];
-        let error = measure.facing(["block", "pin"], Some(nowhere), None);
+        let error = measure.facing(["block", "pin"], Some(nowhere), None, None);
         assert!(error
             .expect_err("fails")
             .to_string()
@@ -1858,7 +1884,7 @@ mod tests {
         ]);
         let (_temp, project) = build(parts, json!([]));
         let measure = project.measure().expect("measure");
-        let facing = |a, b| measure.facing([a, b], None, None).expect("facing");
+        let facing = |a, b| measure.facing([a, b], None, None, None).expect("facing");
         // A plate on another one, and the sides of a peg, which the frame is around.
         let plate = facing("frame", "table");
         near(plate.farthest, 0.01, 1e-4);
@@ -1885,12 +1911,21 @@ mod tests {
         let (_temp, project) = build(parts, animations);
         let measure = project.measure().expect("measure");
         let found = measure
-            .facing(["nut", "screw"], None, None)
+            .facing(["nut", "screw"], None, None, None)
             .expect("facing");
         assert!(found.farthest < 0.00035, "{}", found.farthest);
         let ends = found.ends.expect("ends");
         assert!(ends.farthest > 0.001, "{}", ends.farthest);
         near(found.median, 0.00016, 2e-5);
+        // What belongs to no fit can be left out.
+        let fit = measure.facing(["nut", "screw"], None, None, Some(0.001));
+        let fit = fit.expect("fit");
+        assert!(fit.farther.is_none() && fit.ends.is_none_or(|ends| ends.farthest <= 0.001));
+        let close = measure.facing(["nut", "screw"], None, None, Some(0.0002));
+        let close = close.expect("close");
+        let farther = close.farther.expect("farther");
+        assert!(close.farthest <= 0.0002 && farther.closest > 0.0002);
+        near(close.area + farther.area, found.area, 1e-9);
         // And all its turns are counted.
         let clip = project.animations().expect("clips").pop().expect("clip");
         let times = [1.0, 0.5, 2.0, 0.0];

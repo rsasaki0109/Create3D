@@ -360,22 +360,24 @@ the joints in the loop follow whatever moves one of them. Do not compute their k
   pitch in millimeters) or in inches (`"1/4-20"`); else give `diameter` over the ridges and `pitch`.
 - `"hole": true` makes what to subtract for the hole of such a rod. Give it the same size, not a larger
   one: room is added, `gap` wide, by default 0.04 pitches; for 3D printing about 0.0002.
-- Ends are cut off at 45 degrees, and those of holes widened. So make a hole exactly as long as the
+- Ends of a rod are cut off at 45 degrees down to the core, where a shaft of its size goes on evenly.
+  Ends of holes are widened, so make a hole exactly as long as the
   material is thick. `chamfer` says where: `both` (default), `top`, `bottom`, `none`. An end in solid
   material, such as the bottom of a blind hole, needs none. Where an open end has none, let the hole
   stick out of the material, or a thin skin can stay.
 - Ridges of a rod are turned to fit its hole in another part on the same axis, wherever both are. Threads
   that cannot fit are an error.
-- `"form": "trapezoid"` is for lead screws and vises. `depth` is the height of the ridges, half of outer
+- `"form": "trapezoid"`, with flanks at 15 degrees, is for lead screws and vises. `depth` is the height of the ridges, half of outer
   minus core diameter: give it if the core diameter matters. By default it is 0.55 pitches, and 0.613
   for metric threads. Bottles and jars have lower ones: 0.0012 at a `pitch` of 0.004.
 - `starts` is the number of ridges side by side, and the way per turn is `pitch * starts`.
   `"left": true` for left-hand threads.
 - Parts with threads get the `resolution` they need by themselves. On parts over 0.1 m with small
   threads that takes some seconds. 
-- `facing` of `measure` tells how loose a fit is: `{ "part": "nut", "to": "bolt", "box": [[x, y, z], [x, y, z]] }` is how
-  far the surface of `part` is from `to` where that is in front of it, `farthest` and `median`. Flat `ends` that
-  `to` goes through are apart.
+- `facing` of `measure` tells how loose a fit is: `{ "part": "nut", "to": "bolt", "up_to": 0.001, "at_most": 0.0003 }` is how
+  far the surface of `part` is from `to` where that is in front of it, `farthest` and `median`. What is farther than
+  `up_to` belongs to no fit and only comes as `farther`. As `part`, take the shorter one: a bolt goes on beyond
+  its nut. `"box": [[x, y, z], [x, y, z]]` limits it, too. Flat `ends` that `to` goes through are apart.
 - A `screw` joint turns and advances at once: keys and `limits` are degrees, and it finds the way per
   turn in the thread of its part, or takes `pitch` in meters, negative for left-hand. Positive turns
   advance along `axis`, unless the thread is left-hand.
@@ -425,7 +427,7 @@ the joints in the loop follow whatever moves one of them. Do not compute their k
 ## Topic `textures`: patterns such as wood, bricks, fabric, and image files; `paint` is for marks
 
 `"texture": { "pattern": "wood", "size": 0.3, "colors": [[r,g,b],[r,g,b]] }`, or `{ "image": "label" }`
-from `image_import`. The `color` of the part multiplies it.
+from `image_import`, see topic `scene`. The `color` of the part multiplies it.
 
 - `size` is the width of one square tile; without it one tile covers each side, as for labels.
   `turned: true` rotates by 90 degrees. Textures are projected from the six sides of the part.
@@ -435,7 +437,7 @@ from `image_import`. The `color` of the part multiplies it.
 
 ## Topic `meshes`: cut or join STL, GLB, or Collada files that you were given
 
-`{ "op": "mesh", "name": "engine" }` uses a mesh brought in with `mesh_import`. It works
+`{ "op": "mesh", "name": "engine" }` uses a mesh brought in with `mesh_import`, see topic `scene`. It works
 anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `rotate`, `scale`.
 
 - STL files are often in millimeters with Z up: `"scale": 0.001, "rotate": [-90, 0, 0]`.
@@ -444,9 +446,23 @@ anywhere a primitive does, keeps the coordinates of its file, and takes `at`, `r
 - Materials, colors and UVs are not carried over. Leaky meshes work, but holes get capped.
 - To modify only one area, `intersect` and `difference` with boxes to split the mesh into parts.
 
-## Topic `robots`: animate joints of an imported URDF robot with `animation_set`
+## Topic `scene`: place or delete things, bring in meshes, images, and URDF robots
 
-An animation of the same name is replaced; no `tracks` deletes it. Names or ids are those of `scene_list`.
+Fields of `scene_edit` next to `project` and `action`. An `entity` is a name or id from `scene_list`.
+
+- `entity_transform`: `entity`, and any of `translation`, `rotation`, `scale`, each `[x, y, z]`: places it, such as a
+  whole model, relative to its parent. What is left out stays.
+- `entity_delete`: `entity`: deletes it with everything below it. Recipes of models are kept.
+- `mesh_import`: `name`, and either `path` (.glb, .gltf, .stl, .dae) or `entity` (with everything below it, in world
+  coordinates): makes it usable in recipes, see topic `meshes`. The scene is unchanged.
+- `image_import`: `name`, `path` (PNG or JPEG): makes it usable in recipes, see topic `textures`.
+- `import_urdf`: `path`: adds a robot with its joints.
+- `animation_set`: see topic `robots`.
+
+## Topic `robots`: animate joints of an imported URDF robot
+
+`{ "project": "arm", "action": "animation_set", "name": "wave", "duration": 2, "tracks": [...] }` of `scene_edit` replaces an
+animation of the same name; no `tracks` deletes it. Names or ids are those of `scene_list`.
 
 - `{ "joint": name, "keys": [[seconds, value], ...], "ease": "linear" }`, or `wave` as in topic `motion`.
 - `{ "link": name, "reach": { "point": [x,y,z], "keys": [[seconds, [x,y,z]], ...],

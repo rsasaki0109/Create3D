@@ -12,6 +12,8 @@ const MOST_RIDGES: f64 = 400.0;
 const MOST_STARTS: u32 = 16;
 /// How much less deep ridges of a hole are than grooves of its rod, as a share.
 const SHORTER: f64 = 0.8824;
+/// Angle over which ridges of a rod get lower towards a chamfer, until they are gone.
+const RUNOUT: f64 = PI * 0.5;
 /// Room between flanks in pitches, if not given.
 const GAP: f64 = 0.04;
 /// Coarse pitches of metric threads, in millimeters.
@@ -113,8 +115,8 @@ pub(crate) struct Thread {
     hole: bool,
     /// Whether the bottom and the top have a chamfer.
     chamfers: [bool; 2],
-    /// Radius at which they end. A little beyond the ridges, or else edges would run into
-    /// each other there.
+    /// Radius at which they end. For a rod where the ridges do, to go on evenly into a cylinder
+    /// of that size; for a hole a little beyond them, to lead a rod in.
     end: f64,
     /// Height of the middle of a ridge where it stops ahead of a chamfer.
     stop: f64,
@@ -198,7 +200,7 @@ impl Thread {
                 matches!(raw.chamfer, Chamfer::Both | Chamfer::Bottom),
                 matches!(raw.chamfer, Chamfer::Both | Chamfer::Top),
             ],
-            end: radius - depth * 1.4,
+            end: radius - depth,
             stop: 0.0,
             slope: 1.0,
         };
@@ -217,7 +219,9 @@ impl Thread {
         };
         let left = (pitch * 0.3).min(thread.crest - thread.root);
         thread.stop = thread.half - recess - left + base;
-        thread.slope = (1.0 + (thread.rise / thread.root).powi(2)).sqrt().recip();
+        let sinking = (thread.crest - thread.root) / (thread.root * RUNOUT);
+        let steep = thread.rise / thread.root;
+        thread.slope = (1.0 + steep.powi(2) + sinking.powi(2)).sqrt().recip();
         Ok(thread)
     }
 
@@ -239,6 +243,21 @@ impl Thread {
         let nearest = (height / self.pitch).round();
         let ridge = |index: f64| {
             let up = height - index * self.pitch;
+            // How far the middle of the ridge is from where it stops, before a chamfer leaves
+            // just a sliver of it. That of a rod gets lower up to there.
+            let middle = p.y - up;
+            let (stop, sunk) = if self.chamfers[usize::from(middle > 0.0)] {
+                let turned = (middle.abs() - self.stop) / self.rise.abs();
+                let sunk = if self.hole {
+                    0.0
+                } else {
+                    (1.0 + turned / RUNOUT).clamp(0.0, 1.0) * depth
+                };
+                (radius * turned.clamp(-0.5 * PI, 0.5 * PI).sin(), sunk)
+            } else {
+                (f64::NEG_INFINITY, 0.0)
+            };
+            let out = out + sunk;
             let q = DVec2::new(out, up.abs());
             let corners = [
                 DVec2::new(depth, 0.0),
@@ -253,18 +272,9 @@ impl Thread {
             let sides = corners.windows(2).map(away).fold(f64::INFINITY, f64::min);
             let low = (depth - out.max(0.0)) / depth;
             let inside = out < depth && q.y < top + (base - top) * low;
-            // How far the middle of the ridge is from where it stops, before a chamfer leaves
-            // just a sliver of it.
-            let middle = p.y - up;
-            let stop = if self.chamfers[usize::from(middle > 0.0)] {
-                let beyond = middle.abs() - self.stop;
-                radius * (beyond / self.rise.abs()).clamp(-0.5 * PI, 0.5 * PI).sin()
-            } else {
-                f64::NEG_INFINITY
-            };
-            (sides.sqrt() * if inside { -1.0 } else { 1.0 }, stop)
+            (sides.sqrt() * if inside { -1.0 } else { 1.0 }, stop, sunk)
         };
-        // Where the nearest one has stopped, those farther in may go on. All that stopped over
+        // Where the nearest one has stopped or is lower, those farther in may go on. All that stopped over
         // a turn ago are at least as far as the axis.
         let inward = -p.y.signum();
         let lead = self.rise.abs() * TAU;
@@ -276,11 +286,11 @@ impl Thread {
             0.0
         };
         let mut whole = if skipped > 0.0 { radius } else { f64::INFINITY };
-        for step in 0..=self.starts + 1 {
+        for step in 0..=self.starts + 2 {
             let index = nearest + inward * (skipped + f64::from(step));
-            let (sides, stop) = ridge(index);
+            let (sides, stop, sunk) = ridge(index);
             whole = whole.min(sides.max(stop));
-            if stop <= 0.0 {
+            if sunk <= 0.0 && stop <= 0.0 {
                 break;
             }
         }
@@ -576,6 +586,38 @@ mod tests {
                 }
                 assert!(inside > 100 && closest > 0.0, "{turn}: {closest}");
             }
+        }
+    }
+
+    #[test]
+    fn ridges_of_a_rod_end_evenly() {
+        let rod = thread(serde_json::json!({"form": "trapezoid", "diameter": 0.016,
+            "pitch": 0.004, "depth": 0.002, "length": 0.03}))
+        .unwrap();
+        // The surface over the core, followed along a ridge to the end, has no step there.
+        let height = |angle: f64| {
+            let y = rod.rise * angle;
+            let out = Vec3::new(angle.cos(), 0.0, -angle.sin());
+            let (mut low, mut high) = (0.005, 0.009);
+            for _ in 0..40 {
+                let middle = (low + high) * 0.5;
+                if rod.distance(out * middle + Vec3::Y * y) < 0.0 {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        };
+        let last = (rod.half / rod.rise * 100.0) as usize;
+        let heights: Vec<f64> = (0..last).map(|i| height(i as f64 * 0.01)).collect();
+        assert!((heights[0] - 0.008).abs() < 1e-6, "{}", heights[0]);
+        let end = heights[last - 1];
+        // The chamfer is as far above the core as this is from the end.
+        assert!((0.0..rod.rise * 0.02).contains(&(end - 0.006)), "{end}");
+        for pair in heights.windows(2) {
+            let down = pair[0] - pair[1];
+            assert!((-1e-9..2e-5).contains(&down), "{down}");
         }
     }
 
