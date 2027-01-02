@@ -9,6 +9,9 @@ AI agents can model without Blender.
 - **Several colors on one part** — shapes inside a part take a `color`, for cut faces, bands, and grips, and `paint` lists shapes that only color, for marks and labels. Borders are sharp at any resolution. GLB, USD, and GLB import keep them. GLB meshes made of several primitives are now imported as one mesh, unless a further one has a texture
 - **Transparent parts** — a fourth number in `color` is the opacity, for glass and clear plastic. Drafts, the studio look, the view in the chat, GLB, and USD show what is behind; shadows get lighter
 - **Shapes on surfaces** — `on` puts a shape where a line meets the surface of another one and turns it to face away from that, for eyes, pits, knobs, and labels on slanted or round bodies
+- **Grooves and ridges along surfaces** — the `strip` shape follows a line on the surface of another shape, as wide and as deep all along, for manes, mouths, and panel seams
+- **Eyes and pits that are round** — the `dome` shape is a circle as seen from one side, also on a slant, and as high or deep as told
+- **Quicker builds** — parts made of smoothly swelling bodies take a third less time, and measuring a named shape again takes none
 - **Smooth blends at sharp edges** — where an edge runs out in a blend there is no groove anymore
 - **Quicker web page** — all threads mesh parts, and parts that did not change are kept; samples chosen while the page starts stay chosen
 - **Limit for bends** — `bend` keeps curves of outlines from bending too tightly, as close to the given points as possible

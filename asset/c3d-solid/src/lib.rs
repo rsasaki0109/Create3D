@@ -18,6 +18,7 @@ mod ease;
 mod expr;
 mod field;
 mod flat;
+mod follow;
 mod gear;
 mod inflate;
 mod letters;
@@ -263,9 +264,10 @@ fn mesh_solid(
     let cell_size = solid.cell_size;
     let mut warnings = Vec::new();
     let mut fine = solid.mesh;
+    let whole = local::Nearby::new(shape, &fine.positions, cell_size);
     let (mut looks, mut colors) = (Vec::new(), Vec::new());
     if !areas.is_empty() {
-        let (found, seen, unseen) = paint::apply(&mut fine, shape, areas, cell_size);
+        let (found, seen, unseen) = paint::apply(&mut fine, &whole, areas, cell_size);
         (looks, colors) = (found, seen);
         warnings.extend(unseen.into_iter().map(|path| {
             format!("the color of `{path}` is not seen: it is on no surface of the part")
@@ -278,12 +280,11 @@ fn mesh_solid(
             corners.sum::<Vec3>() / 3.0
         });
         let points: Vec<Vec3> = centers.chain(mesh.positions.iter().copied()).collect();
-        let off = parallel_map(&points, |p| shape.distance(*p).abs());
+        let off = parallel_map(&points, |p| whole.distance(*p).abs());
         let most = off.into_iter().zip(points);
         most.fold((0.0, Vec3::ZERO), |a, b| if b.0 > a.0 { b } else { a })
     };
-    let mut shares = refine::refine(&mut fine, shape, cell_size);
-    let whole = local::Local::whole(shape);
+    let mut shares = refine::refine(&mut fine, &whole, cell_size);
     let mut normals = shading::corner_normals(&fine, &whole, cell_size);
     bends::cut(&mut fine, &mut shares, &mut normals, &whole, cell_size);
     let mut indexed = decimate::decimate(fine.clone(), &shares, cell_size * 0.15, &normals);
@@ -308,8 +309,8 @@ fn mesh_solid(
     let count = indexed.triangles.len();
     mend::mend(&mut indexed, count, cell_size);
     let mut normals = Vec::new();
-    if let Some((stamps, whole)) = stamps {
-        let stamped = match stamps.apply(&mut indexed, &mut looks, whole, cell_size) {
+    if let Some((stamps, all)) = stamps {
+        let stamped = match stamps.apply(&mut indexed, &mut looks, all, cell_size) {
             Ok(stamped) => stamped,
             Err(number) => return Ok(Err(number)),
         };
@@ -349,7 +350,7 @@ fn mesh_solid(
         .collect();
     let mut mesh = shading::render_mesh(
         &indexed,
-        shape,
+        &whole,
         cell_size,
         part.surface.texture.as_ref(),
         &normals,

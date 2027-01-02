@@ -418,7 +418,7 @@ impl Recipe {
                 let shape = raw
                     .shape
                     .map(|shape| {
-                        Shape::parse_named(shape, &format!("{path}.shape"), meshes, &mut named)
+                        Shape::parse_kept(shape, &format!("{path}.shape"), meshes, &mut named)
                     })
                     .transpose()
                     .map_err(|err| {

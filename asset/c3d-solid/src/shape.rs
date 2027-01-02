@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use c3d_core::math::{DQuat, DVec2, Length};
 use serde::Deserialize;
@@ -7,9 +7,11 @@ use serde_json::{Map, Value};
 
 use crate::blend::{smooth_min, Blend};
 use crate::coil::{Coil, RawCoil};
+use crate::follow::{Band, Dome, Strip};
 use crate::gear::{Gear, Placed, Teeth};
 use crate::inflate::{Inflate, Thickness};
 use crate::letters::{Align, Letters};
+use crate::local::{Joined, Local};
 use crate::loft::{Loft, Section};
 use crate::outline::{trace_eased, OutlinePoint};
 use crate::paint::{Area, Look, Paint};
@@ -80,6 +82,15 @@ impl<'a> Named<'a> {
     }
 }
 
+/// So many shapes of parts are kept, as a recipe is read again for every step of the work on it.
+const MOST_KEPT: usize = 16;
+
+/// What was read lately, by all that it depends on, the latest last: the shape, and the named
+/// ones that it uses.
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+type Kept = (String, Shape, BTreeMap<String, Value>);
+
 const MAX_DEPTH: usize = 64;
 const MAX_COPIES: u32 = 1024;
 const MAX_NODES: usize = 4096;
@@ -139,6 +150,8 @@ pub(crate) enum Op {
     },
     Loft(Loft),
     Inflate(Inflate),
+    Strip(Strip),
+    Dome(Dome),
     Gear(Gear),
     Thread(Thread),
     Coil(Coil),
@@ -445,6 +458,24 @@ enum RawOp {
         thickness: Thickness,
         bend: Option<f64>,
     },
+    Strip {
+        surface: Value,
+        points: Vec<[f64; 3]>,
+        width: f64,
+        height: f64,
+        #[serde(default)]
+        round: f64,
+        #[serde(default = "round_ends")]
+        ends: Ends,
+    },
+    Dome {
+        surface: Value,
+        from: [f64; 3],
+        to: [f64; 3],
+        width: f64,
+        height: Option<f64>,
+        depth: Option<f64>,
+    },
     Loft {
         sections: Vec<Section>,
     },
@@ -541,6 +572,10 @@ enum Ends {
     Flat,
 }
 
+fn round_ends() -> Ends {
+    Ends::Round
+}
+
 fn yes() -> bool {
     true
 }
@@ -580,6 +615,38 @@ impl Shape {
             named,
         };
         parse(value, path, 0, &mut context)
+    }
+
+    /// Like `parse_named`, but takes what was read lately from the same description.
+    pub(crate) fn parse_kept(
+        value: Value,
+        path: &str,
+        meshes: &MeshSource<'_>,
+        named: &mut Named<'_>,
+    ) -> Result<Self, SolidError> {
+        let Named {
+            shapes, parameters, ..
+        } = &*named;
+        let key = format!("{value} {parameters:?} {shapes:?}");
+        let kept = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut kept = kept();
+            if let Some(place) = kept.iter().position(|(other, ..)| *other == key) {
+                kept[place..].rotate_left(1);
+                let (_, shape, used) = &kept[kept.len() - 1];
+                named.used.extend(used.clone());
+                return Ok(shape.clone());
+            }
+        }
+        let shape = Self::parse_named(value, path, meshes, named)?;
+        // Imported files can change.
+        if shape.meshes().is_empty() {
+            let mut kept = kept();
+            kept.push((key, shape.clone(), named.used.clone()));
+            let old = kept.len().saturating_sub(MOST_KEPT);
+            kept.drain(..old);
+        }
+        Ok(shape)
     }
 
     /// Signed distance to the surface, or a value closer to 0; negative inside. Where
@@ -635,6 +702,8 @@ impl Shape {
             Op::Gear(gear) => gear.smallest_feature(),
             Op::Thread(thread) => thread.smallest_feature(),
             Op::Coil(coil) => coil.smallest_feature(),
+            Op::Strip(strip) => strip.smallest_feature(),
+            Op::Dome(dome) => dome.smallest_feature(),
             // Lost mesh detail is measured after the build instead.
             Op::Revolve { .. } | Op::Loft(_) | Op::Inflate(_) | Op::Mesh { .. } => f64::INFINITY,
             Op::Union { children, .. }
@@ -743,6 +812,8 @@ impl Shape {
             | Op::Difference { children, .. }
             | Op::Intersect { children, .. } => children.iter().flat_map(Self::meshes).collect(),
             Op::Shell { child, .. } | Op::Offset { child, .. } => child.meshes(),
+            Op::Strip(strip) => strip.surface().meshes(),
+            Op::Dome(dome) => dome.surface().meshes(),
             _ => Vec::new(),
         }
     }
@@ -1125,6 +1196,8 @@ impl Shape {
             Op::Tube(tube) => Op::Tube(tube.map(flip)),
             Op::Loft(loft) => Op::Loft(loft.mirrored(flip(Vec3::ONE))),
             Op::Inflate(body) => Op::Inflate(body.mirrored(flip(Vec3::ONE))),
+            Op::Strip(strip) => Op::Strip(strip.mirrored(strip.surface().mirrored(axis), flip)),
+            Op::Dome(dome) => Op::Dome(dome.mirrored(dome.surface().mirrored(axis), flip)),
             Op::Extrude { outline, half } => Op::Extrude {
                 outline: outline.map(|p| {
                     let f = flip(Vec3::new(p.x, p.y, 0.0));
@@ -1220,6 +1293,8 @@ impl Op {
             Op::Tube(tube) => tube.distance(p),
             Op::Loft(loft) => loft.distance(p),
             Op::Inflate(body) => body.distance(p),
+            Op::Strip(strip) => strip.distance(p),
+            Op::Dome(dome) => dome.distance(p),
             Op::Extrude { outline, half } => {
                 let q = DVec2::new(
                     outline.distance(DVec2::new(p.x, p.y), false),
@@ -1267,6 +1342,8 @@ impl Op {
                 let (low, high) = child.range(p);
                 (low - distance, high - distance)
             }
+            // These can change somewhat faster than the way goes.
+            Op::Strip(_) | Op::Dome(_) => loose(self.distance(p)),
             _ => {
                 let distance = self.distance(p);
                 (distance, distance)
@@ -1284,6 +1361,8 @@ impl Op {
             Op::Tube(_) => "tube",
             Op::Loft(_) => "loft",
             Op::Inflate(_) => "inflate",
+            Op::Strip(_) => "strip",
+            Op::Dome(_) => "dome",
             Op::Gear(_) => "gear",
             Op::Thread(_) => "thread",
             Op::Coil(_) => "coil",
@@ -1318,6 +1397,8 @@ impl Op {
             Op::Tube(tube) => tube.bounds(),
             Op::Loft(loft) => loft.bounds(),
             Op::Inflate(body) => body.bounds(),
+            Op::Strip(strip) => strip.bounds(),
+            Op::Dome(dome) => dome.bounds(),
             Op::Gear(gear) => gear.bounds(),
             Op::Thread(thread) => thread.bounds(),
             Op::Coil(coil) => coil.bounds(),
@@ -1427,6 +1508,11 @@ impl Join {
     }
 }
 
+/// Range for a distance that can change up to twice as fast as the way goes.
+pub(crate) fn loose(distance: f64) -> (f64, f64) {
+    (distance.min(distance * 0.5), distance.max(distance * 0.5))
+}
+
 /// Distance to children taken together.
 fn joined(children: &[Shape], blend: &Blend, join: Join, p: Vec3) -> f64 {
     join.all(blend, 0..children.len(), |i, p| children[i].distance(p), p)
@@ -1434,15 +1520,21 @@ fn joined(children: &[Shape], blend: &Blend, join: Join, p: Vec3) -> f64 {
 
 /// See `Shape::range`.
 fn range_of(children: &[Shape], width: f64, join: Join, p: Vec3) -> (f64, f64) {
-    let (first, others) = children.split_first().expect("at least one child");
+    ranges_joined(children.iter().map(|child| child.range(p)), width, join)
+}
+
+/// Range of children taken together, given those of each.
+pub(crate) fn ranges_joined(
+    mut ranges: impl Iterator<Item = (f64, f64)>,
+    width: f64,
+    join: Join,
+) -> (f64, f64) {
     let least = |a: f64, b: f64| smooth_min(a, b, width);
-    others.iter().fold(first.range(p), |(low, high), child| {
-        let (child_low, child_high) = child.range(p);
-        match join {
-            Join::Union => (least(low, child_low), high.min(child_high)),
-            Join::Intersect => (low.max(child_low), -least(-high, -child_high)),
-            Join::Difference => (low.max(-child_high), -least(-high, child_low)),
-        }
+    let first = ranges.next().expect("at least one child");
+    ranges.fold(first, |(low, high), (child_low, child_high)| match join {
+        Join::Union => (least(low, child_low), high.min(child_high)),
+        Join::Intersect => (low.max(child_low), -least(-high, -child_high)),
+        Join::Difference => (low.max(-child_high), -least(-high, child_low)),
     })
 }
 
@@ -1455,7 +1547,7 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
     if width <= 0.0 {
         return blend;
     }
-    let sharp = Blend::default();
+    let mut before = Joined::new(join, &children[0]);
     let mut around = children[0].bounds();
     let mut faces = children[0].faces();
     for (i, child) in children.iter().enumerate().skip(1) {
@@ -1474,17 +1566,14 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
         }
         faces.extend(more);
         let seam = Seam::find(
-            (&|p| joined(&children[..i], &sharp, join, p), &|p| {
-                child.distance(p)
-            }),
-            (&|p| range_of(&children[..i], 0.0, join, p), &|p| {
-                child.range(p)
-            }),
+            &before,
+            &Local::whole(child),
             (around.0.max(low), around.1.min(high)),
             (&shared, &single),
             width,
         );
         blend.seams.push(seam);
+        before.push(i, child);
         if join == Join::Union {
             around = (around.0.min(low), around.1.max(high));
         }
@@ -1543,13 +1632,7 @@ fn parse(
         Some(on) => Some(crate::on::place(
             on,
             &format!("{path}.on"),
-            |shape, path| {
-                // It is only looked at, and does not become a piece of the part.
-                let before = context.budget;
-                let shape = parse(shape, path, depth + 1, context);
-                context.budget = before;
-                shape
-            },
+            |shape, path| only_looked_at(shape, path, depth, context),
         )?),
         None => None,
     };
@@ -1750,6 +1833,63 @@ fn parse(
             note = eased(&moved, bend, "inflate");
             Op::Inflate(body)
         }
+        RawOp::Strip {
+            surface,
+            points,
+            width,
+            height,
+            round,
+            ends,
+        } => {
+            positive(&[("width", width), ("height", height)])?;
+            rounding(round, height.min(width * 0.5))?;
+            spend(context, points.len(), path)?;
+            let surface = only_looked_at(surface, &format!("{path}.surface"), depth, context)?;
+            let points: Vec<Vec3> = points.into_iter().map(Vec3::from).collect();
+            let band = Band {
+                width,
+                height,
+                round,
+                has_flat_ends: ends == Ends::Flat,
+            };
+            let (strip, moved) = Strip::new(surface, &points, &band).map_err(fail)?;
+            let far: Vec<String> = (moved.iter().enumerate())
+                .filter(|(_, by)| **by > width)
+                .map(|(point, by)| format!("{point} by {by:.6}"))
+                .collect();
+            note = (!far.is_empty()).then(|| {
+                let far = far.join(", ");
+                format!("`strip` moves `points` {far} m, to the closest places on its surface")
+                    .into()
+            });
+            Op::Strip(strip)
+        }
+        RawOp::Dome {
+            surface,
+            from,
+            to,
+            width,
+            height,
+            depth: inward,
+        } => {
+            let (height, is_hollow) =
+                match (height, inward) {
+                    (Some(height), None) => (height, false),
+                    (None, Some(depth)) => (depth, true),
+                    _ => return Err(fail(
+                        "give either `height`, for a bulge to add, or `depth`, for a hollow to \
+                         cut out"
+                            .into(),
+                    )),
+                };
+            positive(&[
+                ("width", width),
+                (if is_hollow { "depth" } else { "height" }, height),
+            ])?;
+            let surface = only_looked_at(surface, &format!("{path}.surface"), depth, context)?;
+            let line = (from.into(), to.into());
+            Op::Dome(Dome::new(surface, line, width, height, is_hollow).map_err(fail)?)
+        }
         RawOp::Loft { sections } => {
             let points = sections.iter().map(|s| s.points.len()).sum();
             spend(context, points, path)?;
@@ -1889,6 +2029,19 @@ fn parse(
         note,
         ..Shape::placed(op).with_rotation(rotation)
     })
+}
+
+/// Parse a shape that does not become a piece of the part.
+fn only_looked_at(
+    shape: Value,
+    path: &str,
+    depth: usize,
+    context: &mut Context<'_, '_>,
+) -> Result<Shape, SolidError> {
+    let before = context.budget;
+    let shape = parse(shape, path, depth + 1, context);
+    context.budget = before;
+    shape
 }
 
 /// Parse a shape of the recipe's `shapes`.

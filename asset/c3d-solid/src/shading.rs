@@ -4,9 +4,9 @@ use c3d_asset_mesh::{MeshArea, MeshAssetData};
 use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 
-use crate::local::Local;
+use crate::local::Nearby;
 use crate::paint::Look;
-use crate::{Indexed, Shape, Surface, Texture, Vec3};
+use crate::{Indexed, Surface, Texture, Vec3};
 
 /// Faces meeting at more than this angle get separate normals.
 const CREASE_COS: f64 = 0.85;
@@ -39,24 +39,23 @@ const SLIVER_COS: f64 = 0.5;
 /// triangles have `given` normals.
 pub fn render_mesh(
     mesh: &Indexed,
-    shape: &Shape,
+    whole: &Nearby<'_>,
     cell: f64,
     texture: Option<&Texture>,
     given: &[[Vec3; 3]],
 ) -> MeshAssetData {
-    let whole = Local::whole(shape);
     let measured = mesh.triangles.len() - given.len();
     let found = Indexed {
         positions: mesh.positions.clone(),
         triangles: mesh.triangles[..measured].to_vec(),
         labels: Vec::new(),
     };
-    let mut normals = steady_normals(&found, &whole, cell);
+    let mut normals = steady_normals(&found, whole, cell);
     let corners = face_corners(&found);
     let vertices: Vec<usize> = (0..corners.len()).collect();
-    let planes = planes(&found, &normals, &corners, &whole, cell);
+    let planes = planes(&found, &normals, &corners, whole, cell);
     let split = parallel_map(&vertices, |v| {
-        split_vertex(&found, &normals, &planes, &corners[*v], *v, &whole, cell)
+        split_vertex(&found, &normals, &planes, &corners[*v], *v, whole, cell)
     });
 
     let mut split = split;
@@ -136,14 +135,14 @@ fn width(mesh: &Indexed, face: usize) -> f64 {
 
 /// Normals of the faces. Slivers, whose own say little, have that of the surface below them,
 /// unless there is an edge.
-fn steady_normals(mesh: &Indexed, shape: &Local<'_>, cell: f64) -> Vec<Vec3> {
+fn steady_normals(mesh: &Indexed, shape: &Nearby<'_>, cell: f64) -> Vec<Vec3> {
     let mut normals = face_normals(mesh);
     let slivers = (0..normals.len()).filter(|face| width(mesh, *face) <= cell * SLIVER);
     let slivers: Vec<usize> = slivers.collect();
     let exact = parallel_map(&slivers, |face| {
         let corners = mesh.triangles[*face].map(|v| mesh.positions[v as usize]);
         let center = corners.iter().sum::<Vec3>() / 3.0;
-        let at = |p: Vec3| shape.within(p, cell * 0.01).0.normal(p, cell * 1e-3);
+        let at = |p: Vec3| shape.at(p, cell * 0.01).normal(p, cell * 1e-3);
         let normal = at(center);
         let is_smooth = corners
             .iter()
@@ -194,7 +193,7 @@ fn planes(
     mesh: &Indexed,
     normals: &[Vec3],
     corners: &[Vec<Corner>],
-    shape: &Local<'_>,
+    shape: &Nearby<'_>,
     cell: f64,
 ) -> Vec<Option<Plane>> {
     let faces: Vec<usize> = (0..mesh.triangles.len()).collect();
@@ -218,7 +217,7 @@ fn planes(
             .iter()
             .map(|p| p.distance(center))
             .fold(0.0, f64::max);
-        let shape = shape.within(center, reach + cell * 0.01).0;
+        let shape = shape.at(center, reach + cell * 0.01);
         let exact = |p: Vec3| shape.normal(p, cell * 1e-3);
         let normal = exact(center);
         let flat = normal.dot(normals[*face]) >= TILT_COS
@@ -256,12 +255,12 @@ fn split_vertex(
     planes: &[Option<Plane>],
     around: &[Corner],
     vertex: usize,
-    shape: &Local<'_>,
+    shape: &Nearby<'_>,
     cell: f64,
 ) -> Vec<(Vec3, Vec<Corner>)> {
     let p = mesh.positions[vertex];
     // Reduce the shape to what the samples can see.
-    let close = shape.within(p, cell * (INWARD * 2.0 + 0.01)).0;
+    let close = shape.at(p, cell * (INWARD * 2.0 + 0.01));
     let mut group: Vec<usize> = (0..around.len()).collect();
     let mut by_edge: HashMap<u32, usize> = HashMap::new();
     for (i, (face, slot)) in around.iter().enumerate() {
@@ -354,7 +353,7 @@ fn spread(mesh: &Indexed, around: &[Corner], vertex: usize, normal: Vec3) -> [Ve
 
 /// Exact normals at the corners of the triangles of a fine mesh. Where the surface is almost
 /// flat, those of the faces do.
-pub(crate) fn corner_normals(mesh: &Indexed, shape: &Local<'_>, cell: f64) -> Vec<[Vec3; 3]> {
+pub(crate) fn corner_normals(mesh: &Indexed, shape: &Nearby<'_>, cell: f64) -> Vec<[Vec3; 3]> {
     let normals = face_normals(mesh);
     let corners = face_corners(mesh);
     let vertices: Vec<usize> = (0..corners.len()).collect();
@@ -369,7 +368,7 @@ pub(crate) fn corner_normals(mesh: &Indexed, shape: &Local<'_>, cell: f64) -> Ve
             return vec![(mean, around.clone())];
         }
         let p = mesh.positions[*v];
-        let close = shape.within(p, cell * (ASIDE + 0.01)).0;
+        let close = shape.at(p, cell * (ASIDE + 0.01));
         let exact = close.normal(p, cell * 1e-3);
         // An edge of the shape has some of these on its other side.
         let smooth = || {

@@ -15,7 +15,7 @@ const MOST_STEPS: usize = 128;
 const GROUP: usize = 16;
 
 /// `[x, y]`, `[x, y, radius]` or `[x, y, "curve"]`.
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Debug, Deserialize, Clone, Copy)]
 #[serde(
     untagged,
     expecting = "expected [x, y], [x, y, radius] or [x, y, \"curve\"]"
@@ -26,7 +26,7 @@ pub(crate) enum OutlinePoint {
     Curve(f64, f64, Curve),
 }
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Debug, Deserialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Curve {
     Curve,

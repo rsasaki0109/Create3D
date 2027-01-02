@@ -7,7 +7,7 @@ use c3d_core::parallel::parallel_map;
 use serde::{Deserialize, Serialize};
 
 use crate::analyze::analyze_indexed;
-use crate::local::Local;
+use crate::local::{Local, Nearby};
 use crate::pattern::{self, Pattern};
 use crate::shape::normal;
 use crate::{Indexed, Shape, Vec3};
@@ -114,7 +114,7 @@ fn is_one(count: &usize) -> bool {
 /// there are areas that cover nothing.
 pub(crate) fn apply(
     mesh: &mut Indexed,
-    solid: &Shape,
+    solid: &Nearby<'_>,
     areas: &[Area],
     cell: f64,
 ) -> (Vec<Look>, Vec<ColorReport>, Vec<String>) {
@@ -133,7 +133,7 @@ pub(crate) fn apply(
         });
         let mut work = Work {
             mesh,
-            solid: Local::whole(solid),
+            solid,
             area,
             cell,
             values: Vec::new(),
@@ -498,9 +498,9 @@ fn names<'a>(paths: impl Iterator<Item = &'a str>) -> String {
     runs.collect::<Vec<_>>().join(", ")
 }
 
-struct Work<'a> {
+struct Work<'a, 's> {
     mesh: &'a mut Indexed,
-    solid: Local<'a>,
+    solid: &'a Nearby<'s>,
     area: &'a Area,
     cell: f64,
     /// For each vertex, positive outside of the area.
@@ -522,10 +522,10 @@ fn edges([a, b, c]: [u32; 3]) -> [Edge; 3] {
     [(a, b), (b, c), (c, a)].map(|(a, b)| (a.min(b), a.max(b)))
 }
 
-impl Work<'_> {
+impl Work<'_, '_> {
     /// The closest point on the exact surface, for one that is nearly on it.
     fn settle(&self, p: Vec3) -> Vec3 {
-        self.settle_on(&self.solid.within(p, self.cell * 0.01).0, p)
+        self.settle_on(&self.solid.at(p, self.cell * 0.01), p)
     }
 
     /// The same, with a solid reduced to a ball around `p`.
@@ -710,7 +710,7 @@ impl Work<'_> {
         let (near, far) = (self.at(if outer == a { b } else { a }), self.at(outer));
         let (mut low, mut high) = (0.0, 1.0);
         let reach = near.distance(far) * 0.5 + self.cell * 0.01;
-        let solid = self.solid.within(near.lerp(far, 0.5), reach).0;
+        let solid = self.solid.at(near.lerp(far, 0.5), reach);
         for _ in 0..24 {
             let middle = (low + high) * 0.5;
             if self.height(self.settle_on(&solid, near.lerp(far, middle))) > 0.0 {

@@ -3,6 +3,7 @@
 use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 
+use crate::local::{Joined, Local};
 use crate::Vec3;
 
 /// Points per group, see `Polygon`.
@@ -139,18 +140,11 @@ struct Point {
 impl Seam {
     /// Find where `a` and `b` are both zero, inside a box. `None` if they never are.
     ///
-    /// `ranges` are their `Shape::range`, of either sign. A corner between them is where both are
-    /// positive, as for a union. `faces` are flat faces that both have, and those that only
+    /// A corner between them is where both are positive, as for a union. `faces` are flat faces that both have, and those that only
     /// one of them does.
     pub(crate) fn find(
-        (a, b): (
-            &(impl Fn(Vec3) -> f64 + Sync),
-            &(impl Fn(Vec3) -> f64 + Sync),
-        ),
-        ranges: (
-            &(impl Fn(Vec3) -> (f64, f64) + Sync),
-            &(impl Fn(Vec3) -> (f64, f64) + Sync),
-        ),
+        a: &Joined<'_>,
+        b: &Local<'_>,
         (low, high): (Vec3, Vec3),
         faces: (&[Face], &[Face]),
         width: f64,
@@ -175,7 +169,7 @@ impl Seam {
                 .iter()
                 .flat_map(|c| [*c - half * axis, *c + half * axis])
                 .collect();
-            let near = parallel_map(&halves, |p| reaches(ranges.0(*p)) && reaches(ranges.1(*p)));
+            let near = parallel_map(&halves, |p| reaches(a.range(*p)) && reaches(b.range(*p)));
             centers = halves
                 .into_iter()
                 .zip(near)
@@ -186,10 +180,13 @@ impl Seam {
             }
         }
         let radius = half.size();
-        let least = |p: Vec3| a(p).min(b(p));
+        // Most of both is too far away to matter.
+        let close = |p: Vec3, reach: f64| (a.within(p, reach), b.within(p, reach).0);
         let mut points = parallel_map(&centers, |p| {
-            let at = settle(a, b, *p, radius);
-            (at, weight(&least, at, width * RING))
+            let (a, b) = close(*p, radius * 2.1 + width * RING * 1.1);
+            let (a, b) = (|p| a.distance(p), |p| b.distance(p));
+            let at = settle(&a, &b, *p, radius);
+            (at, weight(&|p| a(p).min(b(p)), at, width * RING))
         });
         // Neighboring boxes find the same places, and from afar a few points look like a line.
         let apart = radius.max(width * 0.25);
@@ -197,7 +194,10 @@ impl Seam {
         points.sort_by(|x, y| spot(&x.0).cmp(&spot(&y.0)).then(y.1.total_cmp(&x.1)));
         points.dedup_by_key(|p| spot(&p.0));
         let found = parallel_map(&points, |(at, _)| {
-            let mut found = ends(a, b, *at, apart * 2.0);
+            let (a, b) = close(*at, apart * 3.5 + width * 1.5);
+            let (a, b) = (|p| a.distance(p), |p| b.distance(p));
+            let least = |p: Vec3| a(p).min(b(p));
+            let mut found = ends(&a, &b, *at, apart * 2.0);
             // The rims of both may be rounded, which hides the face from the curve.
             let shared = faces.0.iter().map(|face| (face, true));
             for (face, shared) in shared.chain(faces.1.iter().map(|face| (face, false))) {
@@ -245,7 +245,12 @@ impl Seam {
             near.retain(|index| {
                 let face = &ends[*index as usize];
                 let (height, normal) = face.over(at);
-                !single[*index as usize] || !rises(&least, at - normal * height, face, width)
+                let place = at - normal * height;
+                !single[*index as usize] || {
+                    let (a, b) = close(place, width * 1.5);
+                    let least = |p: Vec3| a.distance(p).min(b.distance(p));
+                    !rises(&least, place, face, width)
+                }
             });
             near
         });

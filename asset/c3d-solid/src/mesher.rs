@@ -654,7 +654,7 @@ impl<'a> Grid<'a> {
     fn near<T: Sync, R: Send + Clone>(
         &self,
         items: &[T],
-        cell: impl Fn(&T) -> [usize; 3],
+        cell: impl Fn(&T) -> [usize; 3] + Sync,
         run: impl Fn(&Local<'_>, &T) -> R + Sync,
     ) -> Vec<R> {
         let mut blocks: HashMap<[usize; 3], Vec<usize>> = HashMap::new();
@@ -671,10 +671,15 @@ impl<'a> Grid<'a> {
             1.1 + MOVE
         };
         let radius = (BLOCK as f64 * 0.5 + beyond) * 3f64.sqrt() * self.cell;
+        let close = (0.5 + beyond) * 3f64.sqrt() * self.cell;
         let done = parallel_map(&blocks, |(block, indices)| {
             let center = self.regular(block.map(|n| n * BLOCK)) + self.cell * BLOCK as f64 * 0.5;
             let local = whole.within(center, radius).0;
-            let results = indices.iter().map(|index| run(&local, &items[*index]));
+            let results = indices.iter().map(|index| {
+                let item = &items[*index];
+                let middle = self.regular(cell(item)) + self.cell * 0.5;
+                run(&local.closer(middle, close), item)
+            });
             results.collect::<Vec<_>>()
         });
         let mut results: Vec<Option<R>> = vec![None; items.len()];

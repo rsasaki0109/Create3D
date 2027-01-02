@@ -42,36 +42,8 @@ pub(crate) fn place(
     let fail = |message: String| SolidError::new(path, message);
     let on: On = serde_json::from_value(value).map_err(|err| fail(err.to_string()))?;
     let (from, to) = (Vec3::from(on.from), Vec3::from(on.to));
-    if from == to {
-        return Err(fail("`from` and `to` are equal".into()));
-    }
     let shape = parse(on.shape, &format!("{path}.shape"))?;
-    let distance = |t: f64| shape.distance(from.lerp(to, t));
-    if distance(0.0) <= 0.0 {
-        return Err(fail(
-            "`from` is inside of the shape; the line has to come from outside".into(),
-        ));
-    }
-    let Some((mut low, mut high)) = (1..=STEPS)
-        .map(|i| f64::from(i) / f64::from(STEPS))
-        .find(|t| distance(*t) <= 0.0)
-        .map(|t| (t - 1.0 / f64::from(STEPS), t))
-    else {
-        let nearest = (0..=STEPS).map(|i| distance(f64::from(i) / f64::from(STEPS)));
-        let nearest = nearest.fold(f64::INFINITY, f64::min);
-        return Err(fail(format!(
-            "the line from `from` to `to` does not meet the shape: it stays {nearest:.6} m away"
-        )));
-    };
-    for _ in 0..50 {
-        let middle = (low + high) * 0.5;
-        if distance(middle) > 0.0 {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    let place = from.lerp(to, high);
+    let place = first_met(&shape, from, to).map_err(fail)?;
     let back = (from - to).unit();
     let up = match on.up {
         Up::Line => back,
@@ -83,6 +55,37 @@ pub(crate) fn place(
         }
     };
     Ok((place, upright(up)))
+}
+
+/// Where the line between two points first meets the surface of a shape.
+pub(crate) fn first_met(shape: &Shape, from: Vec3, to: Vec3) -> Result<Vec3, String> {
+    if from == to {
+        return Err("`from` and `to` are equal".into());
+    }
+    let distance = |t: f64| shape.distance(from.lerp(to, t));
+    if distance(0.0) <= 0.0 {
+        return Err("`from` is inside of the shape; the line has to come from outside".into());
+    }
+    let Some((mut low, mut high)) = (1..=STEPS)
+        .map(|i| f64::from(i) / f64::from(STEPS))
+        .find(|t| distance(*t) <= 0.0)
+        .map(|t| (t - 1.0 / f64::from(STEPS), t))
+    else {
+        let nearest = (0..=STEPS).map(|i| distance(f64::from(i) / f64::from(STEPS)));
+        let nearest = nearest.fold(f64::INFINITY, f64::min);
+        return Err(format!(
+            "the line from `from` to `to` does not meet the shape: it stays {nearest:.6} m away"
+        ));
+    };
+    for _ in 0..50 {
+        let middle = (low + high) * 0.5;
+        if distance(middle) > 0.0 {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    Ok(from.lerp(to, high))
 }
 
 /// Turns +Y to `up`, and -Z as far up as that leaves: what is flat on the ground with its top
