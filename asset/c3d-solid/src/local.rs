@@ -70,6 +70,13 @@ impl<'a> Local<'a> {
         distance * self.shape.scale
     }
 
+    /// Outward unit normal and about how far the surface is, also where the distances that the
+    /// shape tells change faster or slower than the way.
+    pub(crate) fn plane(&self, p: Vec3, step: f64) -> (Vec3, f64) {
+        let (normal, speed) = crate::shape::slope(|p| self.distance(p), p, step);
+        (normal, self.distance(p) / speed.clamp(0.25, 2.0))
+    }
+
     /// Outward unit normal, for points inside the ball.
     pub(crate) fn normal(&self, p: Vec3, step: f64) -> Vec3 {
         crate::shape::normal(|p| self.distance(p), p, step)

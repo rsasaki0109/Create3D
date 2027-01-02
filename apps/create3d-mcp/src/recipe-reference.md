@@ -90,8 +90,7 @@ origin is then that place and +Y points away from the surface, and `at` and `rot
   - `{ "op": "dome", "surface": "head", "from": [0.008, 0.047, 0.05], "to": [0.008, 0.047, 0], "width": 0.003,
     "height": 0.0009 }` is an eye, where the line first meets the surface: a circle of `width` as seen
     along the line, also on a slant, that stands out `height` in the middle. Add it. With `depth`
-    instead of `height` it is a pit to subtract; where the surface is steep as seen along the line,
-    subtract a `cylinder`, whose rim is cleaner there.
+    instead of `height` it is a pit to subtract.
 - **Round holes** by `cylinder`, `cone`, or both on one axis in a `union`, as for countersunk screws,
   are exact in flat faces, however small.
 - **Text** stands on y = 0, reads from +Z, and is centered on x = 0, or has its `"left"` or `"right"`
@@ -169,7 +168,7 @@ Bodies such as mice, bottles, handles, hulls, and ducts.
 - For a flat side along Z, such as the bottom of a mouse, let the sections go about as far below the
   widest place as above it, and `intersect` with a box: outlines that are low there have sharp sides.
 - `measure` tells the `smoothness`, also of a shape from `shapes` before it is cut, or of a part `except`
-  around the cuts.
+  within a `margin` of its `"cuts"`.
 
 ## Topic `motion`: joints and animation
 

@@ -524,6 +524,7 @@ mod tests {
         };
         assert!(notes(1.1).is_empty());
         let notes = notes(1.3);
-        assert!(notes[0].contains("`points` 0 by 0.300000 m"), "{notes:?}");
+        let expected = "the `strip` at `shape` moves `points` 0 by 0.300000 m";
+        assert!(notes[0].contains(expected), "{notes:?}");
     }
 }
