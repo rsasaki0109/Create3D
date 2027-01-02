@@ -943,7 +943,8 @@ impl Measure<'_> {
         Ok(LineReport { solid })
     }
 
-    /// How far the outline of a part, or of one of the `shapes` of a recipe, is from points, seen
+    /// How far the outline of a part, or of one of the `shapes` of a recipe, is from points, and
+    /// where it is hollow, seen
     /// along an axis with the number `axis`. Points have the other two coordinates: x and y along
     /// Z, z and y along X, x and z along Y.
     pub fn outline(
@@ -954,16 +955,17 @@ impl Measure<'_> {
         within: f64,
     ) -> ProjectResult<OutlineReport> {
         let (shape, body);
-        let (field, back) = match of {
+        let (field, world) = match of {
             Of::Part(name) => {
                 body = self.find(name)?;
                 (&body.field, DMat4::IDENTITY)
             }
             Of::Shape(name) => {
                 shape = self.shape(name)?;
-                (&shape.built.field, shape.world.inverse())
+                (&shape.built.field, shape.world)
             }
         };
+        let back = world.inverse();
         let (low, high) = field.bounds();
         let size = (high - low).length();
         let scale = back.x_axis.length().recip();
@@ -977,7 +979,29 @@ impl Measure<'_> {
             let solid = field.solid_along(back.transform_point3(from), along);
             !solid.is_empty()
         };
-        Ok(relief::outline(inside, points, size * scale, within))
+        let corners = (0..8).map(|i| {
+            let pick = |bit: usize, low: f64, high: f64| if i >> bit & 1 == 0 { low } else { high };
+            let corner = DVec3::new(
+                pick(0, low.x, high.x),
+                pick(1, low.y, high.y),
+                pick(2, low.z, high.z),
+            );
+            let p = world.transform_point3(corner);
+            match axis {
+                0 => DVec2::new(p.z, p.y),
+                1 => DVec2::new(p.x, p.z),
+                _ => p.truncate(),
+            }
+        });
+        let limits = [DVec2::INFINITY, DVec2::NEG_INFINITY];
+        let corners = corners.fold(limits, |[low, high], p| [low.min(p), high.max(p)]);
+        Ok(relief::outline(
+            inside,
+            points,
+            corners,
+            size * scale,
+            within,
+        ))
     }
 
     /// What stands out of one of the `shapes` of a recipe or is cut into it, where a line first
@@ -1097,9 +1121,10 @@ struct Plane {
 }
 
 impl Plane {
-    /// Meshes are a little uneven along thin edges, so this is not strict.
+    /// Meshes are a little uneven along thin edges, where narrow triangles are tilted, so this is
+    /// not strict.
     fn holds(&self, p: DVec3, normal: DVec3) -> bool {
-        normal.dot(self.normal) > 0.98 && (p.dot(self.normal) - self.at).abs() < self.tolerance
+        normal.dot(self.normal) > 0.9 && (p.dot(self.normal) - self.at).abs() < self.tolerance
     }
 }
 
@@ -1122,7 +1147,8 @@ fn pierced(part: &[(DVec3, DVec3, f64)], other: &[DVec3]) -> Vec<Plane> {
     }
     let mut planes: Vec<Plane> = Vec::new();
     let mut large: Vec<_> = counts.into_values().filter(|c| c.0 > least).collect();
-    large.sort_unstable();
+    // The largest first, as others that are a little tilted may lie in it.
+    large.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     for (_, i) in large {
         let (p, normal, _) = part[i];
         if planes.iter().any(|plane| plane.holds(p, normal)) {
@@ -1968,12 +1994,12 @@ mod tests {
         let corners = [[0.05, 0.03], [0.15, 0.03], [0.149, 0.0]].map(DVec2::from);
         for of in [Of::Part("body"), Of::Shape("block")] {
             let outline = measure.outline(of, 2, &corners, 5e-4).expect("outline");
-            near(outline.most_off, 0.001, 1e-5);
+            near(outline.most_off.expect("points"), 0.001, 1e-5);
             assert_eq!(outline.beyond.len(), 1, "{outline:?}");
         }
         let side = [DVec2::new(0.02, 0.0), DVec2::new(0.0, 0.03)];
         let side = measure.outline(Of::Part("body"), 0, &side, 1e-4);
-        near(side.expect("side").most_off, 0.0, 1e-5);
+        near(side.expect("side").most_off.expect("points"), 0.0, 1e-5);
     }
 
     #[test]

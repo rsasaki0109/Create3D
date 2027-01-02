@@ -4,7 +4,7 @@ use c3d_asset_mesh::{MeshArea, MeshAssetData};
 use c3d_core::math::Length;
 use c3d_core::parallel::parallel_map;
 
-use crate::local::Nearby;
+use crate::local::{At, Nearby};
 use crate::paint::Look;
 use crate::{Indexed, Surface, Texture, Vec3};
 
@@ -22,6 +22,8 @@ const FLAT_COS: f64 = 1.0 - 1.5e-6;
 const ALMOST_FLAT_COS: f64 = 0.9994;
 /// Where they are this close, no two of them are far enough apart for an edge.
 const NO_EDGE_COS: f64 = 0.999;
+/// Where they are this close, the surface is round or has a shallow edge.
+const ROUND_COS: f64 = 0.98;
 /// How far from a corner to look at the normals of a face, in cells.
 const INWARD: f64 = 1.2;
 /// How far such a face may be tilted against them.
@@ -258,9 +260,29 @@ fn split_vertex(
     shape: &Nearby<'_>,
     cell: f64,
 ) -> Vec<(Vec3, Vec<Corner>)> {
+    // Stamps leave vertices without faces.
+    if around.is_empty() {
+        return Vec::new();
+    }
     let p = mesh.positions[vertex];
     // Reduce the shape to what the samples can see.
     let close = shape.at(p, cell * (INWARD * 2.0 + 0.01));
+    // Where it is smooth and nothing is flat, that is all there is to find out.
+    if !planes.is_empty() && around.iter().all(|(face, _)| planes[*face].is_none()) {
+        let mean = around.iter().map(|(face, _)| normals[*face]).sum::<Vec3>();
+        let mean = mean.unit_or(Vec3::Y);
+        if around
+            .iter()
+            .all(|(face, _)| normals[*face].dot(mean) >= ROUND_COS)
+        {
+            let exact = close.normal(p, cell * 1e-3);
+            if exact.dot(mean) >= ROUND_COS
+                && is_smooth(mesh, &close, around, vertex, [mean, exact], cell)
+            {
+                return vec![(exact, around.to_vec())];
+            }
+        }
+    }
     let mut group: Vec<usize> = (0..around.len()).collect();
     let mut by_edge: HashMap<u32, usize> = HashMap::new();
     for (i, (face, slot)) in around.iter().enumerate() {
@@ -329,6 +351,24 @@ fn split_vertex(
     out
 }
 
+/// Whether the shape has no edge at a vertex, where it has the `exact` normal and the faces
+/// have that of `mean`.
+fn is_smooth(
+    mesh: &Indexed,
+    close: &At<'_, '_>,
+    around: &[Corner],
+    vertex: usize,
+    [mean, exact]: [Vec3; 2],
+    cell: f64,
+) -> bool {
+    let p = mesh.positions[vertex];
+    // An edge has some of these on its other side.
+    spread(mesh, around, vertex, mean).into_iter().all(|way| {
+        let beside = close.normal(p + way * (cell * ASIDE), cell * 1e-3);
+        beside.dot(exact) >= JUMP_COS
+    })
+}
+
 /// A place in a face just beside its edge from `vertex` to `other`, close to `vertex`.
 fn beside(mesh: &Indexed, face: usize, vertex: usize, other: u32, cell: f64) -> Vec3 {
     let t = mesh.triangles[face];
@@ -370,13 +410,7 @@ pub(crate) fn corner_normals(mesh: &Indexed, shape: &Nearby<'_>, cell: f64) -> V
         let p = mesh.positions[*v];
         let close = shape.at(p, cell * (ASIDE + 0.01));
         let exact = close.normal(p, cell * 1e-3);
-        // An edge of the shape has some of these on its other side.
-        let smooth = || {
-            spread(mesh, around, *v, mean).into_iter().all(|way| {
-                let beside = close.normal(p + way * (cell * ASIDE), cell * 1e-3);
-                beside.dot(exact) >= JUMP_COS
-            })
-        };
+        let smooth = || is_smooth(mesh, &close, around, *v, [mean, exact], cell);
         if (closest >= NO_EDGE_COS || smooth()) && exact.dot(mean) >= CREASE_COS {
             return vec![(exact, around.clone())];
         }

@@ -40,11 +40,31 @@ const BESIDE: f64 = 0.05;
 /// there too, edges turned along it make up for that.
 const BONUS: f64 = 1.0;
 
+/// A vertex that would move by less than this, in cells, is where it belongs.
+const CLOSE: f64 = 0.05;
+
 /// How far outside the shape a vertex may be moved, in cells.
 const OUT: f64 = 1e-3;
 
 /// Cosine of the angle between surfaces close to a vertex from which on there is an edge.
 const EDGE: f64 = 0.8;
+
+/// Cosine of the angle between faces up to which they are as good as flat.
+const SAME: f64 = 0.97;
+
+fn normal_of([a, b, c]: [Vec3; 3]) -> Option<Vec3> {
+    let across = (b - a).cross(c - a);
+    let long = a.gap(b).max(b.gap(c)).max(c.gap(a));
+    (across.size() > long * long * FLAT).then(|| across.unit_or(Vec3::ZERO))
+}
+
+/// Whether faces are as good as flat together. No other way to connect them is better then.
+fn are_flat(mut normals: impl Iterator<Item = Option<Vec3>>) -> bool {
+    let Some(Some(first)) = normals.next() else {
+        return false;
+    };
+    normals.all(|normal| normal.is_some_and(|normal| normal.dot(first) > SAME))
+}
 
 fn has_edge(planes: &[Crossing]) -> bool {
     let differ = |a: &Crossing| planes.iter().any(|b| a.normal.dot(b.normal) < EDGE);
@@ -103,19 +123,25 @@ fn moved(
 ) -> Option<(f64, Vec3)> {
     let at = |v: u32| mesh.positions[v as usize];
     let from = at(v);
+    if are_flat(
+        ring.iter()
+            .map(|side| normal_of([from, at(side[0]), at(side[1])])),
+    ) {
+        return None;
+    }
     let far = ring.iter().map(|side| at(side[0]).gap(from));
-    let shape = whole.at(from, far.fold(0.0, f64::max) + cell * (1.01 + FAR));
-    let cost = |place: Vec3| {
+    let far = far.fold(0.0, f64::max);
+    let cost = |shape: &At<'_, '_>, place: Vec3| {
         let first = (shape.distance(place).abs() / cell, 0.0);
         ring.iter().fold(first, |(sum, most), [a, b]| {
             let (a, b) = (at(*a), at(*b));
             let off = shape.distance((place + a) * 0.5).abs() / cell;
-            let turned = turned(&shape, cell, [place, a, b]);
+            let turned = turned(shape, cell, [place, a, b]);
             (sum + off + turned * ACROSS, turned.max(most))
         })
     };
     // The surface on the way to each neighbor.
-    let around = |from: Vec3, aside: f64| -> Vec<Crossing> {
+    let around = |shape: &At<'_, '_>, from: Vec3, aside: f64| -> Vec<Crossing> {
         let planes = ring.iter().map(|side| {
             let way = at(side[0]) - from;
             let p = from + way.unit_or(Vec3::ZERO) * way.size().min(cell * aside);
@@ -127,15 +153,29 @@ fn moved(
         });
         planes.collect()
     };
-    let (now, worst) = cost(from);
-    if now < WORSE * 2.0 || worst < TURNED && !has_edge(&around(from, ASIDE[0])) {
+    // First with only what is close by.
+    let shape = whole.at(from, far.max(cell * ASIDE[0]) + cell * 0.01);
+    let (now, worst) = cost(&shape, from);
+    if now < WORSE * 2.0 {
         return None;
     }
+    let is_on_edge = has_edge(&around(&shape, from, BESIDE));
+    // Only to get to an edge are vertices moved that turn nothing away.
+    let beside = around(&shape, from, ASIDE[0]);
+    if worst < TURNED && (is_on_edge || !has_edge(&beside)) {
+        return None;
+    }
+    // Most are where they belong.
+    let is_folded = worst > FOLDED;
+    if !is_folded && meet(&beside, from, 0.05).gap(from) < cell * CLOSE {
+        return None;
+    }
+    let shape = whole.at(from, far + cell * (1.01 + FAR));
     // The place where the surfaces around `start` meet.
     let met = |start: Vec3| {
         let mut best = start;
         for aside in ASIDE {
-            best = meet(&around(best, aside), best, 0.05);
+            best = meet(&around(&shape, best, aside), best, 0.05);
             if !best.is_finite() || best.gap(start) > cell * FAR {
                 return None;
             }
@@ -144,16 +184,15 @@ fn moved(
     };
     // In the middle of its neighbors, a vertex folds nothing over.
     let middle = ring.iter().map(|side| at(side[0])).sum::<Vec3>() / ring.len() as f64;
-    let is_on_edge = has_edge(&around(from, BESIDE));
-    let is_folded = worst > FOLDED && middle.gap(from) < cell;
+    let is_folded = is_folded && middle.gap(from) < cell;
     let starts = [Some(from), is_folded.then_some(middle)];
     let places = starts.into_iter().flatten().filter_map(|start| {
         let place = met(start)?;
         if shape.distance(place) > cell * OUT {
             return None;
         }
-        let (then, most) = cost(place);
-        let gets_there = !is_on_edge && has_edge(&around(place, BESIDE));
+        let (then, most) = cost(&shape, place);
+        let gets_there = !is_on_edge && has_edge(&around(&shape, place, BESIDE));
         // On a round surface vertices are a little outside, which makes up for what the flat
         // triangles between them lack.
         if worst < TURNED && !gets_there {
@@ -270,6 +309,9 @@ fn gain(mesh: &Indexed, whole: &Nearby<'_>, cell: f64, side: Edge, faces: [u32; 
         return None;
     }
     let [a, b, c, d] = [a, b, c, d].map(|v| mesh.positions[v as usize]);
+    if are_flat([[a, b, c], [b, a, d]].into_iter().map(normal_of)) {
+        return None;
+    }
     let middle = (a + b + c + d) * 0.25;
     let reach = [a, b, c, d].map(|p| p.gap(middle)).into_iter();
     let shape = whole.at(middle, reach.fold(0.0, f64::max) + cell * 0.01);
