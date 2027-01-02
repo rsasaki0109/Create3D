@@ -9,7 +9,7 @@ use std::ops::Deref;
 use c3d_core::parallel::parallel_map;
 
 use crate::blend::{smooth_min, Blend};
-use crate::shape::{Join, Op, Shape};
+use crate::shape::{loose, ranges_joined, Join, Op, Shape};
 use crate::Vec3;
 
 /// A shape as seen from inside a ball.
@@ -21,7 +21,7 @@ pub(crate) struct Local<'a> {
 enum Parts<'a> {
     /// All of the shape.
     All,
-    /// The child of a shell or offset.
+    /// The child of a shell or offset, or the surface that a strip or dome follows.
     One(Box<Local<'a>>),
     /// Children that matter, with their places in the list.
     Some(Vec<(usize, Local<'a>)>),
@@ -39,6 +39,8 @@ impl<'a> Local<'a> {
             Op::Shell { child, .. } | Op::Offset { child, .. } => {
                 Parts::One(Box::new(Self::whole(child)))
             }
+            Op::Strip(strip) => Parts::One(Box::new(Self::whole(strip.surface()))),
+            Op::Dome(dome) => Parts::One(Box::new(Self::whole(dome.surface()))),
             _ => Parts::All,
         };
         Self { shape, parts }
@@ -53,6 +55,8 @@ impl<'a> Local<'a> {
                 d.max(-(d + thickness))
             }
             (Op::Offset { distance, .. }, Parts::One(child)) => child.distance(p) - distance,
+            (Op::Strip(strip), Parts::One(child)) => strip.distance_by(p, |p| child.distance(p)),
+            (Op::Dome(dome), Parts::One(child)) => dome.distance_by(p, |p| child.distance(p)),
             (op, Parts::Some(children)) => {
                 let (blend, join) = joint(op);
                 let distance = |index: usize, p: Vec3| {
@@ -86,6 +90,11 @@ impl<'a> Local<'a> {
             return normal;
         }
         self.normal(p, step * 0.01)
+    }
+
+    /// `Shape::range`.
+    pub(crate) fn range(&self, point: Vec3) -> (f64, f64) {
+        self.shape.range(point)
     }
 
     /// Whether there is only one thing left.
@@ -129,10 +138,64 @@ impl<'a> Local<'a> {
                 let (parts, range) = chosen(children, blend, join, center, radius);
                 (Parts::Some(parts), range)
             }
+            (Op::Strip(strip), Parts::One(child)) => {
+                let child = child.within(center, radius).0;
+                let distance = strip.distance_by(center, |p| child.distance(p));
+                (Parts::One(Box::new(child)), loose(distance))
+            }
+            (Op::Dome(dome), Parts::One(child)) => {
+                let child = child.within(center, radius + dome.around()).0;
+                let distance = dome.distance_by(center, |p| child.distance(p));
+                (Parts::One(Box::new(child)), loose(distance))
+            }
             (op, _) => (Parts::All, op.range(center)),
         };
         let shape = self.shape;
         (Self { shape, parts }, (low * scale, high * scale))
+    }
+}
+
+/// Shapes joined without a blend.
+pub(crate) struct Joined<'a> {
+    join: Join,
+    children: Vec<(usize, Local<'a>)>,
+}
+
+impl<'a> Joined<'a> {
+    pub(crate) fn new(join: Join, first: &'a Shape) -> Self {
+        Self {
+            join,
+            children: vec![(0, Local::whole(first))],
+        }
+    }
+
+    /// Add the next one, with its number.
+    pub(crate) fn push(&mut self, index: usize, shape: &'a Shape) {
+        self.children.push((index, Local::whole(shape)));
+    }
+
+    pub(crate) fn distance(&self, p: Vec3) -> f64 {
+        let distance = |index: usize, p: Vec3| {
+            let place = self.children.binary_search_by_key(&index, |(i, _)| *i);
+            self.children[place.expect("one of them")].1.distance(p)
+        };
+        let numbers = self.children.iter().map(|(i, _)| *i);
+        self.join.all(&Blend::default(), numbers, distance, p)
+    }
+
+    /// See `Shape::range`.
+    pub(crate) fn range(&self, p: Vec3) -> (f64, f64) {
+        let ranges = self.children.iter().map(|(_, child)| child.range(p));
+        ranges_joined(ranges, 0.0, self.join)
+    }
+
+    /// Without what cannot matter within `radius` of `center`.
+    pub(crate) fn within(&self, center: Vec3, radius: f64) -> Self {
+        let (children, _) = chosen(&self.children, &Blend::default(), self.join, center, radius);
+        Self {
+            join: self.join,
+            children,
+        }
     }
 }
 
@@ -286,14 +349,18 @@ mod tests {
 
     #[test]
     fn what_is_kept_has_the_same_distances() {
-        let shape = json!({ "op": "difference", "smooth": 0.02, "children": [
-            { "op": "union", "smooth": 0.1, "children": [
-                { "op": "inflate", "thickness": 0.5,
-                    "points": [[-1, -0.5, "curve"], [1, -0.4, "curve"], [0, 0.6, "curve"]] },
-                { "op": "box", "size": [0.5, 0.5, 0.5], "at": [0.8, 0, 0], "rotate": [0, 30, 20] }] },
+        let body = json!({ "op": "union", "smooth": 0.1, "children": [
+            { "op": "inflate", "thickness": 0.5,
+                "points": [[-1, -0.5, "curve"], [1, -0.4, "curve"], [0, 0.6, "curve"]] },
+            { "op": "box", "size": [0.5, 0.5, 0.5], "at": [0.8, 0, 0], "rotate": [0, 30, 20] }] });
+        let shape = json!({ "op": "difference", "smooth": 0.02, "children": [body,
             { "op": "cylinder", "radius": 0.1, "height": 2 },
             { "op": "shell", "thickness": 0.05, "child":
-                { "op": "sphere", "radius": 0.3, "at": [0.8, 0.3, 0] } }] });
+                { "op": "sphere", "radius": 0.3, "at": [0.8, 0.3, 0] } },
+            { "op": "strip", "surface": body, "width": 0.1, "height": 0.05,
+                "points": [[-0.8, -0.3, 0.1], [0, 0, 0.3], [0.7, 0, 0.4]] },
+            { "op": "dome", "surface": body, "width": 0.3, "depth": 0.1,
+                "from": [-0.3, 0.1, 1], "to": [-0.3, 0.1, 0] }] });
         let shape = Shape::parse(shape, "s", &|_| unreachable!()).expect("shape");
         let cell = 0.03;
         let share = |i: u32, by: f64| (f64::from(i) * by).fract() * 2.0 - 1.0;

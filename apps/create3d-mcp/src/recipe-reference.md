@@ -83,14 +83,15 @@ origin is then that place and +Y points away from the surface, and `at` and `rot
 - **Strips and domes** follow a `surface`, which is another shape, mostly one of `shapes`; do not offset copies
   of a body for that. Wrap them in `mirror` for both sides. Two cells of `resolution` across are enough.
   - `{ "op": "strip", "surface": "head", "points": [[0.005, 0.06, 0.01], [-0.002, 0.05, 0.012], [0, 0.04, 0.01]],
-    "width": 0.0015, "height": 0.001 }` runs smoothly through the points, which only have to be near the
-    surface, and reaches `height` out of it and as deep into it: subtract it for a groove as deep all
+    "width": 0.0015, "height": 0.001 }` runs smoothly through the closest places on the surface, which
+    `notes` tell if they are farther away than `width`, and reaches `height` out of it and as deep into it: subtract it for a groove as deep all
     along, as of a mane, mouth, or panel seam, or add it for a ridge. `ends` are `"round"` or `"flat"`;
     `round` rounds the long edges. Points at the outline of a side view lead it around the edge.
   - `{ "op": "dome", "surface": "head", "from": [0.008, 0.047, 0.05], "to": [0.008, 0.047, 0], "width": 0.003,
     "height": 0.0009 }` is an eye, where the line first meets the surface: a circle of `width` as seen
     along the line, also on a slant, that stands out `height` in the middle. Add it. With `depth`
-    instead of `height` it is a pit to subtract.
+    instead of `height` it is a pit to subtract; where the surface is steep as seen along the line,
+    subtract a `cylinder`, whose rim is cleaner there.
 - **Round holes** by `cylinder`, `cone`, or both on one axis in a `union`, as for countersunk screws,
   are exact in flat faces, however small.
 - **Text** stands on y = 0, reads from +Z, and is centered on x = 0, or has its `"left"` or `"right"`

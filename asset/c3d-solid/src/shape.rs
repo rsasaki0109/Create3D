@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use c3d_core::math::{DQuat, DVec2, Length};
 use serde::Deserialize;
@@ -11,6 +11,7 @@ use crate::follow::{Band, Dome, Strip};
 use crate::gear::{Gear, Placed, Teeth};
 use crate::inflate::{Inflate, Thickness};
 use crate::letters::{Align, Letters};
+use crate::local::{Joined, Local};
 use crate::loft::{Loft, Section};
 use crate::outline::{trace_eased, OutlinePoint};
 use crate::paint::{Area, Look, Paint};
@@ -80,6 +81,15 @@ impl<'a> Named<'a> {
         Ok(shape)
     }
 }
+
+/// So many shapes of parts are kept, as a recipe is read again for every step of the work on it.
+const MOST_KEPT: usize = 16;
+
+/// What was read lately, by all that it depends on, the latest last: the shape, and the named
+/// ones that it uses.
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+type Kept = (String, Shape, BTreeMap<String, Value>);
 
 const MAX_DEPTH: usize = 64;
 const MAX_COPIES: u32 = 1024;
@@ -605,6 +615,38 @@ impl Shape {
             named,
         };
         parse(value, path, 0, &mut context)
+    }
+
+    /// Like `parse_named`, but takes what was read lately from the same description.
+    pub(crate) fn parse_kept(
+        value: Value,
+        path: &str,
+        meshes: &MeshSource<'_>,
+        named: &mut Named<'_>,
+    ) -> Result<Self, SolidError> {
+        let Named {
+            shapes, parameters, ..
+        } = &*named;
+        let key = format!("{value} {parameters:?} {shapes:?}");
+        let kept = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut kept = kept();
+            if let Some(place) = kept.iter().position(|(other, ..)| *other == key) {
+                kept[place..].rotate_left(1);
+                let (_, shape, used) = &kept[kept.len() - 1];
+                named.used.extend(used.clone());
+                return Ok(shape.clone());
+            }
+        }
+        let shape = Self::parse_named(value, path, meshes, named)?;
+        // Imported files can change.
+        if shape.meshes().is_empty() {
+            let mut kept = kept();
+            kept.push((key, shape.clone(), named.used.clone()));
+            let old = kept.len().saturating_sub(MOST_KEPT);
+            kept.drain(..old);
+        }
+        Ok(shape)
     }
 
     /// Signed distance to the surface, or a value closer to 0; negative inside. Where
@@ -1301,10 +1343,7 @@ impl Op {
                 (low - distance, high - distance)
             }
             // These can change somewhat faster than the way goes.
-            Op::Strip(_) | Op::Dome(_) => {
-                let distance = self.distance(p);
-                (distance.min(distance * 0.5), distance.max(distance * 0.5))
-            }
+            Op::Strip(_) | Op::Dome(_) => loose(self.distance(p)),
             _ => {
                 let distance = self.distance(p);
                 (distance, distance)
@@ -1469,6 +1508,11 @@ impl Join {
     }
 }
 
+/// Range for a distance that can change up to twice as fast as the way goes.
+pub(crate) fn loose(distance: f64) -> (f64, f64) {
+    (distance.min(distance * 0.5), distance.max(distance * 0.5))
+}
+
 /// Distance to children taken together.
 fn joined(children: &[Shape], blend: &Blend, join: Join, p: Vec3) -> f64 {
     join.all(blend, 0..children.len(), |i, p| children[i].distance(p), p)
@@ -1476,15 +1520,21 @@ fn joined(children: &[Shape], blend: &Blend, join: Join, p: Vec3) -> f64 {
 
 /// See `Shape::range`.
 fn range_of(children: &[Shape], width: f64, join: Join, p: Vec3) -> (f64, f64) {
-    let (first, others) = children.split_first().expect("at least one child");
+    ranges_joined(children.iter().map(|child| child.range(p)), width, join)
+}
+
+/// Range of children taken together, given those of each.
+pub(crate) fn ranges_joined(
+    mut ranges: impl Iterator<Item = (f64, f64)>,
+    width: f64,
+    join: Join,
+) -> (f64, f64) {
     let least = |a: f64, b: f64| smooth_min(a, b, width);
-    others.iter().fold(first.range(p), |(low, high), child| {
-        let (child_low, child_high) = child.range(p);
-        match join {
-            Join::Union => (least(low, child_low), high.min(child_high)),
-            Join::Intersect => (low.max(child_low), -least(-high, -child_high)),
-            Join::Difference => (low.max(-child_high), -least(-high, child_low)),
-        }
+    let first = ranges.next().expect("at least one child");
+    ranges.fold(first, |(low, high), (child_low, child_high)| match join {
+        Join::Union => (least(low, child_low), high.min(child_high)),
+        Join::Intersect => (low.max(child_low), -least(-high, -child_high)),
+        Join::Difference => (low.max(-child_high), -least(-high, child_low)),
     })
 }
 
@@ -1497,7 +1547,7 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
     if width <= 0.0 {
         return blend;
     }
-    let sharp = Blend::default();
+    let mut before = Joined::new(join, &children[0]);
     let mut around = children[0].bounds();
     let mut faces = children[0].faces();
     for (i, child) in children.iter().enumerate().skip(1) {
@@ -1516,17 +1566,14 @@ fn blended(children: &[Shape], width: f64, join: Join) -> Blend {
         }
         faces.extend(more);
         let seam = Seam::find(
-            (&|p| joined(&children[..i], &sharp, join, p), &|p| {
-                child.distance(p)
-            }),
-            (&|p| range_of(&children[..i], 0.0, join, p), &|p| {
-                child.range(p)
-            }),
+            &before,
+            &Local::whole(child),
             (around.0.max(low), around.1.min(high)),
             (&shared, &single),
             width,
         );
         blend.seams.push(seam);
+        before.push(i, child);
         if join == Join::Union {
             around = (around.0.min(low), around.1.max(high));
         }
@@ -1805,7 +1852,17 @@ fn parse(
                 round,
                 has_flat_ends: ends == Ends::Flat,
             };
-            Op::Strip(Strip::new(surface, &points, &band).map_err(fail)?)
+            let (strip, moved) = Strip::new(surface, &points, &band).map_err(fail)?;
+            let far: Vec<String> = (moved.iter().enumerate())
+                .filter(|(_, by)| **by > width)
+                .map(|(point, by)| format!("{point} by {by:.6}"))
+                .collect();
+            note = (!far.is_empty()).then(|| {
+                let far = far.join(", ");
+                format!("`strip` moves `points` {far} m, to the closest places on its surface")
+                    .into()
+            });
+            Op::Strip(strip)
         }
         RawOp::Dome {
             surface,

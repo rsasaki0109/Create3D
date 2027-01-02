@@ -18,6 +18,8 @@ const MOST_PIECES: f64 = 2000.0;
 const STEPS: usize = 60;
 /// How much steeper than the line a dome gets at its rim.
 const STEEPEST: f64 = 4.0;
+/// Where a dome is only as far away as its rim, in radii.
+const BEYOND: f64 = 1.5;
 
 /// A band along a line on a surface.
 #[derive(Debug, Clone)]
@@ -57,7 +59,12 @@ fn settle(surface: &Shape, from: Vec3, size: f64) -> Option<(Vec3, Vec3)> {
 }
 
 impl Strip {
-    pub(crate) fn new(surface: Shape, points: &[Vec3], band: &Band) -> Result<Self, String> {
+    /// Also returns how far each point was from the surface.
+    pub(crate) fn new(
+        surface: Shape,
+        points: &[Vec3],
+        band: &Band,
+    ) -> Result<(Self, Vec<f64>), String> {
         let (low, high) = surface.bounds();
         let size = (high - low).size();
         if points.len() < 2 {
@@ -81,6 +88,8 @@ impl Strip {
             }
             settled.push(place);
         }
+        let moved = points.iter().zip(&settled).map(|(a, b)| a.gap(*b));
+        let moved = moved.collect();
         let half = band.width * 0.5;
         // A smooth curve, moved onto the surface. The surface may be farther around than that.
         let mut line = tube::way(&settled);
@@ -111,7 +120,7 @@ impl Strip {
             )
         };
         let line: Vec<_> = line.iter().map(up).collect();
-        Ok(Self {
+        let strip = Self {
             surface: Box::new(surface),
             balls: balls(&line),
             line,
@@ -119,7 +128,8 @@ impl Strip {
             height: band.height,
             round: band.round,
             has_flat_ends: band.has_flat_ends,
-        })
+        };
+        Ok((strip, moved))
     }
 
     pub(crate) fn surface(&self) -> &Shape {
@@ -199,6 +209,11 @@ impl Strip {
     }
 
     pub(crate) fn distance(&self, p: Vec3) -> f64 {
+        self.distance_by(p, |p| self.surface.distance(p))
+    }
+
+    /// The distance, given that to the surface at the same place.
+    pub(crate) fn distance_by(&self, p: Vec3, surface: impl Fn(Vec3) -> f64) -> f64 {
         let (gap, i, t) = self.closest(p);
         let reach = self.reach();
         if gap > reach * 2.0 {
@@ -212,7 +227,7 @@ impl Strip {
             let aside = if beyond > 0.0 { across } else { aside };
             beyond.max(0.0).hypot(aside.max(0.0)) + beyond.max(aside).min(0.0)
         });
-        let over = self.surface.distance(p).abs() - self.height;
+        let over = surface(p).abs() - self.height;
         let (x, y) = (beside + self.round, over + self.round);
         x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - self.round
     }
@@ -338,7 +353,17 @@ impl Dome {
         (tall * left - base - slope * (r - inside), slope)
     }
 
+    /// How far from a place the surface is looked at for the distance.
+    pub(crate) fn around(&self) -> f64 {
+        self.height + self.radius * (BEYOND - 1.0) * STEEPEST
+    }
+
     pub(crate) fn distance(&self, p: Vec3) -> f64 {
+        self.distance_by(p, |p| self.surface.distance(p))
+    }
+
+    /// The distance, given those to the surface `around` the place.
+    pub(crate) fn distance_by(&self, p: Vec3, surface: impl Fn(Vec3) -> f64) -> f64 {
         let way = p - self.at;
         let reach = self.deep().hypot(self.radius);
         let gap = way.size();
@@ -347,15 +372,19 @@ impl Dome {
         }
         let along = way.dot(self.up);
         let r = (way - self.up * along).size();
+        // Another side of the surface may be on the line as well.
+        let deep = along.abs() - self.deep();
+        let outside = deep.max(r - self.radius);
+        if r > self.radius * BEYOND {
+            return outside;
+        }
         let (height, slope) = self.profile(r);
         let way = if self.is_hollow { -1.0 } else { 1.0 };
-        let off = |lift: f64| self.surface.distance(p - self.up * (lift * way)) * way;
+        let off = |lift: f64| surface(p - self.up * (lift * way)) * way;
         let curved = off(height) / slope.hypot(1.0);
         // The root goes straight to the other side of the surface.
         let root = -off(-self.height);
-        // Another side of the surface may be on the line as well.
-        let deep = along.abs() - self.deep();
-        curved.max(root).max(deep).max(r - self.radius)
+        curved.max(root).max(outside)
     }
 }
 
@@ -480,5 +509,21 @@ mod tests {
         let dome = json!({ "op": "dome", "surface": ball(), "width": 0.1, "height": 0.1,
             "depth": 0.1, "from": [0, 0, 3], "to": [0, 0, 0] });
         assert!(error(dome).contains("either"));
+    }
+
+    #[test]
+    fn points_far_from_the_surface_are_told() {
+        let notes = |x: f64| {
+            let recipe = json!({ "name": "m", "parts": [{ "name": "p", "resolution": 32, "shape":
+                { "op": "strip", "surface": ball(), "width": 0.2, "height": 0.1,
+                    "points": [[x, 0, 0], [0, 0, 1]] } }] });
+            let recipe = crate::Recipe::from_value(recipe).expect("recipe");
+            let model = crate::build_recipe(&recipe, &|_| unreachable!()).expect("model");
+            let report = model.parts[0].solid.as_ref().expect("solid").report.clone();
+            report.notes
+        };
+        assert!(notes(1.1).is_empty());
+        let notes = notes(1.3);
+        assert!(notes[0].contains("`points` 0 by 0.300000 m"), "{notes:?}");
     }
 }
